@@ -31,7 +31,8 @@ async function runtimePack(){
 async function freePort(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
 async function fixture(t,{packaged=false,builderFailure=false,legacyApplied=false,missingManifest=false,failedCore=false,installFixture=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-update-pipeline-')),editable=path.join(dir,'home'),source=path.join(editable,'.vanta-runtime','source-fixture'),trusted=path.join(editable,'.vanta-runtime','run-fixture');
-  let app,exited,logs='',buildId='0123456789abcdef0123';
+  let app,exited,logs='',buildId='0123456789abcdef0123',generation=0,phase='fixture startup';
+  const requests=[];
   async function stop(){if(app?.exitCode===null){if(app.connected)app.send({type:'vanta-shutdown'});else app.kill();await Promise.race([exited,wait(5000)]);if(app.exitCode===null){app.kill();await Promise.race([exited,wait(5000)]);}}}
   t.after(async()=>{await stop();assert.equal(path.dirname(path.resolve(dir)),path.resolve(tmpdir()));assert.match(path.basename(dir),/^vanta-update-pipeline-/);await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:150});});
   await mkdir(path.join(editable,'data'),{recursive:true});
@@ -70,8 +71,13 @@ async function fixture(t,{packaged=false,builderFailure=false,legacyApplied=fals
   }
   await writeFile(path.join(editable,'data','agent-teams.json'),JSON.stringify({tasks}));
   const port=await freePort(),base=`http://127.0.0.1:${port}`;
-  async function api(route,method='GET',body,headers={}){const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(120000)});const text=await response.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text};}
+  async function api(route,method='GET',body,headers={}){
+    const request={method,route,phase,generation,at:new Date().toISOString()};requests.push(request);if(requests.length>12)requests.shift();
+    try{const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(120000)});request.status=response.status;const text=await response.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text};}
+    catch(error){request.error=error.message;const cause=error.cause;throw new Error(`Fixture API ${method} ${route} failed during ${phase} (generation ${generation}, pid ${app?.pid}, exit ${app?.exitCode}, signal ${app?.signalCode}): ${error.message}; cause ${cause?.code||cause?.name||'none'}: ${cause?.message||''}\nRequests: ${JSON.stringify(requests)}\nServer output:\n${logs.slice(-12000)}`,{cause:error});}
+  }
   async function start(){
+    generation++;
     const env={...process.env};for(const key of Object.keys(env))if(key.startsWith('VANTA_'))delete env[key];
     Object.assign(env,{VANTA_HOME:editable,VANTA_SOURCE_ROOT:source,VANTA_PUBLIC_ROOT:path.join(trusted,'public'),VANTA_NODE_BINARY:nodeBinary,VANTA_BUILD_ID:buildId,VANTA_RUNNING_EXE:packaged?path.join(editable,'Vanta Unified.exe'):'',VANTA_TRUSTED_BUILD_ROOT:trusted,VANTA_RUNTIME_PACK:pack,VANTA_RUNTIME_SHA256:packHash,PORT:String(port),OPEN_BROWSER:'0',OPENAI_API_KEY:'',OLLAMA_BASE:'http://127.0.0.1:1'});
     app=spawn(process.execPath,[path.join(trusted,'server.mjs')],{cwd:editable,windowsHide:true,env,stdio:['ignore','pipe','pipe','ipc']});
@@ -82,7 +88,7 @@ async function fixture(t,{packaged=false,builderFailure=false,legacyApplied=fals
   async function task(index=0){return (await api(`/api/teams/${tasks[index].id}`)).data.task;}
   async function until(states,index=0){const deadline=Date.now()+240000;while(Date.now()<deadline){const value=await task(index);if(states.includes(value.update?.state))return value;await wait(150);}throw Error('Update did not finish: '+JSON.stringify(await task(index))+'\n'+logs);}
   async function buildSources(){const manifest=await collectSelfUpdateSources(source);for(const file of trustedFiles){const entry=manifest.find(item=>item.path===file);assert.ok(entry,'Trusted build source is present: '+file);entry.sha256=hash(await readFile(path.join(trusted,...file.split('/'))));}return manifest;}
-  return {dir,editable,source,trusted,pack,packHash,originals,baseline,snapshotManifest,tasks,api,task,until,builderPath,realBuilder,realBootstrap,buildSources,approve:()=>api(`/api/teams/${tasks[0].id}/approve`,'POST',{}),rollback:()=>api(`/api/teams/${tasks[0].id}/rollback`,'POST',{}),install:()=>api(`/api/teams/${tasks[0].id}/install`,'POST',{}),restart:async id=>{await stop();buildId=id;await start();}};
+  return {dir,editable,source,trusted,pack,packHash,originals,baseline,snapshotManifest,tasks,api,task,until,builderPath,realBuilder,realBootstrap,buildSources,phase:value=>{phase=value;},approve:()=>api(`/api/teams/${tasks[0].id}/approve`,'POST',{}),rollback:()=>api(`/api/teams/${tasks[0].id}/rollback`,'POST',{}),install:()=>api(`/api/teams/${tasks[0].id}/install`,'POST',{}),restart:async id=>{await stop();buildId=id;await start();}};
 }
 
 test('source approval runs real core tests with Run off, synchronizes copies and blocks unverifiable old tasks',async t=>{
@@ -164,12 +170,12 @@ test('diagnostics-only executable is rejected before it can become a pending upd
 
 test('a real SEA rebuild verifies exact sources, retries approved work, reconciles activation, and rebuilds rollback',async t=>{
   if(process.platform!=='win32')return t.skip('This packaged executable integration targets the Windows SEA distribution.');
-  const f=await fixture(t,{packaged:true,builderFailure:true});await f.approve();await f.until(['failed']);
+  const f=await fixture(t,{packaged:true,builderFailure:true});f.phase('deliberate builder failure');await f.approve();await f.until(['failed']);
   await writeFile(f.builderPath,f.realBuilder);
   await writeFile(path.join(f.trusted,'tools','unified-bootstrap.mjs'),diagnosticBootstrap.replace('...manifest,checks','...manifest,sources:[],checks'));
-  await f.approve();const mismatch=await f.until(['failed']);assert.match(mismatch.update.error,/diagnostics do not match/);assert.equal(await lstat(path.join(f.editable,'.vanta-runtime','updates','pending.json')).catch(()=>null),null);
+  f.phase('mismatched executable diagnostics');await f.approve();const mismatch=await f.until(['failed']);assert.match(mismatch.update.error,/diagnostics do not match/);assert.equal(await lstat(path.join(f.editable,'.vanta-runtime','updates','pending.json')).catch(()=>null),null);
   await writeFile(path.join(f.trusted,'tools','unified-bootstrap.mjs'),f.realBootstrap);
-  const retry=await f.approve();assert.equal(retry.status,200,retry.text);
+  f.phase('verified executable rebuild');const retry=await f.approve();assert.equal(retry.status,200,retry.text);
   let ready=await f.until(['ready_for_restart','failed']);assert.equal(ready.update.state,'ready_for_restart',JSON.stringify(ready.update));
   assert.equal(ready.update.verification?.passed,true,JSON.stringify(ready.update));assert.ok(ready.update.verification.checks.some(value=>/shutdown.*exited/i.test(value)));
   const pendingFile=path.join(f.editable,'.vanta-runtime','updates','pending.json'),pending=JSON.parse(await readFile(pendingFile,'utf8'));
@@ -181,8 +187,8 @@ test('a real SEA rebuild verifies exact sources, retries approved work, reconcil
   ready=await f.task();assert.equal(ready.update.updaterState,'waiting_for_idle');assert.notEqual(ready.updatedAt,before);assert.equal(ready.update.state,'waiting_for_idle');
   await writeFile(pendingFile,JSON.stringify({...pending,status:'active'}));await writeFile(path.join(f.editable,'.vanta-runtime','updates','status.json'),JSON.stringify({schema:1,updateId:pending.updateId,approvedTaskId:f.tasks[0].id,state:'active',fromBuildId:pending.fromBuildId,toBuildId:pending.toBuildId,updatedAt:new Date().toISOString(),message:'Approved executable is active.'}));
   assert.equal((await f.task()).update.state,'waiting_for_idle','An old running process cannot claim the new build is active.');
-  await f.restart(pending.toBuildId);assert.equal((await f.task()).update.state,'active');
-  const rollback=await f.rollback();assert.equal(rollback.status,200,rollback.text);const reversed=await f.until(['ready_for_restart','failed']);assert.equal(reversed.update.state,'ready_for_restart',JSON.stringify(reversed.update));assert.equal(reversed.update.direction,'rollback');assert.equal(reversed.status,'rolled_back');assert.equal(reversed.update.verification?.passed,true);
+  f.phase('restarting verified build');await f.restart(pending.toBuildId);assert.equal((await f.task()).update.state,'active');
+  f.phase('verified rollback rebuild');const rollback=await f.rollback();assert.equal(rollback.status,200,rollback.text);const reversed=await f.until(['ready_for_restart','failed']);assert.equal(reversed.update.state,'ready_for_restart',JSON.stringify(reversed.update));assert.equal(reversed.update.direction,'rollback');assert.equal(reversed.status,'rolled_back');assert.equal(reversed.update.verification?.passed,true);
   for(const folder of [f.source,f.editable])assert.deepEqual(await readFile(path.join(folder,'public','index.html')),f.originals['public/index.html']);
   const reversePending=JSON.parse(await readFile(pendingFile,'utf8'));assert.notEqual(reversePending.updateId,pending.updateId);assert.equal(reversePending.fromBuildId,pending.toBuildId);
 });
