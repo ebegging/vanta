@@ -24,11 +24,11 @@
     byId('research-disclosure').textContent=provider==='ollama'
       ? 'Local Ollama analyzes demo screenshots on this computer. No automatic cloud fallback.'
       : `${provider==='openai'?'OpenAI':'Google Gemini'} receives the demo screenshots${audio?' or selected audio sample':''} for analysis. API usage may incur charges. Your chats and other project files are not part of this experiment.`;
-    const description=snapshot?.demos?.find(item=>item.id===demo.value);
+    const description=snapshot?.demos?.find(item=>item.id===demo.value), target=byId('research-target-url').value.trim();
     byId('research-demo-description').textContent=audio
       ? provider==='ollama'?'Audio needs OpenAI or Gemini; local vision models do not transcribe audio here.':'Transcribes a selected local audio sample; it does not submit a live challenge.'
-      : description?.url?`Demo page: ${description.url}`:'Uses a fixed 2captcha.com demo page.';
-    run.textContent=audio?'Transcribe sample':'Run demo';
+      : target?'Vanta detects the supported challenge type from visible controls on this page.':demo.value==='auto'?`Automatically detects the challenge on the included text demo${description?.url?`: ${description.url}`:'.'}`:description?.url?`Demo page: ${description.url}`:'Uses a fixed 2captcha.com demo page.';
+    run.textContent=audio?'Transcribe sample':target?'Run research':'Run demo';
     run.disabled=!loaded||!fields.enabled.checked||dirty||mutating||hasActive()||(audio&&provider==='ollama');
     byId('research-save').disabled=!loaded||mutating;
     byId('research-refresh').disabled=Boolean(refreshing)||mutating;
@@ -50,6 +50,9 @@
       const labels={queued:'Queued',running:'Running',completed:job.demo==='audio'?'Transcribed':verified?'Verified':'Completed · unverified',unverified:'Not verified',failed:'Failed',cancelled:'Cancelled'};
       title.append(element('span','research-job-state',labels[job.status]||job.status));article.append(title);
       const meta=element('p','research-job-meta',`${job.provider||'Provider'} · ${job.model||'Model'} · `), timer=element('span','research-elapsed',elapsed(job));timer.dataset.jobId=job.id;meta.append(timer);article.append(meta);
+      const detected=snapshot?.demos?.find(item=>item.id===job.detectedDemo&&!['auto','audio'].includes(item.id));
+      if(detected)article.append(element('p','research-job-detection',`Detected: ${detected.name}`));
+      if(typeof job.detectionEvidence==='string'&&job.detectionEvidence.trim())article.append(element('p','research-job-meta research-detection-evidence',job.detectionEvidence));
       if(job.message)article.append(element('p','research-job-message',job.message));
       const usage=job.usage||{};
       article.append(element('p','research-job-usage',`${Number(job.modelCalls)||0} model calls · ${Number(job.attempts)||0} attempts · ${(Number(usage.inputTokens)||0).toLocaleString()} input / ${(Number(usage.outputTokens)||0).toLocaleString()} output tokens`));
@@ -117,6 +120,7 @@
   byId('research-refresh').addEventListener('click',()=>void refresh());
   byId('research-settings-form').addEventListener('input',()=>{dirty=true;message('Save these settings before starting a new experiment.');updateControls();});
   demo.addEventListener('change',updateControls);
+  byId('research-target-url').addEventListener('input',updateControls);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden&&(dialog.open||hasActive()))void refresh();else schedulePoll();});
   setInterval(()=>{if(!dialog.open||document.hidden)return;for(const node of dialog.querySelectorAll('.research-elapsed')){const job=snapshot?.jobs?.find(item=>item.id===node.dataset.jobId);if(job)node.textContent=elapsed(job);}},500);
   updateControls();

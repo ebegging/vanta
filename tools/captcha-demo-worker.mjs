@@ -12,12 +12,13 @@ import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 const runtimeRequire=createRequire(process.env.VANTA_RUNTIME_ROOT?path.join(process.env.VANTA_RUNTIME_ROOT,'package.json'):import.meta.url);
 const {chromium}=runtimeRequire('playwright');
-const DEMOS={text:'/demo/normal',complicated_text:'/demo/mtcaptcha',recaptcha_v2:'/demo/recaptcha-v2',puzzle:'/demo/geetest'};
+const DEMOS={auto:'/demo/normal',text:'/demo/normal',complicated_text:'/demo/mtcaptcha',recaptcha_v2:'/demo/recaptcha-v2',puzzle:'/demo/geetest'};
 const MAX_IMAGE=3_500_000;
 let browser,page,demo,closing=false,actions=0,sequence=0,outputFolder=null;
 let customPage=false,localTarget=false,targetUrl=null;
 let textSubmitted=false,textSuccessBaseline='';
 let externalDocument=null,observedFingerprint=null,observedStage=null;
+let requestedDemo=null,observedDemo=null,detectionEvidence='',detectedCandidates=[],detectionAttempted=false,startPending=null;
 const fingerprint=bytes=>createHash('sha256').update(bytes).digest('hex');
 let origin='https://2captcha.com';
 if(process.env.VANTA_CAPTCHA_TEST_ORIGIN){
@@ -35,7 +36,7 @@ async function allowedRequest(raw,{top=false}={}){
   if(!top&&/^(data|blob):/i.test(raw))return true;
   const url=new URL(raw);
   if(url.username||url.password||!['https:','http:'].includes(url.protocol))return false;
-  if(top&&!(url.origin===origin&&(customPage||url.pathname===DEMOS[demo]&&!url.search)))return false;
+  if(top&&!(url.origin===origin&&(customPage||url.pathname===DEMOS[requestedDemo]&&!url.search)))return false;
   if(testing||localTarget)return url.origin===origin;
   if(url.port&&!(url.protocol==='https:'&&url.port==='443'||url.protocol==='http:'&&url.port==='80'))return false;
   const hostname=url.hostname.replace(/^\[|\]$/g,'').toLowerCase();
@@ -60,7 +61,41 @@ async function hostSuccess(){
   return null;
 }
 async function checkButton(){return one(page.locator('button[data-action="demo_action"]').or(page.getByRole('button',{name:/^check$/i})),{optional:true});}
-async function challenge(){
+async function visible(locator){const found=[];for(const item of await locator.all())if(await item.isVisible().catch(()=>false))found.push(item);return found;}
+async function detectTypes(){
+  const candidates=[],notes=[];
+  const textImage=await visible(page.locator('img[class*="captchaImage"],img[data-testid="captcha-image"]'));
+  const textField=await visible(page.locator('input[class*="inputInner"],input[name="captcha"],input[data-testid="captcha-answer"]'));
+  const textCheck=await visible(page.locator('button[data-action="demo_action"]').or(page.getByRole('button',{name:/^check$/i})));
+  if(textImage.length&&textField.length&&textCheck.length){candidates.push('text');notes.push('visible text challenge image, answer field and Check control');}
+  for(const element of await visible(page.locator('iframe[id^="mtcaptcha-iframe"]'))){
+    const handle=await element.elementHandle();try{const frame=await handle?.contentFrame();if(frame&&(await visible(frame.locator('input.mtcap-inputtext,input[data-testid="captcha-answer"]'))).length){candidates.push('complicated_text');notes.push('visible MTCaptcha frame and answer field');break;}}finally{await handle?.dispose();}
+  }
+  for(const element of await visible(page.locator('iframe[title="reCAPTCHA"],iframe[title*="recaptcha challenge"]'))){
+    const handle=await element.elementHandle();try{const frame=await handle?.contentFrame();if(frame&&(await visible(frame.locator('#recaptcha-anchor,table[class*="rc-imageselect-table"]'))).length){candidates.push('recaptcha_v2');notes.push('visible reCAPTCHA frame with checkbox or image grid');break;}}finally{await handle?.dispose();}
+  }
+  const puzzleImage=(await visible(page.locator('.geetest_window'))).length;
+  const puzzleSlider=(await visible(page.locator('.geetest_slider_button'))).length;
+  if(puzzleImage&&puzzleSlider||(await visible(page.locator('.geetest_radar_tip,.geetest_success_radar_tip_content'))).length){candidates.push('puzzle');notes.push('visible GeeTest slider or widget control');}
+  return {candidates,notes};
+}
+function resetDetection(type){
+  requestedDemo=type;demo=customPage||type==='auto'?null:type;observedDemo=null;detectionAttempted=false;detectedCandidates=[];startPending=null;
+  detectionEvidence=demo?'Selected included demo: '+demo+'. Matching visible controls have not been observed.':'';
+}
+async function resolveChallengeType(){
+  if(demo)return null;
+  const deadline=Date.now()+(detectionAttempted?0:testing?1200:6000);detectionAttempted=true;
+  for(;;){
+    active();const found=await detectTypes();detectedCandidates=found.candidates;
+    if(found.candidates.length===1){demo=found.candidates[0];observedDemo=demo;detectionEvidence='Detected '+demo+' from '+found.notes[0]+'.';return null;}
+    if(found.candidates.length>1){detectionEvidence='Multiple supported challenge types are visible: '+found.candidates.join(', ')+'. No challenge was selected.';return {state:'unsupported',stage:'ambiguous',message:detectionEvidence,evidence:detectionEvidence};}
+    if(Date.now()>=deadline){detectionEvidence='No supported visible challenge controls were detected. No challenge was selected.';return {state:'unsupported',stage:'unavailable',message:detectionEvidence,evidence:detectionEvidence};}
+    await page.waitForTimeout(120);
+  }
+}
+async function readChallenge(){
+  const unresolved=await resolveChallengeType();if(unresolved)return unresolved;
   const evidence=customPage?null:await hostSuccess();if(evidence)return {state:'verified',stage:'verified',evidence};
   if(customPage&&demo==='text'&&textSubmitted){const evidence=await hostSuccess();if(evidence&&evidence.text!==textSuccessBaseline)return {state:'verified',stage:'verified',evidence};}
   if(demo==='text'){
@@ -103,6 +138,21 @@ async function challenge(){
   const bounds=await image.boundingBox(),maxDistance=Math.max(1,Math.min(500,Math.floor(bounds.width)));
   return {state:'challenge',stage:'slider',target:image,maxDistance,prompt:`Estimate the horizontal drag distance, in CSS pixels, required to align the puzzle piece with the gap. The screenshot is at 1x scale. Return JSON {"distance":integer,"action":"submit"}; distance must be from 0 to ${maxDistance}.`,actionSchema:{distance:`integer 0-${maxDistance}`,action:'submit'}};
 }
+async function challenge(){
+  for(;;){
+    active();const result=await readChallenge();
+    if(!observedDemo&&demo&&(result.state==='challenge'||['recaptcha_widget','mtcaptcha_widget','geetest_widget'].includes(result.evidence?.kind))){
+      observedDemo=demo;detectedCandidates=[demo];detectionEvidence='Detected '+demo+' from its matching visible challenge controls.';
+    }
+    if(!startPending)return result;
+    if(result.state==='verified'||result.state==='challenge'&&result.stage!==startPending.stage){startPending.advanced=true;return result;}
+    if(startPending.advanced||Date.now()>=startPending.deadline){
+      const message=startPending.advanced?'The challenge returned to its starting control after it was already clicked. No start click was repeated.':'The challenge start control was clicked once, but no supported next stage appeared before the waiting period ended. No start click was repeated.';
+      return {state:'unsupported',stage:'start_pending',message,evidence:message};
+    }
+    await page.waitForTimeout(120);
+  }
+}
 async function snapshot(){
   active();const value=await challenge();const {target,...result}=value;
   const bytes=await (target||page).screenshot({type:'png',scale:'css',animations:'disabled',timeout:10000});
@@ -110,7 +160,7 @@ async function snapshot(){
   if(bytes.length>MAX_IMAGE)throw Error('Demo screenshot exceeds the 3.5 MB image limit.');
   let screenshot;
   if(outputFolder){await mkdir(outputFolder,{recursive:true});screenshot=path.join(outputFolder,`demo-${String(++sequence).padStart(3,'0')}.png`);await writeFile(screenshot,bytes);}
-  return {...result,demo,url:page.url(),attemptedActions:actions,imageBase64:bytes.toString('base64'),...(screenshot?{screenshot}:{}),screenshotBytes:bytes.length};
+  return {...result,demo:demo||requestedDemo,requestedDemo,detectedDemo:observedDemo,detectionEvidence,detectedCandidates:[...detectedCandidates],url:page.url(),attemptedActions:actions,imageBase64:bytes.toString('base64'),...(screenshot?{screenshot}:{}),screenshotBytes:bytes.length};
 }
 function responseData(value){
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('The demo model response must be a JSON object.');
@@ -136,7 +186,8 @@ async function act(raw){
     await field.fill(response.text.trim());actions++;if(!(customPage&&demo==='complicated_text')){const button=await checkButton();if(!button)throw Error('The Check button disappeared; the answer has not been submitted.');await button.click();textSubmitted=true;}
   }else if(state.stage==='checkbox'||state.stage==='puzzle_start'){
     if(Object.keys(response).some(key=>key!=='action')||response.action!=='submit')throw Error('This challenge expects only the submit action.');
-    const start=state.stage==='checkbox'?await one((await scopedFrame('iframe[title="reCAPTCHA"]')).locator('#recaptcha-anchor')):await one(page.locator('.geetest_radar_tip'));actions++;await start.click();
+    const start=state.stage==='checkbox'?await one((await scopedFrame('iframe[title="reCAPTCHA"]')).locator('#recaptcha-anchor')):await one(page.locator('.geetest_radar_tip'));
+    startPending={stage:state.stage,deadline:Date.now()+(testing?1600:8000),advanced:false};actions++;await start.click();
   }else if(state.stage==='submit'){
     if(response.text!==undefined||response.tiles!==undefined||response.distance!==undefined||response.action!=='submit')throw Error('The verified widget expects only the demo submit action.');actions++;await (await checkButton()).click();
   }else if(state.stage==='tiles'){
@@ -168,7 +219,7 @@ async function run(action){
       origin=target.origin;targetUrl=target.href;
     }else targetUrl=origin+DEMOS[action.demo];
     if(action.outputFolder!==undefined&&(typeof action.outputFolder!=='string'||!path.isAbsolute(action.outputFolder)))throw Error('The output folder must be an absolute path supplied by Vanta.');
-    outputFolder=action.outputFolder||null;demo=action.demo;
+    outputFolder=action.outputFolder||null;resetDetection(action.demo);
     browser=await chromium.launch({headless:true,executablePath:process.env.VANTA_CHROMIUM_EXECUTABLE||undefined,args:['--disable-background-networking','--no-first-run']});
     if(closing){await browser.close();browser=null;throw Error('The demo was cancelled during browser startup.');}
     const context=await browser.newContext({viewport:{width:1180,height:850},deviceScaleFactor:1,acceptDownloads:false,serviceWorkers:'block'});page=await context.newPage();page.setDefaultTimeout(5000);
@@ -193,12 +244,13 @@ async function run(action){
 // cookies and task session. Importing must not start a second stdin reader.
 export async function inspectExistingChallenge(existingPage,type,documentId){
   if(!Object.hasOwn(DEMOS,type))throw Error('Unsupported challenge type.');
-  if(page!==existingPage||externalDocument!==documentId){actions=0;closing=false;textSubmitted=false;textSuccessBaseline='';observedFingerprint=null;observedStage=null;}
+  const changed=page!==existingPage||externalDocument!==documentId;
+  if(changed){actions=0;closing=false;textSubmitted=false;textSuccessBaseline='';observedFingerprint=null;observedStage=null;}
   externalDocument=documentId;
-  page=existingPage;demo=type;customPage=true;outputFolder=null;return snapshot();
+  page=existingPage;customPage=true;outputFolder=null;if(changed||requestedDemo===null)resetDetection(type);else requestedDemo=type;return snapshot();
 }
 export async function actExistingChallenge(existingPage,type,response,documentId){
-  if(page!==existingPage||demo!==type||externalDocument!==documentId)throw Error('Inspect the current challenge before acting.');
+  if(page!==existingPage||requestedDemo!==type||externalDocument!==documentId)throw Error('Inspect the current challenge before acting.');
   customPage=true;return act(response);
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){

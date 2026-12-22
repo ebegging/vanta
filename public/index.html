@@ -354,7 +354,7 @@
 
   <dialog id="research-dialog" class="research-dialog" aria-labelledby="research-title">
     <div class="research-heading"><div><span class="section-caption">OPTIONAL EXPERIMENTS</span><h2 id="research-title">CAPTCHA research lab</h2></div><button id="research-close" type="button" class="icon-button" aria-label="Close research lab"><svg><use href="#i-close"/></svg></button></div>
-    <p class="research-intro">Test supported challenges on demos or a page you specify. In chat, explicitly request CAPTCHA assistance to use the current browser session. Results require observed verification evidence.</p>
+    <p class="research-intro">Automatically detect supported challenges on a page you specify, or choose an included demo. In chat, explicitly request CAPTCHA assistance to use the current browser session. Results require observed verification evidence.</p>
     <div class="research-columns">
       <div class="research-controls">
         <form id="research-settings-form" autocomplete="off">
@@ -368,9 +368,9 @@
           <div class="cloud-actions"><button id="research-save" type="submit">Save settings</button></div>
         </form>
         <form id="research-run-form">
-          <label class="setting-label" for="research-demo">Experiment</label><select id="research-demo" class="setting-select"><option value="text">Text CAPTCHA</option><option value="complicated_text">Distorted text</option><option value="recaptcha_v2">reCAPTCHA v2 demo</option><option value="puzzle">Slider puzzle</option><option value="audio">Audio transcription</option></select>
-          <p id="research-demo-description" class="settings-note">Use a demo or enter a research page below.</p>
-          <div id="research-target-fields"><label class="setting-label" for="research-target-url">Research page URL · optional</label><input id="research-target-url" class="spec-input" type="url" placeholder="https://your-test-page.example/challenge" maxlength="2500" spellcheck="false"><p class="settings-note">Leave blank for the included demo. Chat requests use the same browser session; runs started here use an isolated browser. Supported challenge layouts only.</p></div>
+          <label class="setting-label" for="research-demo">Experiment</label><select id="research-demo" class="setting-select"><option value="auto">Auto-detect challenge</option><option value="text">Text CAPTCHA</option><option value="complicated_text">Distorted text</option><option value="recaptcha_v2">reCAPTCHA v2 demo</option><option value="puzzle">Slider puzzle</option><option value="audio">Audio transcription</option></select>
+          <p id="research-demo-description" class="settings-note">Enter a research page for automatic detection, or leave blank for the included text demo.</p>
+          <div id="research-target-fields"><label class="setting-label" for="research-target-url">Research page URL · optional</label><input id="research-target-url" class="spec-input" type="url" placeholder="https://your-test-page.example/challenge" maxlength="2500" spellcheck="false"><p class="settings-note">The URL's supported challenge type is detected automatically. Leave blank for the selected included demo. Chat requests use the same browser session; runs started here use an isolated browser.</p></div>
           <div id="research-audio-fields" hidden><label class="setting-label" for="research-audio">Audio sample · up to 8 MB</label><input id="research-audio" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/mp4,audio/ogg,audio/webm,audio/flac"><p class="settings-note">Only the sample you select is uploaded. Transcription is not proof that a CAPTCHA was passed.</p></div>
           <div class="cloud-actions"><button id="research-run" type="submit" disabled>Run demo</button><button id="research-refresh" class="subtle" type="button">Refresh</button></div>
         </form>

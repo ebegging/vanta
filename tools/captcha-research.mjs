@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 
 export const DEMOS=[
+  {id:'auto',name:'Auto-detect challenge',url:'https://2captcha.com/demo/normal'},
   {id:'text',name:'Text CAPTCHA',url:'https://2captcha.com/demo/normal'},
   {id:'complicated_text',name:'Distorted text / MTCaptcha',url:'https://2captcha.com/demo/mtcaptcha'},
   {id:'recaptcha_v2',name:'reCAPTCHA v2 demo',url:'https://2captcha.com/demo/recaptcha-v2'},
@@ -160,6 +161,11 @@ export async function createResearchLab({dataDir,sourceRoot,nodeBinary,ollamaBas
   }
   async function log(job,message){job.message=message;job.events.push({time:new Date().toISOString(),message});job.events=job.events.slice(-30);await saveJobs();}
   async function snapshot(job,result){
+    if(result.detectedDemo!==undefined&&result.detectedDemo!==null&&!['text','complicated_text','recaptcha_v2','puzzle'].includes(result.detectedDemo))throw Error('Research browser returned an unsupported detected challenge type. No action was executed.');
+    const changed=result.detectedDemo&&result.detectedDemo!==job.detectedDemo;
+    if(result.detectedDemo!==undefined)job.detectedDemo=result.detectedDemo;
+    if(typeof result.detectionEvidence==='string')job.detectionEvidence=result.detectionEvidence.trim().slice(0,1200);
+    if(changed)await log(job,'Detected '+DEMOS.find(item=>item.id===job.detectedDemo).name+' from the page controls.');
     if(result.imageBase64){const bytes=decodeBase64(result.imageBase64,3_500_000,'Demo screenshot');if(!bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw Error('Research browser returned an invalid PNG.');const dir=path.join(folder,'runs',job.id);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,'latest.png'),bytes);job.screenshotUrl='/api/captcha-research/jobs/'+job.id+'/screenshot';}
     job.stage=result.stage||null;
   }
@@ -177,7 +183,11 @@ export async function createResearchLab({dataDir,sourceRoot,nodeBinary,ollamaBas
           if(signal.aborted)throw Error('Cancelled.');await snapshot(job,result);
           const evidence=evidenceText(result.evidence);
           if(result.state==='verified'&&evidence){await complete('completed',{verified:true,evidence,...(result.browserSessionId?{browserSessionId:result.browserSessionId}:{})},job.sameBrowserSession?'Challenge widget verified in the current browser session.':'Research verification confirmed by the page.');break;}
-          if(result.state!=='challenge'||step===limit){await complete('unverified',{verified:false,evidence:evidence||String(result.message||'No verification evidence was returned.').slice(0,1600)},result.state==='unsupported'?'This challenge layout is not supported; no success was claimed.':'The challenge was not verified within '+limit+' model steps.');break;}
+          if(result.state!=='challenge'||step===limit){await complete('unverified',{verified:false,evidence:evidence||String(result.message||'No verification evidence was returned.').slice(0,1600)},result.state==='unsupported'?'This challenge layout could not be selected or supported; no success was claimed.':'The challenge was not verified within '+limit+' challenge steps.');break;}
+          if(result.stage==='checkbox'&&result.detectedDemo==='recaptcha_v2'||result.stage==='puzzle_start'&&result.detectedDemo==='puzzle'){
+            job.attempts=step+1;await log(job,'Opening the detected challenge control. No model call is needed for this step.');
+            result=await browser.send({kind:'act',response:{action:'submit'}});continue;
+          }
           if(!result.imageBase64)throw Error('The demo did not supply an image for vision analysis.');
           job.attempts=step+1;job.modelCalls++;await log(job,'Analyzing challenge screenshot · step '+job.attempts+' of '+limit+' · '+job.provider+'.');
           const text=await analyze(config,job,{imageBase64:result.imageBase64,prompt:String(result.prompt||'')+'\nAllowed response schema: '+JSON.stringify(result.actionSchema||{})},signal);
@@ -207,7 +217,9 @@ export async function createResearchLab({dataDir,sourceRoot,nodeBinary,ollamaBas
     if(!settings.enabled)throw failure('Enable the optional Research Lab first.',409);
     if(context.localOnly&&settings.provider!=='ollama')throw failure('This chat requested local-only inference. Select local Ollama in Research settings before using this tool.');
     if(active)throw failure('A research run is already active. Cancel it or wait for completion.',409);
-    if(!input||typeof input!=='object'||Object.keys(input).some(key=>!['demo','audio','url'].includes(key))||!DEMOS.some(demo=>demo.id===input.demo))throw failure('Choose a supported challenge type.');
+    if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(key=>!['demo','audio','url'].includes(key)))throw failure('Choose a supported challenge type.');
+    input={...input,demo:input.demo===undefined?'auto':input.demo};
+    if(!DEMOS.some(demo=>demo.id===input.demo))throw failure('Choose a supported challenge type.');
     let target=null;if(input.url!==undefined){try{target=new URL(input.url);}catch{throw failure('Enter a valid research page URL.');}if(typeof input.url!=='string'||input.url.length>2500||!['http:','https:'].includes(target.protocol)||target.username||target.password||input.demo==='audio')throw failure('Use an HTTP(S) page URL without credentials.');}
     const audio=input.demo==='audio'?audioInput(input.audio):null;if(input.demo!=='audio'&&input.audio!==undefined)throw failure('Audio input is only supported by the audio demo.');
     const config={...settings},controller=new AbortController();await ready(config,input.demo,controller.signal);

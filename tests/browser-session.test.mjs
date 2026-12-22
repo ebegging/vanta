@@ -20,10 +20,18 @@ async function until(check,message,timeout=15000){const end=Date.now()+timeout;w
 const call=argumentsValue=>({function:{name:'browser_automate',arguments:argumentsValue}});
 function ref(result,id){const control=result.controls?.find(item=>item.id===id);assert.ok(control?.ref,`Missing ${id}: ${JSON.stringify(result.controls)}`);return control.ref;}
 
-async function fixture(t){
+async function fixture(t,{failTerminalResearchSave=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-browser-session-'));
   for(const file of ['server.mjs','tools','public','package.json']){
     const target=path.join(dir,file);await mkdir(path.dirname(target),{recursive:true});await cp(path.join(sourceRoot,file),target,{recursive:true});
+  }
+  if(failTerminalResearchSave){
+    // Fault only the disposable manager copy after real widget verification;
+    // production sources and the browser's successful action remain untouched.
+    const manager=path.join(dir,'tools/captcha-research.mjs'),source=await readFile(manager,'utf8');
+    const marker='try{await saveJobs(finalJob);}catch(error)';
+    assert.equal(source.split(marker).length,2,'Terminal persistence injection must match exactly once.');
+    await writeFile(manager,source.replace(marker,"try{if(finalJob.status==='completed')throw Error('Fixture terminal research persistence failed.');await saveJobs(finalJob);}catch(error)"));
   }
   const hits=[],loads=[],captured=[],plans=new Map(),visionRequests=[];let holdVision=false;
   const website=http.createServer(async(req,res)=>{
@@ -31,6 +39,8 @@ async function fixture(t){
     loads.push(req.url);res.setHeader('Content-Type','text/html');
     if(req.url==='/captcha-anchor')return res.end('<div id="recaptcha-anchor" role="checkbox" aria-checked="false" style="padding:30px" onclick="this.setAttribute(\'aria-checked\',\'true\');parent.document.querySelector(\'#status\').textContent=\'Verified in this session\';fetch(\'/hit\',{method:\'POST\',body:\'challenge\'})">Verify checkbox</div>');
     if(req.url==='/captcha')return res.end('<!doctype html><title>Research session fixture</title><script>document.cookie="proof=kept;path=/"</script><p id="status">Unverified</p><iframe title="reCAPTCHA" src="/captcha-anchor"></iframe><button id="after" onclick="fetch(\'/hit\',{method:\'POST\',body:\'after:\'+document.cookie})">Continue task</button><button data-action="demo_action" onclick="fetch(\'/hit\',{method:\'POST\',body:\'unrequested-form-submission\'})">Check</button>');
+    if(req.url==='/captcha-image')return res.end('<!doctype html><title>Research image fixture</title><iframe title="reCAPTCHA" src="/captcha-anchor"></iframe><iframe title="recaptcha challenge" src="/captcha-grid"></iframe>');
+    if(req.url==='/captcha-grid')return res.end('<p>Select the matching tiles.</p><table class="rc-imageselect-table-33"><tbody>'+Array.from({length:3},()=>'<tr>'+Array.from({length:3},()=>'<td style="width:80px;height:40px;background:#ccc">Image</td>').join('')+'</tr>').join('')+'</tbody></table><button id="recaptcha-verify-button">Verify</button>');
     res.end(`<!doctype html><title>Session fixture</title><style>body{font:16px sans-serif;padding:24px}button{margin:8px}</style><body>
       <h1>Session fixture</h1><p id="state">No actions yet</p>
       <button id="menu" onclick="document.getElementById('choices').hidden=false;record('menu')">Open menu</button>
@@ -76,24 +86,25 @@ async function fixture(t){
   return {dir,base,pageUrl,api,create,chat,plans,captured,hits,loads,workers,visionRequests,setHoldVision:value=>{holdVision=value;}};
 }
 
-test('explicit CAPTCHA request verifies in the existing browser session and resumes without replay or form submission',options,async t=>{
+test('explicit CAPTCHA request auto-detects and verifies a checkbox without inference, replay or outer form submission',options,async t=>{
   const f=await fixture(t),id=await f.create(),url=new URL('/captcha',f.pageUrl).href;
   const settings=await f.api('/api/captcha-research/settings',{method:'POST',body:{enabled:true,provider:'ollama',localModel:'qwen3:14b'}});assert.equal(settings.status,200,settings.text);
   const prompt='Please solve the reCAPTCHA on the fixture page, then continue the browser task.';
   f.plans.set(prompt,(results,request)=>{
     assert.ok(request.tools.some(tool=>tool.function.name==='captcha_research'));
+    assert.ok(request.tools.find(tool=>tool.function.name==='captcha_research').function.parameters.properties.demo.enum.includes('auto'));
     if(!results.length)return call({url,steps:[]});
-    if(!request.messages.some(message=>message.role==='tool'&&message.tool_name==='captcha_research'))return {function:{name:'captcha_research',arguments:{demo:'recaptcha_v2'}}};
+    if(!request.messages.some(message=>message.role==='tool'&&message.tool_name==='captcha_research'))return {function:{name:'captcha_research',arguments:{}}};
     if(results.length===1)return call({steps:[{kind:'click',selector:'#after'}]});
   });
   const result=await f.chat(id,prompt),request=f.captured.filter(item=>item.prompt===prompt).at(-1).request;
   const research=JSON.parse(request.messages.find(message=>message.role==='tool'&&message.tool_name==='captcha_research').content);
   assert.equal(research.success,true,JSON.stringify(research));assert.equal(research.sameBrowserSession,true);assert.match(research.result.evidence,/aria-checked=true/);
   assert.equal(result.results[0].browserSessionId,result.results[1].browserSessionId);assert.equal(research.browserSessionId,result.results[0].browserSessionId);
-  assert.equal(f.loads.filter(value=>value==='/captcha').length,1);assert.deepEqual(f.hits,['challenge','after:proof=kept']);assert.equal(f.visionRequests.length,1);
-  assert.equal(Buffer.from(f.visionRequests[0].messages[0].images[0],'base64').readUInt32BE(16),304,'Challenge screenshots use CSS pixels even in the 2x browser session.');
+  assert.equal(f.loads.filter(value=>value==='/captcha').length,1);assert.deepEqual(f.hits,['challenge','after:proof=kept']);assert.equal(f.visionRequests.length,0);
+  assert.equal(research.detectedDemo,'recaptcha_v2');assert.match(research.detectionEvidence,/reCAPTCHA/i);
   assert.equal(result.saved.responseState,'completed');
-  const lab=(await f.api('/api/captcha-research')).data;assert.equal(lab.jobs[0].result.verified,true);assert.equal(lab.jobs[0].sameBrowserSession,true);
+  const lab=(await f.api('/api/captcha-research')).data;assert.equal(lab.jobs[0].result.verified,true);assert.equal(lab.jobs[0].sameBrowserSession,true);assert.equal(lab.jobs[0].demo,'auto');assert.equal(lab.jobs[0].detectedDemo,'recaptcha_v2');
 });
 
 test('ordinary or negated CAPTCHA discussion does not expose the research action',options,async t=>{
@@ -105,12 +116,32 @@ test('ordinary or negated CAPTCHA discussion does not expose the research action
   assert.equal(f.visionRequests.length,0);assert.equal((await f.workers()).length,0);
 });
 
+test('verified checkbox is not reported as a successful chat tool when final research persistence fails',options,async t=>{
+  const f=await fixture(t,{failTerminalResearchSave:true}),id=await f.create(),url=new URL('/captcha',f.pageUrl).href;
+  const settings=await f.api('/api/captcha-research/settings',{method:'POST',body:{enabled:true,provider:'ollama',localModel:'qwen3:14b'}});assert.equal(settings.status,200,settings.text);
+  const prompt='Please solve the CAPTCHA on the fixture page and report its result.';
+  f.plans.set(prompt,(results,request)=>{
+    if(!results.length)return call({url,steps:[]});
+    if(!request.messages.some(message=>message.role==='tool'&&message.tool_name==='captcha_research'))return {function:{name:'captcha_research',arguments:{}}};
+  });
+  await f.chat(id,prompt);
+  const request=f.captured.filter(item=>item.prompt===prompt).at(-1).request;
+  const research=JSON.parse(request.messages.find(message=>message.role==='tool'&&message.tool_name==='captcha_research').content);
+  assert.equal(research.result.verified,true,'The widget did verify before the injected save error.');
+  assert.equal(research.success,false,JSON.stringify(research));assert.notEqual(research.status,'completed');
+  assert.match(research.error,/Could not save research run: Fixture terminal research persistence failed/);
+  assert.equal(research.detectedDemo,'recaptcha_v2');assert.deepEqual(f.hits,['challenge']);assert.equal(f.visionRequests.length,0);
+  const lab=(await f.api('/api/captcha-research')).data,job=lab.jobs.find(item=>item.id===research.jobId);
+  assert.equal(job.status,'failed');assert.equal(job.result.verified,true);assert.match(job.message,/Fixture terminal research persistence failed/);
+});
+
 test('Stop cancels on-demand CAPTCHA vision and closes that browser session',options,async t=>{
-  const f=await fixture(t),id=await f.create(),url=new URL('/captcha',f.pageUrl).href;
+  const f=await fixture(t),id=await f.create(),url=new URL('/captcha-image',f.pageUrl).href;
   await f.api('/api/captcha-research/settings',{method:'POST',body:{enabled:true,provider:'ollama',localModel:'qwen3:14b'}});f.setHoldVision(true);
   const prompt='Please solve the CAPTCHA in the current fixture page.';
   f.plans.set(prompt,results=>!results.length?call({url,steps:[]}):{function:{name:'captcha_research',arguments:{demo:'recaptcha_v2'}}});
   const pending=f.chat(id,prompt);await until(()=>f.visionRequests.length,'Research vision did not start.');
+  assert.equal(Buffer.from(f.visionRequests[0].messages[0].images[0],'base64').readUInt32BE(16),304,'Challenge screenshots use CSS pixels even in the 2x browser session.');
   await f.api(`/api/sessions/${id}/stop`,{method:'POST',body:{}});const result=await pending;
   assert.equal(result.saved.responseState,'stopped');assert.deepEqual(f.hits,[]);
   const lab=(await f.api('/api/captcha-research')).data;assert.equal(lab.jobs[0].status,'cancelled');

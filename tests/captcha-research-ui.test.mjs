@@ -14,11 +14,11 @@ const executable=process.env.VANTA_CHROMIUM_EXECUTABLE||(runtime&&path.join(runt
 const available=Boolean(runtime&&executable&&(await stat(executable).catch(()=>null))?.isFile());
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
-test('research panel keeps experiments optional, discloses transfers, and shows verified results, cancellation and audio honestly',{skip:available?false:'Bundled Chromium required',timeout:30000},async t=>{
+test('research panel defaults to automatic detection and distinguishes detection from verified results, cancellation and audio',{skip:available?false:'Bundled Chromium required',timeout:30000},async t=>{
   const {chromium}=createRequire(path.join(runtime,'package.json'))('playwright');
   const requests=[],jobs=[];
   let settings={enabled:false,provider:'ollama',localModel:'qwen3.8:27b',openaiModel:'gpt-6.1-sol',geminiModel:'gemini-2.5-flash'},keyStored=false;
-  const demos=[{id:'text',name:'Text CAPTCHA',url:'https://2captcha.com/demo/normal'},{id:'complicated_text',name:'Distorted text'},{id:'recaptcha_v2',name:'reCAPTCHA v2 demo'},{id:'puzzle',name:'Slider puzzle'},{id:'audio',name:'Audio transcription'}];
+  const demos=[{id:'auto',name:'Auto-detect challenge',url:'https://2captcha.com/demo/normal'},{id:'text',name:'Text CAPTCHA',url:'https://2captcha.com/demo/normal'},{id:'complicated_text',name:'Distorted text'},{id:'recaptcha_v2',name:'reCAPTCHA v2 demo'},{id:'puzzle',name:'Slider puzzle'},{id:'audio',name:'Audio transcription'}];
   const server=http.createServer(async(req,res)=>{
     try{
       const json=data=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(data));};
@@ -50,19 +50,27 @@ test('research panel keeps experiments optional, discloses transfers, and shows 
   await (await revealControl(page,'#research-open')).click();
   await page.locator('#research-save:enabled').waitFor();
   assert.equal(await page.locator('#research-enabled').isChecked(),false);assert.equal(await page.locator('#research-run').isDisabled(),true);
+  assert.equal(await page.locator('#research-demo').inputValue(),'auto');assert.match(await page.locator('#research-demo-description').textContent(),/Automatically detects.*text demo/);
   assert.match(await page.locator('#research-disclosure').textContent(),/on this computer.*No automatic cloud/);
   const requestsAtOpen=requests.length;await sleep(2200);assert.equal(requests.length,requestsAtOpen,'Disabled idle lab does not poll or run.');
   await (await revealControl(page,'label[for="research-enabled"]')).click();await (await revealControl(page,'#research-save')).click();await page.locator('#research-run:enabled').waitFor();
+  await (await revealControl(page,'#research-target-url')).fill('http://127.0.0.1:12345/research-fixture');assert.match(await page.locator('#research-demo-description').textContent(),/detects.*visible controls/);assert.equal(await page.locator('#research-run').textContent(),'Run research');
   await (await revealControl(page,'#research-run')).click();await page.locator('[data-id="job-1"] .research-cancel').waitFor();
   assert.equal(requests.filter(item=>item.url==='/api/captcha-research/jobs').length,1);assert.equal(await page.locator('#research-run').isDisabled(),true);
+  assert.deepEqual(requests.find(item=>item.url==='/api/captcha-research/jobs').body,{demo:'auto',url:'http://127.0.0.1:12345/research-fixture'});
+  jobs[0].detectedDemo='recaptcha_v2';jobs[0].detectionEvidence='Visible reCAPTCHA checkbox <img src=x onerror=alert(1)>';
+  await (await revealControl(page,'#research-refresh')).click();await page.locator('[data-id="job-1"] .research-job-detection').waitFor();
+  assert.equal(await page.locator('[data-id="job-1"] .research-job-detection').textContent(),'Detected: reCAPTCHA v2 demo');assert.match(await page.locator('[data-id="job-1"] .research-detection-evidence').textContent(),/Visible reCAPTCHA checkbox <img/);assert.equal(await page.locator('[data-id="job-1"] .research-detection-evidence img').count(),0);assert.equal(await page.locator('[data-id="job-1"] .research-job-state').textContent(),'Running');
   const elapsedBefore=await page.locator('.research-elapsed').first().textContent();
   await page.waitForFunction(previous=>{const value=document.querySelector('.research-elapsed')?.textContent;return Boolean(value)&&value!==previous;},elapsedBefore,{timeout:5000});
   assert.notEqual(await page.locator('.research-elapsed').first().textContent(),elapsedBefore);
   await (await revealControl(page,'.research-cancel')).click();await page.waitForFunction(()=>document.querySelector('[data-id="job-1"]')?.dataset.status==='cancelled');assert.equal(await page.locator('.research-cancel').count(),0);
+  await (await revealControl(page,'#research-target-url')).fill('');await (await revealControl(page,'#research-demo')).selectOption('text');assert.match(await page.locator('#research-demo-description').textContent(),/Demo page:/);assert.equal(await page.locator('#research-run').textContent(),'Run demo');
   await (await revealControl(page,'#research-provider')).selectOption('gemini');assert.match(await page.locator('#research-disclosure').textContent(),/Google Gemini receives.*screenshots/);assert.equal(await page.locator('#research-run').isDisabled(),true);
   await (await revealControl(page,'#research-google-key')).fill('test-key-not-real');await (await revealControl(page,'#research-save')).click();await page.locator('#research-run:enabled').waitFor();
   assert.equal(await page.locator('#research-google-key').inputValue(),'');assert.match(await page.locator('#research-google-key-status').textContent(),/saved securely/);
   await (await revealControl(page,'#research-run')).click();await page.locator('[data-id="job-2"]').waitFor();
+  assert.deepEqual(requests.filter(item=>item.url==='/api/captcha-research/jobs').at(-1).body,{demo:'text'});
   jobs[0].status='unverified';jobs[0].message='The provider answered, but the demo did not confirm success.';jobs[0].endedAt=new Date().toISOString();jobs[0].result={verified:false};
   await (await revealControl(page,'#research-refresh')).click();await page.waitForFunction(()=>document.querySelector('[data-id="job-2"] .research-job-state')?.textContent==='Not verified');
   assert.doesNotMatch(await page.locator('[data-id="job-2"]').textContent(),/Verified/);

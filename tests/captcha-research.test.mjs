@@ -22,26 +22,39 @@ const workerSource=`import {createInterface} from 'node:readline';
 import {appendFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 const mode=process.env.VANTA_CAPTCHA_FIXTURE_MODE||'verified';
+const detectedDemo=process.env.VANTA_CAPTCHA_FIXTURE_DETECTED||'';
 const png=${JSON.stringify(PNG)};
-let demo='text';
+let demo='text',acts=0;
 const lines=createInterface({input:process.stdin,crlfDelay:Infinity});
 for await(const line of lines){
   const input=JSON.parse(line),action=input.action;
   await appendFile(path.join(process.env.VANTA_HOME,'worker-actions.jsonl'),JSON.stringify(action)+'\\n');
   if(action.kind==='close'){process.stdout.write(JSON.stringify({id:input.id,ok:true,result:{closed:true}})+'\\n');break;}
-  if(action.kind==='open')demo=action.demo;
+  if(action.kind==='open'){demo=action.demo;acts=0;}
+  if(action.kind==='act')acts++;
   if(mode==='stall')continue;
   if(mode==='error'){process.stdout.write(JSON.stringify({id:input.id,ok:false,error:'Fixture browser failed.'})+'\\n');continue;}
   const result={demo,url:'https://2captcha.com/demo/normal',state:mode==='unsupported'?'unsupported':action.kind==='act'&&mode==='verified'?'verified':'challenge',stage:'text',prompt:'Return a JSON object with the visible text.',actionSchema:{type:'object',properties:{text:{type:'string'}}},imageBase64:mode==='oversized'?'A'.repeat(5000000):png,attemptedActions:action.kind==='act'?1:0};
+  if(detectedDemo){result.detectedDemo=detectedDemo;result.detectionEvidence='Observed a visible reCAPTCHA checkbox frame.';}
+  if(mode==='detected-checkbox'||mode==='detected-tiles'){
+    result.state=acts>=(mode==='detected-tiles'?2:1)?'verified':'challenge';
+    result.stage=acts===0?'checkbox':result.state==='verified'?'verified':'tiles';
+    result.prompt=result.stage==='tiles'?'Select the matching visible image tiles.':'The visible checkbox is unchecked.';
+    result.actionSchema=result.stage==='tiles'?{tiles:'array',action:'submit'}:{action:'submit'};
+  }
+  if(mode==='unknown'||mode==='ambiguous'){
+    result.state='unsupported';result.stage='unavailable';
+    result.detectionEvidence=mode==='unknown'?'No supported challenge controls were observed.':'Multiple supported challenge types are visible; no unique target was chosen.';
+  }
   if(result.state==='verified')result.evidence='The host page shows an explicit verification success message.';
-  if(result.state==='unsupported')result.evidence='Fixture challenge layout is unsupported.';
+  if(result.state==='unsupported')result.evidence=result.detectionEvidence||'Fixture challenge layout is unsupported.';
   process.stdout.write(JSON.stringify({id:input.id,ok:true,result})+'\\n');
 }
 `;
 
 // The fixture has no access to production keys, models, browser profile or jobs.
 // Provider requests stay on loopback and the worker is a deterministic child.
-async function fixture({mode='verified',localError=false,localText='{"text":"abc"}',modelDelay=false,envKey=true,googleEnv=false,vision=true,cloudError=false,finalSaveDelay=false}={}){
+async function fixture({mode='verified',detectedDemo='',localError=false,localText='{"text":"abc"}',modelDelay=false,envKey=true,googleEnv=false,vision=true,cloudError=false,finalSaveDelay=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-captcha-test-'));
   // Use the bundle's source policy so new server imports are included while
   // user data, credentials, projects, runtimes and caches remain excluded.
@@ -96,7 +109,7 @@ async function fixture({mode='verified',localError=false,localText='{"text":"abc
   const port=await freePort(),base=`http://127.0.0.1:${port}`;let app,logs='';
   const env={...process.env};
   for(const key of Object.keys(env))if(key.startsWith('VANTA_')||/API_KEY|TOKEN|PASSWORD|SECRET/.test(key))delete env[key];
-  Object.assign(env,{OPENAI_API_KEY:envKey?'vanta-test-key':'',GOOGLE_API_KEY:googleEnv?'vanta-gemini-test-key':'',GEMINI_API_KEY:'',VANTA_HOME:dir,VANTA_SOURCE_ROOT:dir,VANTA_PUBLIC_ROOT:path.join(dir,'public'),VANTA_NODE_BINARY:process.execPath,PORT:String(port),OPEN_BROWSER:'0',OLLAMA_BASE:`http://127.0.0.1:${local.address().port}`,VANTA_OPENAI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1`,VANTA_GEMINI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1beta`,VANTA_CAPTCHA_FIXTURE_MODE:mode});
+  Object.assign(env,{OPENAI_API_KEY:envKey?'vanta-test-key':'',GOOGLE_API_KEY:googleEnv?'vanta-gemini-test-key':'',GEMINI_API_KEY:'',VANTA_HOME:dir,VANTA_SOURCE_ROOT:dir,VANTA_PUBLIC_ROOT:path.join(dir,'public'),VANTA_NODE_BINARY:process.execPath,PORT:String(port),OPEN_BROWSER:'0',OLLAMA_BASE:`http://127.0.0.1:${local.address().port}`,VANTA_OPENAI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1`,VANTA_GEMINI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1beta`,VANTA_CAPTCHA_FIXTURE_MODE:mode,VANTA_CAPTCHA_FIXTURE_DETECTED:detectedDemo});
   async function api(route,method='GET',body,headers={}){const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});const raw=await response.arrayBuffer(),bytes=Buffer.from(raw),text=bytes.toString('utf8');let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text,bytes,headers:response.headers};}
   async function start(){app=spawn(process.execPath,[path.join(dir,'server.mjs')],{cwd:dir,env,windowsHide:true,stdio:['ignore','pipe','pipe']});app.stdout.on('data',chunk=>logs+=chunk);app.stderr.on('data',chunk=>logs+=chunk);await until(async()=>{if(app.exitCode!==null)throw Error(logs);try{return (await api('/api/instance')).status===200;}catch{return false;}},'Fixture did not start: '+logs);}
   async function stop(){
@@ -122,6 +135,7 @@ async function fixture({mode='verified',localError=false,localText='{"text":"abc
 test('research is optional, disabled by default, and does not launch a provider or browser',async t=>{
   const f=await fixture();t.after(f.cleanup);const state=await f.state();
   assert.equal(state.settings.enabled,false);assert.equal(state.settings.provider,'ollama');assert.ok(state.demos.length>=4);
+  assert.equal(state.demos[0].id,'auto');
   const reply=await f.api('/api/captcha-research/jobs','POST',{demo:'text'});assert.ok(reply.status>=400&&reply.status<500,reply.text);
   assert.equal(f.localCalls.length,0);assert.equal(f.cloudCalls.length,0);assert.deepEqual(await f.actions(),[]);
 });
@@ -135,6 +149,57 @@ test('a local research run requires verified page evidence and records isolated 
   const actions=await f.actions();assert.equal(actions.filter(a=>a.kind==='act').length,1);assert.deepEqual(actions.find(a=>a.kind==='act').response,{text:'abc'});
   assert.ok(!JSON.stringify(await f.state()).includes(PNG),'Raw image data must not inflate job listings.');
   const screenshot=await f.api(job.screenshotUrl||`/api/captcha-research/jobs/${job.id}/screenshot`);assert.equal(screenshot.status,200);assert.equal(screenshot.headers.get('content-type'),'image/png');assert.equal(screenshot.bytes.toString('base64'),PNG);
+});
+
+test('automatic and mismatched requests persist detection and complete the observed stage transitions',async t=>{
+  const f=await fixture({mode:'detected-tiles',detectedDemo:'recaptcha_v2',localText:'{"tiles":[0,4,8],"action":"submit"}'});t.after(f.cleanup);await f.settings();
+  const ids=[];
+  for(const requested of [undefined,'auto','text']){
+    const target='https://research.example/challenge';
+    const response=await f.api('/api/captcha-research/jobs','POST',{url:target,...(requested===undefined?{}:{demo:requested})});
+    assert.equal(response.status,202,response.text);const job=await f.finished(response.data.job.id);ids.push(job.id);
+    assert.equal(job.demo,requested??'auto');assert.equal(job.detectedDemo,'recaptcha_v2');assert.match(job.detectionEvidence,/visible reCAPTCHA checkbox/);
+    assert.equal(job.status,'completed',JSON.stringify(job));assert.equal(job.result.verified,true);assert.equal(job.cleanupComplete,true);
+    assert.equal(job.modelCalls,1,'Only the image task needs inference; opening the observed checkbox does not.');
+    assert.equal(job.provider,'ollama');assert.equal(job.model,LOCAL_MODEL);assert.ok(job.events.some(event=>/detect/i.test(event.message)&&/reCAPTCHA/i.test(event.message)));
+  }
+  assert.equal(f.localCalls.length,3);assert.equal(f.cloudCalls.length,0);
+  const actions=await f.actions();assert.deepEqual(actions.filter(action=>action.kind==='open').map(action=>action.demo),['auto','auto','text']);
+  assert.deepEqual(actions.filter(action=>action.kind==='act').map(action=>action.response),Array.from({length:3},()=>[{action:'submit'},{tiles:[0,4,8],action:'submit'}]).flat());
+  await f.restart();const restored=await f.state();
+  for(const id of ids){const job=restored.jobs.find(item=>item.id===id);assert.equal(job.detectedDemo,'recaptcha_v2');assert.match(job.detectionEvidence,/visible reCAPTCHA checkbox/);assert.equal(job.result.verified,true);}
+  assert.equal(f.localCalls.length,3,'Restoring detected run history must not re-execute it.');
+});
+
+test('an observed checkbox that verifies immediately completes without a vision call',async t=>{
+  const f=await fixture({mode:'detected-checkbox',detectedDemo:'recaptcha_v2'});t.after(f.cleanup);await f.settings();
+  const job=await f.finished((await f.run({demo:'auto',url:'https://research.example/challenge'})).id);
+  assert.equal(job.status,'completed',JSON.stringify(job));assert.equal(job.result.verified,true);assert.equal(job.detectedDemo,'recaptcha_v2');
+  assert.equal(job.modelCalls,0);assert.equal(f.localCalls.length,0);assert.equal(f.cloudCalls.length,0);
+  assert.deepEqual((await f.actions()).filter(action=>action.kind==='act').map(action=>action.response),[{action:'submit'}]);
+});
+
+test('a checkbox stage without validated detection does not use automatic interaction',async t=>{
+  const f=await fixture({mode:'detected-checkbox',localText:'{"action":"submit"}'});t.after(f.cleanup);await f.settings();
+  const job=await f.finished((await f.run({demo:'auto'})).id);
+  assert.equal(job.status,'completed',JSON.stringify(job));assert.equal(job.result.verified,true);assert.equal(job.modelCalls,1);assert.equal(f.localCalls.length,1);
+  assert.equal(job.detectedDemo??null,null);
+});
+
+test('unknown and ambiguous automatic detection stay unverified without model calls or browser actions',async t=>{
+  for(const mode of ['unknown','ambiguous']){
+    const f=await fixture({mode});t.after(f.cleanup);await f.settings();const job=await f.finished((await f.run({demo:'auto',url:'https://research.example/challenge'})).id);
+    assert.equal(job.status,'unverified',JSON.stringify(job));assert.equal(job.result.verified,false);assert.equal(job.detectedDemo??null,null);
+    assert.match(job.detectionEvidence,mode==='unknown'?/No supported challenge/:/Multiple supported challenge/);
+    assert.equal(job.modelCalls,0);assert.equal(f.localCalls.length,0);assert.equal(f.cloudCalls.length,0);assert.equal((await f.actions()).filter(action=>action.kind==='act').length,0);
+  }
+});
+
+test('invalid detected challenge metadata fails before inference or interaction',async t=>{
+  const f=await fixture({mode:'detected-checkbox',detectedDemo:'audio'});t.after(f.cleanup);await f.settings();
+  const job=await f.finished((await f.run({demo:'auto'})).id);
+  assert.equal(job.status,'failed',JSON.stringify(job));assert.notEqual(job.result?.verified,true);assert.equal(f.localCalls.length,0);assert.equal(f.cloudCalls.length,0);
+  assert.equal((await f.actions()).filter(action=>action.kind==='act').length,0);assert.match(job.message,/detect|challenge type/i);
 });
 
 test('terminal research results publish only after final persistence and cleanup, preserving late cancellation and immediate reuse',async t=>{
