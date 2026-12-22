@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const {bionicConfiguration,readAgentStream}=await import(pathToFileURL(path.join(root,'tools/bionic-agent.mjs')));
+const {bionicConfiguration,readAgentStream,createBionicCheckpointObserver}=await import(pathToFileURL(path.join(root,'tools/bionic-agent.mjs')));
 const request={runEnabled:true,readOnly:false,workspace:path.resolve('project'),stateDir:path.resolve('state'),objective:'Fix and test the parser.',model:'qwen3.5:4b',baseUrl:'http://127.0.0.1:11434/v1'};
 test('Bionic uses the selected local model and an isolated agent configuration',()=>{const cfg=bionicConfiguration(request,{contextLength:8192,vision:true});assert.equal(cfg.catalog.models['vanta-local'].baseUrl,request.baseUrl);assert.equal(cfg.catalog.models['vanta-local'].model,request.model);assert.equal(cfg.catalog.models['vanta-local'].maxOutputTokens,4096);assert.equal(cfg.catalog.models['vanta-local'].vision,true);assert.equal(cfg.settings.agent.webSearchEnabled,false);assert.equal(cfg.settings.agent.explorationSubagentEnabled,false);assert.equal(cfg.launch.workingDirectory,request.workspace);});
 test('Bionic rejects cloud endpoints, cloud models, read-only roles and missing Run',()=>{for(const changes of [{baseUrl:'https://api.openai.com/v1'},{baseUrl:'http://localhost:1234/v1'},{baseUrl:'http://127.0.0.1:1234/v1?forward=remote'},{model:'qwen-cloud'},{runEnabled:false},{readOnly:true},{workspace:'relative'}])assert.throws(()=>bionicConfiguration({...request,...changes}));});
@@ -45,4 +45,13 @@ test('Bionic identifies only the exact expected model watcher race before any to
  const stream=prefix=>response([...prefix,failure].map(JSON.stringify).join('\n'));
  await assert.rejects(readAgentStream(stream([]),()=>{},{expectedModel:'fixture-model'}),error=>error.code==='BIONIC_MODEL_NOT_READY'&&error.retryableBeforeExecution===true);
  for(const [prefix,options] of [[[],{}],[[],{expectedModel:'different-model'}],[[start('read_file_lines')],{expectedModel:'fixture-model'}],[[start()],{expectedModel:'fixture-model'}]])await assert.rejects(readAgentStream(stream(prefix),()=>{},options),error=>error.code!=='BIONIC_MODEL_NOT_READY'&&!error.retryableBeforeExecution);
+});
+
+test('Bionic awaits durable tool receipts and only confirms the remote stop after its complete terminal stream',async()=>{
+ const seen=[],pending=new Map(),journal={begin:async(name,args,options)=>{await new Promise(resolve=>setTimeout(resolve,2));const id='op'+seen.length;pending.set(id,options);seen.push({phase:'begin',name,...options});return id;},complete:async(id,result)=>{assert.ok(pending.has(id));seen.push({phase:'complete',...result});pending.delete(id);}};
+ const observer=createBionicCheckpointObserver(journal,event=>seen.push({phase:'progress',...event}));
+ let terminal=false;
+ await readAgentStream(records([start(),execution(),ended(),event('modelOutput',{content:'a'}),event('modelOutput',{content:'a'})]),observer,{onTerminal:()=>{terminal=true;assert.equal(pending.size,0);}});
+ assert.equal(terminal,true);assert.equal(seen[0].effect,'write');assert.equal(seen[1].success,true);assert.deepEqual(seen.filter(item=>item.phase==='progress').map(item=>item.sequence),[1,2]);
+ terminal=false;await assert.rejects(readAgentStream(response(JSON.stringify(start())+'\n'),observer,{onTerminal:()=>{terminal=true;}}));assert.equal(terminal,false);assert.equal(pending.size,1);
 });

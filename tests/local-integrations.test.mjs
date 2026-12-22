@@ -17,11 +17,12 @@ async function fixture(t){
  const resolveSelection=async(id,file,{directory})=>{const base=id==='selected-folder'?original:id==='selected-file'?path.join(original,'notes.txt'):null;if(!base)throw new Error('Unknown selection');if(directory&&id!=='selected-folder')throw new Error('Not a folder');const full=id==='selected-file'?base:path.resolve(base,file);if(id==='selected-file'&&file&&file!=='notes.txt')throw new Error('Selected file has no children');const rel=path.relative(id==='selected-file'?original:base,full);if(rel.startsWith('..')||path.isAbsolute(rel))throw new Error('Selection scope violation');await lstat(full);return {full};};
  const service=createLocalIntegrations({providers,coding,knowledge,projectsDir,resolveSelection,resolveModel:async(model,context)=>{calls.push({method:'resolveModel',model,context});return {model:'fixture',baseUrl:'http://127.0.0.1:1234/v1'};}});
  const context={ownerId:'chat-one',computerEnabled:true,runEnabled:true,model:'lmstudio::fixture',project:'my-project'};
- return {root,project,original,projectsDir,calls,coding,knowledge,providers,service,context};
+ coding.resume=async(id,context)=>{calls.push({method:'coding.resume',id,context});return {success:true,job:{id:'resumed-job',previousJobId:id,status:'queued'}};};
+ return {root,project,original,projectsDir,calls,coding,knowledge,providers,service,context,jobs};
 }
 
 test('local integration schemas and status expose real component readiness separately',async t=>{
- const f=await fixture(t);assert.equal(LOCAL_INTEGRATION_TOOL_NAMES.size,7);assert.equal(LOCAL_INTEGRATION_READ_NAMES.has('knowledge_import'),false);const result=await f.service.status();assert.equal(result.localOnly,true);assert.equal(result.providers.online,true);assert.equal(result.knowledge.ready,true);
+ const f=await fixture(t);assert.equal(LOCAL_INTEGRATION_TOOL_NAMES.size,8);assert.equal(LOCAL_INTEGRATION_READ_NAMES.has('knowledge_import'),false);const result=await f.service.status();assert.equal(result.localOnly,true);assert.equal(result.providers.online,true);assert.equal(result.knowledge.ready,true);
  f.knowledge.status=async()=>{throw new Error('Knowledge unavailable');};const degraded=await f.service.status();assert.equal(degraded.knowledge.success,false);assert.equal(degraded.providers.online,true);
 });
 
@@ -63,6 +64,27 @@ test('selected original folders authorize coding only for that attachment',async
  assert.equal((await f.service.execute('coding_agent_start',{objective:'Fix',selectionId:'missing'},context)).code,'INTEGRATION_SELECTION_REQUIRED');
  assert.equal((await f.service.execute('coding_agent_start',{objective:'Fix',selectionId:'selected-file'},context)).code,'INTEGRATION_FOLDER_REQUIRED');
  const result=await f.service.execute('coding_agent_start',{objective:'Fix',selectionId:'selected-folder',engine:'cline'},context);assert.equal(result.success,true);assert.equal(f.calls.find(call=>call.method==='coding.start').args.workspace,f.original);
+});
+
+test('resume preserves owner, permissions and the currently attached canonical workspace',async t=>{
+ const f=await fixture(t),job={id:'recoverable',ownerId:'chat-one',workspace:f.original,selectionId:'selected-folder',status:'stalled'};f.jobs.set(job.id,job);
+ const context={...f.context,project:null,localFiles:[{id:'selected-folder',kind:'folder'}]},args={jobId:job.id};
+ assert.equal((await f.service.execute('coding_agent_resume',args,{...context,runEnabled:false})).code,'INTEGRATION_RUN_REQUIRED');
+ assert.equal((await f.service.execute('coding_agent_resume',args,{...context,readOnly:true})).code,'INTEGRATION_READ_ONLY');
+ assert.equal((await f.service.execute('coding_agent_resume',args,{...context,computerEnabled:false})).code,'INTEGRATION_COMPUTER_REQUIRED');
+ assert.equal((await f.service.execute('coding_agent_resume',args,{...context,ownerId:'another-chat'})).code,'INTEGRATION_JOB_SCOPE');
+ assert.equal((await f.service.execute('coding_agent_resume',args,{...context,localFiles:[]})).code,'INTEGRATION_SELECTION_REQUIRED');
+ job.workspace=f.project;assert.equal((await f.service.execute('coding_agent_resume',args,context)).code,'INTEGRATION_RECOVERY_SCOPE');job.workspace=f.original;
+ assert.equal(f.calls.length,0);const signal=new AbortController().signal,result=await f.service.execute('coding_agent_resume',args,{...context,signal});
+ assert.equal(result.job.previousJobId,job.id);assert.equal(result.job.status,'queued');assert.equal(f.calls[0].method,'coding.resume');assert.equal(f.calls[0].context.signal,signal);assert.equal(f.calls[0].context.ownerId,'chat-one');
+});
+
+test('project resume uses the recorded project and preserves manager conflict errors',async t=>{
+ const f=await fixture(t);f.jobs.set('retry',{id:'retry',ownerId:'chat-one',workspace:f.project,project:'my-project',status:'interrupted'});
+ assert.equal((await f.service.execute('coding_agent_resume',{jobId:'retry'},{...f.context,project:'different-project'})).code,'INTEGRATION_PROJECT_SCOPE');
+ f.coding.resume=async()=>({success:false,code:'CODING_CHECKPOINT_CONFLICT',error:'A saved file changed.'});
+ assert.equal((await f.service.execute('coding_agent_resume',{jobId:'retry'},f.context)).code,'CODING_CHECKPOINT_CONFLICT');
+ assert.equal(f.calls.length,0);
 });
 
 test('knowledge import passes the exact assigned file and preserves originals',async t=>{

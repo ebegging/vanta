@@ -44,6 +44,8 @@ Create or merge these entries into your **local** Vanta `data/coding-harnesses.j
 
 Start a local Ollama model or LM Studio server, refresh **Settings → Local integrations**, and test a small task in a disposable project. Verify the actual changed file and command result. Workers accept request files created by Vanta; users do not need to construct job requests manually. Run permission enables project code execution and is not an operating-system sandbox.
 
+When updating an existing configured runtime, wait for its coding jobs to finish, retain a backup, then copy both workers and their `worker-checkpoint.mjs` and `worker_checkpoint.py` helpers together. Re-run the probes. Checkpoint support requires the updated adapters; updating only the Vanta EXE does not replace separately installed Cline/OpenHands worker files. Do not replace runtime configuration or credentials during this adapter update.
+
 ## Open WebUI knowledge service
 
 Copy `knowledge/` into its separate runtime folder. Install Python 3.12.16 and uv, then supply their actual executable paths:

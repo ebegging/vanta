@@ -1811,7 +1811,15 @@ const {recordCodingArtifacts}=await import('./tools/coding-artifacts.mjs');
 let lmProviderPromise,codingHarnessPromise,knowledgePromise,localIntegrationsPromise,codingHarnessInstance,knowledgeInstance;
 async function lmStudioProvider(){return lmProviderPromise??=import('./tools/local-provider.mjs').then(({createLocalProvider})=>createLocalProvider({home:root,modelStream}));}
 async function prepareCodingJob(input,{signal}){if(input.engine!=='cline')return {input};const {startOllamaCompatibleBridge}=await import('./tools/ollama-compatible-bridge.mjs');const bridge=await startOllamaCompatibleBridge({baseUrl:input.baseUrl,model:input.model,contextLength:16384,signal});return bridge?{input:{...input,baseUrl:bridge.baseUrl,apiKey:bridge.apiKey},dispose:bridge.close}:{input};}
-async function codingHarnesses(){return codingHarnessPromise??=import('./tools/coding-harness.mjs').then(({createCodingHarnesses})=>{const service=createCodingHarnesses({home:root,nodeBinary,acquireSlot:acquireInferenceSlot,prepareJob:prepareCodingJob,builtinWorkers:{bionic:path.join(sourceRoot,'tools/bionic-agent.mjs')}});codingHarnessInstance={...service,start:async(input,context)=>{if(input.engine==='bionic'){try{await(await import('./tools/bionic-agent.mjs')).ensureBionicRuntime({home:root,signal:context.signal});}catch(error){return {success:false,error:error.message,code:'BIONIC_RUNTIME_UNAVAILABLE'};}}return service.start(input,context);}};return codingHarnessInstance;});}
+async function codingHarnesses(){return codingHarnessPromise??=import('./tools/coding-harness.mjs').then(({createCodingHarnesses})=>{
+  const service=createCodingHarnesses({home:root,nodeBinary,acquireSlot:acquireInferenceSlot,prepareJob:prepareCodingJob,builtinWorkers:{bionic:path.join(sourceRoot,'tools/bionic-agent.mjs')}});
+  async function ensureRuntime(engine,context){if(engine==='bionic')await(await import('./tools/bionic-agent.mjs')).ensureBionicRuntime({home:root,signal:context?.signal});}
+  codingHarnessInstance={...service,start:async(input,context)=>{try{await ensureRuntime(input.engine,context);}catch(error){return {success:false,error:error.message,code:'BIONIC_RUNTIME_UNAVAILABLE'};}return service.start(input,context);},resume:async(id,context)=>{
+    const result=await service.job(id),job=result?.job||result;
+    if(job?.ownerId===context.ownerId&&context.runEnabled===true&&!context.readOnly&&job.recovery?.canResume===true){try{await ensureRuntime(job.engine,context);}catch(error){return {success:false,error:error.message,code:'BIONIC_RUNTIME_UNAVAILABLE'};}}
+    return service.resume(id,context);
+  }};return codingHarnessInstance;
+});}
 async function knowledgeServices(){return knowledgePromise??=import('./tools/knowledge-services.mjs').then(({createKnowledgeServices})=>knowledgeInstance=createKnowledgeServices({home:root,acquireSlot:acquireInferenceSlot}));}
 async function resolveCodingModel(model){
   if(String(model).startsWith('lmstudio::')){const selected=await(await lmStudioProvider()).resolveModel(model);return {model:selected.apiModel,baseUrl:selected.baseUrl.replace(/\/$/,'')+'/v1'};}
@@ -1822,6 +1830,24 @@ async function resolveCodingModel(model){
   return {model,baseUrl:endpoint.origin+'/v1'};
 }
 async function localIntegrations(){return localIntegrationsPromise??=(async()=>createLocalIntegrations({providers:await lmStudioProvider(),coding:await codingHarnesses(),knowledge:await knowledgeServices(),projectsDir,resolveSelection:async(...args)=>(await localFileRegistry()).resolve(...args),resolveModel:resolveCodingModel}))();}
+async function resumeCodingJobFromSettings(id){
+  const result=await(await codingHarnesses()).job(id),job=result?.job||result;
+  if(!job?.id)return {success:false,code:'INTEGRATION_JOB_REQUIRED',error:'That coding job no longer exists.'};
+  const team=teamStore.tasks.find(task=>('team:'+task.id===job.ownerId||(task.sourceChat?.sessionId===job.ownerId))&&((task.codingJobs||[]).some(item=>item.id===id)||(task.actions||[]).some(item=>item.jobId===id)));
+  const session=findSession(job.ownerId);
+  if(!team&&!session)return {success:false,code:'INTEGRATION_JOB_SCOPE',error:'The original conversation or team is no longer available. Inspect the workspace before creating another task.'};
+  if(active.has(job.ownerId)||team&&['queued','running'].includes(team.status))return {success:false,code:'INTEGRATION_OWNER_BUSY',error:'Wait for the owning chat or team to finish before resuming this coding job.'};
+  const latest=session&&[...session.messages].reverse().find(message=>message.role==='assistant'&&!message.regenerationAttempt);
+  const permissions=team?{computer:team.computer,run:team.run,agent:true}:latest?.execution?.permissions||{};
+  const context={ownerId:job.ownerId,computerEnabled:permissions.agent===true&&permissions.computer===true,runEnabled:permissions.run===true,readOnly:team?.readOnly===true,localFiles:team?.localFiles||session?.localFiles||[],project:team?.type==='project'?team.project:job.project};
+  const value=await(await localIntegrations()).execute('coding_agent_resume',{jobId:id},context);
+  if(value.success!==false){
+    const container=team||latest;await captureCodingJobEvidence(container,value,context);
+    if(team)await saveTeams();else await save();
+    value.message='Recovery job queued after checkpoint validation. The original failure remains recorded; completion still needs verification.';
+  }
+  return value;
+}
 async function lmStudioTurn(request,signal,onPart,preferenceTarget){
   const release=await acquireInferenceSlot(signal);
   try{return await(await lmStudioProvider()).chatTurn(request,signal,onPart,{preferenceTarget,transportOptions:localInferenceTransport('LM Studio',request,onPart,preferenceTarget),onRequest:body=>{if(preferenceTarget)preferenceTarget.preferenceContext=capturePreferenceContext(body,{provider:'lmstudio',protocol:'chat-completions'});}});}
@@ -4873,7 +4899,7 @@ async function captureCodingJobEvidence(container,result,context){
   return evidence;
 }
 async function refreshCodingJobEvidence(container,context){
-  const ids=new Set([...(container.codingJobs||[]).map(job=>job.id),...(container.actions||[]).filter(action=>['coding_agent_start','coding_agent_status'].includes(action.tool)).map(action=>action.jobId)].filter(Boolean));
+  const ids=new Set([...(container.codingJobs||[]).map(job=>job.id),...(container.actions||[]).filter(action=>['coding_agent_start','coding_agent_status','coding_agent_resume'].includes(action.tool)).map(action=>action.jobId)].filter(Boolean));
   if(!ids.size)return;
   const service=await codingHarnesses();
   for(const id of ids)await captureCodingJobEvidence(container,await service.job(id),context);
@@ -5379,7 +5405,7 @@ async function generate(req, res, session, regenerate) {
               if(name==='python_run')Object.assign(action,pythonExecutionFields(value,args.code));
               assistant.actions.push(action);
               Object.assign(action,computerActionFields(value));
-              if(['coding_agent_start','coding_agent_status'].includes(name))await captureCodingJobEvidence(assistant,value,{ownerId:session.id,localFiles:localItems});
+              if(['coding_agent_start','coding_agent_status','coding_agent_resume'].includes(name))await captureCodingJobEvidence(assistant,value,{ownerId:session.id,localFiles:localItems});
               if(name==='file_write')action.workspace=value.workspace;
               streamEvent(res,{type:'agent_actions',actions:assistant.actions});
               if(name.startsWith('browser_'))assistant.webUsed=true;
@@ -6303,7 +6329,7 @@ async function agentRole(task, role, stageNotes) {
         if(task.type==='local-edit'&&!LOCAL_PATH_TOOL_NAMES.has(name)){action.original=true;action.localFiles=task.localFiles;if(name==='python_run')action.workspaceIntent='originals:'+task.localFiles.map(item=>item.id).join(',');}
         task.actions??=[];task.actions.push(action);
       }
-      if(['coding_agent_start','coding_agent_status'].includes(name))await captureCodingJobEvidence(task,result,{ownerId:task.sourceChat?.sessionId||'team:'+task.id,localFiles:task.localFiles||[],project:task.project,role:role.id});
+      if(['coding_agent_start','coding_agent_status','coding_agent_resume'].includes(name))await captureCodingJobEvidence(task,result,{ownerId:task.sourceChat?.sessionId||'team:'+task.id,localFiles:task.localFiles||[],project:task.project,role:role.id});
       if(originalRecovery&&localEditDefinitions.some(item=>item.function.name===name)){
         const originalAction=task.actions?.at(-1);
         result=await recoverOriginalTool(originalRecovery,{name,args,value:result,ids:task.localFiles.map(item=>item.id),tools,signal,context,record:async action=>{task.actions??=[];task.actions.push({...action,agentRole:role.id});await teamEvent(task,'Read-only recovery: '+action.tool,role.id);}});
@@ -6761,9 +6787,9 @@ server.on('request',async (req, res) => {
     if (req.method === 'GET' && staticFiles[pathname]) return await serveStatic(res, pathname);
     if(req.method==='GET'&&pathname==='/api/local-integrations')return json(res,200,await(await localIntegrations()).status());
     if(req.method==='GET'&&pathname==='/api/local-integrations/jobs')return json(res,200,await(await codingHarnesses()).list());
-    const integrationJob=pathname.match(/^\/api\/local-integrations\/jobs\/([a-zA-Z0-9_-]+)(\/cancel)?$/);
+    const integrationJob=pathname.match(/^\/api\/local-integrations\/jobs\/([a-zA-Z0-9_-]+)(\/(?:cancel|resume))?$/);
     if(integrationJob&&req.method==='GET'&&!integrationJob[2])return json(res,200,await(await codingHarnesses()).job(integrationJob[1]));
-    if(integrationJob&&req.method==='POST'&&integrationJob[2]){const value=await(await codingHarnesses()).cancel(integrationJob[1]);return json(res,value.success===false?409:200,value);}
+    if(integrationJob&&req.method==='POST'&&integrationJob[2]){const value=integrationJob[2]==='/resume'?await resumeCodingJobFromSettings(integrationJob[1]):await(await codingHarnesses()).cancel(integrationJob[1]);return json(res,value.success===false?409:200,value);}
     if(req.method==='POST'&&pathname==='/api/local-integrations/provider/config'){const value=await(await lmStudioProvider()).saveConfig(await bodyJson(req));return json(res,200,value);}
     if(req.method==='POST'&&['/api/local-integrations/provider/start','/api/local-integrations/provider/stop'].includes(pathname)){
       const {createLMStudioRuntime}=await import('./tools/lmstudio-runtime.mjs'),provider=await(await lmStudioProvider()).status(),runtime=createLMStudioRuntime({home:root});

@@ -10,7 +10,7 @@ import {cp,lstat,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 
 const source=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const MODEL='lmstudio::integration-fixture';
-const names=['integration_status','coding_agent_start','coding_agent_status','coding_agent_cancel','knowledge_collections','knowledge_import','knowledge_search'];
+const names=['integration_status','coding_agent_start','coding_agent_status','coding_agent_cancel','coding_agent_resume','knowledge_collections','knowledge_import','knowledge_search'];
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const tool=(name,args={})=>({name,args});
 async function port(){const listener=net.createServer();await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));const value=listener.address().port;await new Promise(resolve=>listener.close(resolve));return value;}
@@ -26,6 +26,7 @@ export function createCodingHarnesses({home}){
  return {busy:()=>0,shutdown:async()=>{},status:async()=>({success:true,engines:{cline:{available:true},openhands:{available:true},bionic:{available:true}}}),
  list:async()=>({success:true,jobs:[...jobs.values()]}),job:async id=>({success:jobs.has(id),job:jobs.get(id)||null}),
  start:async(args,context)=>{await record('coding.start',{...args,signalPresent:!!context.signal,runEnabled:context.runEnabled});const job={...args,id:'fixture-job-'+(++serial),status:'completed',output:'Synthetic coding job complete; no files edited.'};if(args.objective.includes('FIXTURE_WRITE_ARTIFACT')||args.objective.includes('FIXTURE_WRONG_HASH')){const file=path.join(args.workspace,'generated.js'),content='export const generated = 42;\n';await writeFile(file,content);Object.assign(job,{success:true,exitCode:0,summary:'Created generated.js.',output:'Created generated.js.',artifacts:[{path:file,sha256:args.objective.includes('FIXTURE_WRONG_HASH')?'0'.repeat(64):createHash('sha256').update(content).digest('hex')}]});}jobs.set(job.id,job);return {success:true,job};},
+ resume:async(id,context)=>{const old=jobs.get(id);if(!old||old.ownerId!==context.ownerId)return {success:false,code:'INTEGRATION_JOB_SCOPE'};await record('coding.resume',{id,ownerId:context.ownerId,runEnabled:context.runEnabled});const job={...old,id:'fixture-job-'+(++serial),previousJobId:id,status:'queued'};jobs.set(job.id,job);return {success:true,job};},
  cancel:async id=>{await record('coding.cancel',{id});return {success:jobs.has(id),cancelled:jobs.has(id)};}};
 }
 `;
@@ -106,6 +107,17 @@ test('real Vanta server integrates local provider, delegated jobs and selected d
  });
  await t.test('Run disabled cannot start an injected delegated coding call',async()=>{
   f.setPlan(({results})=>results.length?[]:[tool('coding_agent_start',{project:'unselected',objective:'A synthetic task',engine:'cline'})]);const before=(await f.trace()).filter(item=>item.method==='coding.start').length;const chat=await f.chat('Try a local coding inspection.',{run:false});assert.equal((await f.trace()).filter(item=>item.method==='coding.start').length,before);assert.equal(chat.message.actions.find(action=>action.tool==='coding_agent_start')?.success,false);
+ });
+ await t.test('settings resumes a linked coding job and rechecks saved Run and original selection scope',async()=>{
+  const jobs=(await f.api('/api/local-integrations/jobs')).data.jobs,job=jobs.find(item=>item.ownerId===owned.sessionId);
+  const resumed=await f.api('/api/local-integrations/jobs/'+job.id+'/resume',{});assert.equal(resumed.status,200,resumed.text);assert.equal(resumed.data.job.previousJobId,job.id);assert.equal(resumed.data.job.status,'queued');assert.match(resumed.data.message,/original failure remains/);
+  const trace=await f.trace();assert.equal(trace.at(-1).method,'coding.resume');assert.equal(trace.at(-1).args.ownerId,owned.sessionId);assert.equal(trace.at(-1).args.runEnabled,true);
+  assert.equal((await f.api('/api/local-integrations/jobs/'+job.id+'/resume',{}, {origin:'https://unrelated.example'})).status,403);
+  f.setPlan(()=>[]);await f.chat('Report current status.',{run:false},owned.sessionId);
+  const denied=await f.api('/api/local-integrations/jobs/'+job.id+'/resume',{});assert.equal(denied.status,409,denied.text);assert.equal(denied.data.code,'INTEGRATION_RUN_REQUIRED');
+  await f.chat('Report current status.',{run:true,localFiles:[]},owned.sessionId);
+  const detached=await f.api('/api/local-integrations/jobs/'+job.id+'/resume',{});assert.equal(detached.status,409,detached.text);assert.equal(detached.data.code,'INTEGRATION_SELECTION_REQUIRED');
+  assert.equal((await f.trace()).filter(item=>item.method==='coding.resume').length,1);
  });
  await t.test('completed coding artifacts are verified and recorded once as original writes',async()=>{
   const original=path.join(f.home,'original-artifacts');await mkdir(original);const selected=await f.api('/api/local-files/select',{paths:[original]});assert.equal(selected.status,200,selected.text);const id=selected.data.items[0].id;
