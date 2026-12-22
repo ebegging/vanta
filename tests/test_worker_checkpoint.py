@@ -3,6 +3,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import ast
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
 module_path = Path(__file__).resolve().parents[1] / 'tools' / 'integration-workers' / 'coding' / 'worker_checkpoint.py'
@@ -64,6 +68,21 @@ class CheckpointTests(unittest.TestCase):
     def test_terminal_success_requires_non_timeout_zero_exit_and_no_error(self):
         for is_error, timeout, exit_code, expected in [(False, False, 0, True), (True, False, 0, False), (False, True, 0, False), (False, False, None, False), (False, False, 1, False)]:
             self.assertEqual(module.terminal_succeeded(SimpleNamespace(is_error=is_error, timeout=timeout, exit_code=exit_code)), expected)
+
+    def test_worker_loads_its_exact_sibling_under_isolated_python(self):
+        worker = module_path.with_name('openhands-worker.py')
+        source = worker.read_text(encoding='utf-8')
+        first_function = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef))
+        bootstrap = '\n'.join(source.splitlines()[:first_function.lineno - 1])
+        trusted = self.root / 'trusted'
+        trusted.mkdir()
+        shutil.copyfile(module_path, trusted / 'worker_checkpoint.py')
+        (self.workspace / 'worker_checkpoint.py').write_text("raise AssertionError('Untrusted workspace import')")
+        script = trusted / 'openhands-worker.py'
+        script.write_text(bootstrap + '\nassert sys.flags.isolated == 1\nassert str(Path.cwd()) not in sys.path\nassert WorkerCheckpoint.__module__ == "vanta_worker_checkpoint"\nprint("isolated sibling loaded")\n', encoding='utf-8')
+        result = subprocess.run([sys.executable, '-I', '-u', str(script)], cwd=self.workspace, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'isolated sibling loaded')
 
 
 if __name__ == '__main__':

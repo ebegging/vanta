@@ -1,12 +1,19 @@
 """Isolated OpenHands SDK job worker. No hosted provider or application UI required."""
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler
-from worker_checkpoint import WorkerCheckpoint, terminal_succeeded
+# Isolated Python (-I) excludes the script directory from module search paths.
+# Load only our sibling helper; never add the delegated workspace to sys.path.
+checkpoint_spec = importlib.util.spec_from_file_location('vanta_worker_checkpoint', Path(__file__).resolve().with_name('worker_checkpoint.py'))
+checkpoint_module = importlib.util.module_from_spec(checkpoint_spec)
+checkpoint_spec.loader.exec_module(checkpoint_module)
+WorkerCheckpoint = checkpoint_module.WorkerCheckpoint
+terminal_succeeded = checkpoint_module.terminal_succeeded
 
 def emit(value):
     print(json.dumps(value, ensure_ascii=True, default=str), flush=True)
