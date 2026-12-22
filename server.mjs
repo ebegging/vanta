@@ -6712,7 +6712,27 @@ async function researchLab(){
   })().catch(error=>{captchaLabPromise=null;throw error;});
   return captchaLabPromise;
 }
-function instanceBusy(){return {codingAgents:codingHarnessInstance?.busy?.()||0,knowledge:knowledgeInstance?.busy?.()||0,noca:nocaInstance?.busy?.()||0,codex:codexContinuationService?.busy()||codexChatRelayService?.busy()?1:0,pythonBuilds:[...pythonPipelineJobs.values()].filter(job=>job.status==='running').length,chats:active.size,teams:teamJobs.size,queued:teamStore.tasks.filter(task=>task.status==='queued').length,updates:sourceUpdateJob?1:0,research:captchaLab?.busy()||0,requests:activeApiMutations,pickers:nativePickerInstance?.nativePickerStatus().active?1:0,browserHandoffs:interactiveBrowsers.get(MANAGED_BROWSER_KEY)?.authCheckpoint?.required?1:0,visibleBrowsers:interactiveBrowsers.has(MANAGED_BROWSER_KEY)?1:0};}
+let integrationSetupInstance;
+function instanceBusy(){return {setup:integrationSetupInstance?.busy()||0,codingAgents:codingHarnessInstance?.busy?.()||0,knowledge:knowledgeInstance?.busy?.()||0,noca:nocaInstance?.busy?.()||0,codex:codexContinuationService?.busy()||codexChatRelayService?.busy()?1:0,pythonBuilds:[...pythonPipelineJobs.values()].filter(job=>job.status==='running').length,chats:active.size,teams:teamJobs.size,queued:teamStore.tasks.filter(task=>task.status==='queued').length,updates:sourceUpdateJob?1:0,research:captchaLab?.busy()||0,requests:activeApiMutations,pickers:nativePickerInstance?.nativePickerStatus().active?1:0,browserHandoffs:interactiveBrowsers.get(MANAGED_BROWSER_KEY)?.authCheckpoint?.required?1:0,visibleBrowsers:interactiveBrowsers.has(MANAGED_BROWSER_KEY)?1:0};}
+async function initializeIntegrationSetup(){
+  const {createIntegrationSetup}=await import('./tools/integration-setup.mjs'),{createSetupInventory}=await import('./tools/integration-setup-inventory.mjs');
+  const inspectComponents=createSetupInventory({home:root,sourceRoot,nodeBinary,npmCli:process.env.VANTA_NPM_CLI,codingStatus:async()=> (await codingHarnesses()).status(),knowledgeStatus:async()=> (await knowledgeServices()).status({signal:AbortSignal.timeout(10000)}),nocaStatus:async()=> (await nocaController()).status()});
+  return createIntegrationSetup({home:root,sourceRoot,nodeBinary,npmCli:process.env.VANTA_NPM_CLI,inspectComponents,
+    isBusy:()=>{const state=instanceBusy();delete state.setup;state.requests=Math.max(0,state.requests-1);return Object.values(state).some(Boolean);},
+    refreshIntegrations:async id=>{codingHarnessInstance?.clearProbeCache();localIntegrationsPromise=null;if(id==='lmstudio')lmProviderPromise=null;if(id==='knowledge'){knowledgePromise=null;knowledgeInstance=null;}if(id==='noca'){nocaPending=null;nocaInstance=null;}},
+    services:{
+      prepareKnowledgeRepair:async()=>{const service=await knowledgeServices();if(service.busy())return {success:false,error:'Knowledge work is active.'};const stopped=await service.stop();if(!stopped.success)return stopped;const state=await service.status({signal:AbortSignal.timeout(10000)});return state.authenticated||state.ready?{success:false,error:'A knowledge service owned outside this Vanta process is still running. Close it before repair.'}:{success:true};},
+      prepareNocaRepair:async()=>{const service=await nocaController();if(service.busy())return {success:false,error:'NOCA work is active.'};const stopped=await service.stop();if(!stopped.success)return stopped;const state=await service.status();return Object.values(state.services||{}).some(item=>item.ready||item.running)?{success:false,error:'A NOCA controller owned outside this Vanta process is still running. Close it before repair.'}:{success:true};},
+      ensureEmbedding:async(config,ctx)=>{
+        const endpoint=new URL(config.embedding?.baseUrl),model=config.embedding?.model;
+        if(endpoint.protocol!=='http:'||endpoint.hostname!=='127.0.0.1'||endpoint.username||endpoint.password||endpoint.pathname!=='/'||endpoint.search||endpoint.hash)throw Error('Knowledge embeddings require a plain local Ollama endpoint.');
+        const request=async(route,body,timeout=10000)=>{const response=await fetch(endpoint.origin+route,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.any([ctx.signal,AbortSignal.timeout(timeout)])});if(!response.ok)throw Error('Ollama embedding setup returned HTTP '+response.status+'.');return response;};
+        const tags=await(await request('/api/tags')).json();const installed=tags.models?.find(item=>item.name===model&&!item.remote_model&&!item.remote_host);
+        if(!installed){if(model!=='nomic-embed-text:latest')return {ready:false,message:'The configured custom embedding model is missing. Install it in Ollama; its setting was preserved.'};ctx.emit({type:'status',message:'Installing the local nomic-embed-text dependency for document search.'});const response=await request('/api/pull',{model,stream:true},1800000);let pending='',completed=false;for await(const chunk of response.body){pending+=new TextDecoder().decode(chunk);let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end);pending=pending.slice(end+1);if(!line.trim())continue;const row=JSON.parse(line);if(row.error)throw Error(row.error);if(row.status==='success')completed=true;}}if(pending.trim()){const row=JSON.parse(pending);if(row.error)throw Error(row.error);completed=row.status==='success'||completed;}if(!completed)throw Error('The embedding model download did not report completion.');}
+        const result=await(await request('/api/embed',{model,input:'Vanta local knowledge setup check.',keep_alive:0},120000)).json();if(!result.embeddings?.[0]?.length||result.embeddings[0].some(value=>!Number.isFinite(value)))throw Error('The local embedding dependency returned no valid vector.');return {ready:true,message:'Local embedding dependency installed and inference verified.'};
+      }
+    }});
+}
 
 const staticFiles = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -6723,6 +6743,8 @@ const staticFiles = {
   '/noca.js': ['noca.js', 'text/javascript; charset=utf-8'],
   '/integrations.js': ['integrations.js', 'text/javascript; charset=utf-8'],
   '/integrations.css': ['integrations.css', 'text/css; charset=utf-8'],
+  '/integration-setup.js': ['integration-setup.js', 'text/javascript; charset=utf-8'],
+  '/integration-setup.css': ['integration-setup.css', 'text/css; charset=utf-8'],
   '/activity.css': ['activity.css', 'text/css; charset=utf-8'],
   '/project-hub.js': ['project-hub.js', 'text/javascript; charset=utf-8'],
   '/project-hub.css': ['project-hub.css', 'text/css; charset=utf-8'],
@@ -6751,8 +6773,9 @@ async function serveStatic(res, pathname) {
   } catch { fail(res, 404, 'Not found.'); }
 }
 
-function shutdownPower(){captchaLab?.shutdown();for(const key of [...interactiveBrowsers.keys()])closeInteractiveBrowser(key);void stopSpeculative();unpublishAllSites();for(const item of devServers.values())killChildTree(item.child);const picker=nativePickerInstance?.nativePickerStatus();return Promise.all([codingHarnessInstance?.shutdown(),knowledgeInstance?.shutdown(),nocaInstance?.stop({force:true}),codexContinuationService?.shutdown(),codexChatRelayService?.shutdown(),picker?.active?nativePickerInstance.cancelNativePicker(picker.requestId):undefined]);}
+function shutdownPower(){captchaLab?.shutdown();for(const key of [...interactiveBrowsers.keys()])closeInteractiveBrowser(key);void stopSpeculative();unpublishAllSites();for(const item of devServers.values())killChildTree(item.child);const picker=nativePickerInstance?.nativePickerStatus();return Promise.all([integrationSetupInstance?.shutdown(),codingHarnessInstance?.shutdown(),knowledgeInstance?.shutdown(),nocaInstance?.stop({force:true}),codexContinuationService?.shutdown(),codexChatRelayService?.shutdown(),picker?.active?nativePickerInstance.cancelNativePicker(picker.requestId):undefined]);}
 shutdownHook=shutdownPower;
+integrationSetupInstance=await initializeIntegrationSetup();
 if(process.send&&!process.connected)stopInstance();
 process.once('exit',()=>{for(const item of devServers.values())try{if(process.platform!=='win32')process.kill(-item.child.pid,'SIGTERM');else item.child.kill();}catch{}});
 server.removeAllListeners('request');
@@ -6775,6 +6798,7 @@ server.on('request',async (req, res) => {
 
   try {
     if(req.method==='GET'&&pathname==='/api/instance')return json(res,200,{...instance,busy:instanceBusy()});
+    if((mutation||pathname==='/api/local-integrations/knowledge/collections')&&integrationSetupInstance.busy()&&!/^\/api\/local-integrations\/setup(?:\/jobs\/[a-f0-9-]+\/cancel)?$/.test(pathname))return fail(res,409,'Local integration setup is active. Finish or cancel it before starting other work or changing configuration.');
     if(req.method==='POST'&&pathname==='/api/instance/shutdown'){
       if(req.headers.authorization!=='Bearer '+instanceControlToken)return fail(res,403,'Updater authentication failed.');
       const busy=instanceBusy();if(Object.values(busy).some(Boolean))return json(res,409,{error:'Vanta has active work; the approved update will wait.',busy});
@@ -6785,6 +6809,14 @@ server.on('request',async (req, res) => {
       json(res,200,{ok:true,instanceId:instance.instanceId});setTimeout(stopInstance,100);return;
     }
     if (req.method === 'GET' && staticFiles[pathname]) return await serveStatic(res, pathname);
+    if(pathname==='/api/local-integrations/setup'&&req.method==='GET')return json(res,200,await integrationSetupInstance.inventory());
+    if(pathname==='/api/local-integrations/setup'&&req.method==='POST'){
+      if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return fail(res,415,'Setup requires a JSON request.');
+      try{return json(res,202,await integrationSetupInstance.start(await bodyJson(req)));}catch(error){return json(res,error.code==='SETUP_BUSY'?409:400,{success:false,error:error.message,code:error.code});}
+    }
+    const setupJob=pathname.match(/^\/api\/local-integrations\/setup\/jobs\/([a-f0-9-]{36})(\/cancel)?$/);
+    if(setupJob&&req.method==='GET'&&!setupJob[2]){try{return json(res,200,await integrationSetupInstance.job(setupJob[1]));}catch(error){return fail(res,404,error.message);}}
+    if(setupJob&&req.method==='POST'&&setupJob[2]){if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return fail(res,415,'Setup cancellation requires a JSON request.');await bodyJson(req);try{return json(res,200,await integrationSetupInstance.cancel(setupJob[1]));}catch(error){return fail(res,404,error.message);}}
     if(req.method==='GET'&&pathname==='/api/local-integrations')return json(res,200,await(await localIntegrations()).status());
     if(req.method==='GET'&&pathname==='/api/local-integrations/jobs')return json(res,200,await(await codingHarnesses()).list());
     const integrationJob=pathname.match(/^\/api\/local-integrations\/jobs\/([a-zA-Z0-9_-]+)(\/(?:cancel|resume))?$/);

@@ -134,5 +134,5 @@ export function createCodingHarnesses({home,nodeBinary=process.execPath,configPa
  }catch(error){return {success:false,code:error.code||'HARNESS_RESUME_FAILED',error:scrub(error.message)};}finally{if(ownsReservation)resumeReservations.delete(id);}}
  async function cancel(id){await ready;const item=jobs.get(id);if(!item)return {success:false,error:'Coding job not found.'};if(pendingCleanups.has(id)){try{await retryCleanup(id);}catch(error){return {success:false,error:'Coding job cleanup still failed: '+scrub(error.message),job:publicJob(item)};}}if(!activeStates.has(item.status))return {success:true,job:publicJob(item)};controllers.get(id)?.abort(Error('Cancelled by user.'));return {success:true,job:publicJob(item)};}
  async function shutdown(){closed=true;await ready;for(const controller of controllers.values())controller.abort(Error('Vanta is closing.'));for(const child of processes.values())await terminate(child);await Promise.allSettled([...tasks.values()]);for(const id of pendingCleanups.keys())await retryCleanup(id);}
- return {status,start,resume,job,list,cancel,busy,shutdown};
+ return {status,start,resume,job,list,cancel,busy,shutdown,clearProbeCache:()=>probes.clear()};
 }

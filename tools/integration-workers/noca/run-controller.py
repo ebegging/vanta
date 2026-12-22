@@ -69,9 +69,18 @@ def prepare_browser() -> None:
 
 
 def main() -> None:
+    global ROOT
     parser = argparse.ArgumentParser()
     parser.add_argument("controller", choices=PORTS)
+    parser.add_argument("--state-root")
+    parser.add_argument("--port", type=int)
     args = parser.parse_args()
+    if args.state_root:
+        ROOT = Path(args.state_root).resolve(strict=True)
+    if args.port is not None:
+        if not 1024 <= args.port <= 65535:
+            raise ValueError("NOCA controller port must be between 1024 and 65535")
+        PORTS[args.controller] = args.port
     settings = json.loads((ROOT / "runtime.json").read_text(encoding="utf-8"))
     source = configure_environment(settings)
     sys.path.insert(0, str(source))

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 from pathlib import Path
 import secrets
 import subprocess
+import zipfile
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -16,16 +18,42 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ROOT = Path(__file__).resolve().parent
 PINNED_COMMIT = "1bcba6019da8d70424b801c494d4e33d4993fc68"
+PINNED_ARCHIVE_SHA256 = "f386a4ef5ebd5c9758ce222a203132eb91a0acc484ee8d39645f5baac3b8f46a"
 
 
 def main() -> None:
+    global ROOT
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", required=True)
     parser.add_argument("--source", required=True)
+    parser.add_argument("--state-root")
+    parser.add_argument("--archive")
+    parser.add_argument("--base-port", type=int, default=18800)
     args = parser.parse_args()
+    if not 1024 <= args.base_port <= 65533:
+        raise ValueError("NOCA requires three consecutive ports between 1024 and 65535")
     browser = Path(args.browser).resolve(strict=True)
     source = Path(args.source).resolve(strict=True)
-    actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    if args.state_root:
+        ROOT = Path(args.state_root).resolve(strict=True)
+    if args.archive:
+        archive = Path(args.archive).resolve(strict=True)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != PINNED_ARCHIVE_SHA256:
+            raise RuntimeError("NOCA archive checksum differs from the reviewed release")
+        prefix = "NOCA-" + PINNED_COMMIT + "/"
+        with zipfile.ZipFile(archive) as bundle:
+            for entry in bundle.infolist():
+                if not entry.filename.startswith(prefix):
+                    raise RuntimeError("Unexpected NOCA archive root")
+                relative = entry.filename[len(prefix):]
+                if not relative or entry.is_dir():
+                    continue
+                destination = (source / relative).resolve(strict=True)
+                if not destination.is_relative_to(source) or destination.read_bytes() != bundle.read(entry):
+                    raise RuntimeError("Extracted NOCA source differs from its reviewed archive")
+        actual = PINNED_COMMIT
+    else:
+        actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if actual != PINNED_COMMIT:
         raise RuntimeError("NOCA source revision differs from the reviewed pinned commit")
 
@@ -91,7 +119,7 @@ def main() -> None:
               "tls": {"caFile": str(cert_file), "certFile": str(cert_file), "keyFile": str(key_file)},
               "auth": {"tokenFile": str(token_file)},
               "controllers": {name: {"path": str(ROOT / "run-controller.py"), "args": [name], "port": port}
-                              for name, port in (("computer",18800), ("browser",18801), ("terminal",18802))}}
+                              for name, port in (("computer",args.base_port), ("browser",args.base_port+1), ("terminal",args.base_port+2))}}
     (ROOT / "noca.config.json").write_text(json.dumps(client, indent=2) + "\n", encoding="utf-8")
     print("NOCA runtime manifest and private credentials are ready; no controllers started.")
 

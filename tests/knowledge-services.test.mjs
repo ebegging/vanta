@@ -44,6 +44,14 @@ test('remote origins and cloud embedding names are rejected before any network r
  }
 });
 
+test('inventory cancellation bounds a stalled readiness request without starting inference',async()=>{
+ const controller=new AbortController();let entered;
+ const waiting=new Promise(resolve=>entered=resolve);
+ const {service,calls}=harness({override:({route,options})=>route==='/api/v1/retrieval/embedding'?new Promise((resolve,reject)=>{entered();options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});}):undefined});
+ const pending=service.status({signal:controller.signal});await waiting;controller.abort(Error('Inventory deadline'));
+ const result=await pending;assert.equal(result.success,false);assert.equal(result.code,'KNOWLEDGE_ABORTED');assert.equal(calls.some(call=>call.route==='/api/embed'),false);
+});
+
 test('changed server embedding settings prevent document upload',async()=>{
  const {service,calls}=harness({override:({route})=>route==='/api/v1/retrieval/embedding'?json({RAG_EMBEDDING_ENGINE:'openai',RAG_EMBEDDING_MODEL:'external'}):undefined});
  const result=await service.importFile({path:path.resolve('selected.txt')});

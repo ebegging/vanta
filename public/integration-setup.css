@@ -1,0 +1,38 @@
+#settings-integration-setup .integration-setup-intro{margin-top:0}
+.integration-setup-components{display:grid;gap:9px;margin:14px 0;min-width:0}
+.integration-setup-component{padding:11px;border:1px solid #494152;border-radius:10px;background:#211e28;min-width:0}
+.integration-setup-choice{display:flex;align-items:flex-start;gap:10px;cursor:pointer}
+.integration-setup-choice input{flex:none;width:16px;height:16px;margin:3px 0 0;accent-color:#b59cdd}
+.integration-setup-component-copy{display:grid;gap:5px;min-width:0;flex:1}
+.integration-setup-component-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.integration-setup-component-heading strong{font-size:12px;line-height:1.5;color:#eee7f7}
+.integration-setup-badge{font-size:10px;line-height:1.5;color:#e5cd9e}
+.integration-setup-component[data-state=ready] .integration-setup-badge{color:#a7d9bc}
+.integration-setup-component[data-state=needs_repair] .integration-setup-badge,.integration-setup-component[data-state=failed] .integration-setup-badge{color:#efb5a7}
+.integration-setup-detail,.integration-setup-version{font-size:11px;line-height:1.6;color:#c3b9d0;overflow-wrap:anywhere}
+.integration-setup-version{color:#b6a9c8}
+.integration-setup-link{display:inline-block;margin:8px 0 0 26px;font-size:11px;color:#d2b7f8;text-underline-offset:3px}
+.integration-setup-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+.integration-setup-actions button,.integration-setup-job button{min-height:36px;padding:8px 10px;border:1px solid #635273;border-radius:8px;background:#332b3f;color:#e3d8ef;font-family:inherit;font-size:11px;font-weight:600;line-height:1.5;cursor:pointer}
+.integration-setup-actions .integration-setup-primary{background:#b39bdc;color:#21152f;border-color:#c1ace4}
+.integration-setup-actions button:hover:not(:disabled),.integration-setup-job button:hover:not(:disabled){filter:brightness(1.12)}
+.integration-setup-actions button:disabled,.integration-setup-job button:disabled{opacity:.45;cursor:not-allowed}
+.integration-setup-actions button:focus-visible,.integration-setup-job button:focus-visible,.integration-setup-choice input:focus-visible,.integration-setup-link:focus-visible{outline:2px solid #d1b8f2;outline-offset:3px}
+.integration-setup-secondary{grid-column:1/-1}
+#integration-setup-notice{white-space:pre-wrap;overflow-wrap:anywhere;min-height:1.5em}
+#integration-setup-notice[data-state=error],.integration-setup-error{color:#f0b8a8}
+.integration-setup-job{margin-top:14px;padding:12px;border:1px solid #65527c;border-radius:10px;background:#24202d;min-width:0}
+.integration-setup-job h4{font-size:12px;color:#eee4fc;margin:0 0 8px}
+.integration-setup-job[data-state=failed],.integration-setup-job[data-state=interrupted]{border-color:#a46f61}
+.integration-setup-job[data-state=completed]{border-color:#5a866b}
+.integration-setup-job p,.integration-setup-job li{font-size:11px;line-height:1.6;overflow-wrap:anywhere}
+.integration-setup-job progress{display:block;width:100%;height:6px;accent-color:#bca0e4;margin:12px 0 6px}
+#integration-setup-progress-text{color:#c5b5d8;font-size:10px}
+.integration-setup-results{padding-left:16px;display:grid;gap:7px}
+.integration-setup-results strong,.integration-setup-results span{display:block}
+.integration-setup-results strong{font-weight:600;color:#e0d3ee}
+.integration-setup-results span{color:#c3b9cf}
+.integration-setup-log summary{font-size:11px;color:#d2b9ec;cursor:pointer}
+.integration-setup-log pre{max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:#d0c3df;background:#1a1720;border:1px solid #44384e;border-radius:7px;padding:9px;font:10px/1.6 ui-monospace,monospace}
+#integration-setup-cancel{margin-top:10px;border-color:#8a6556;color:#edc4ad;background:#392d29}
+#settings-integration-setup [hidden]{display:none!important}

@@ -86,14 +86,36 @@ export async function promoteExtraction(temporary,destination,id,{move=rename,pa
     throw Object.assign(Error('Vanta cache promotion could not complete: '+error.message+'. The verified extraction was preserved at '+temporary+'.'+(quarantine?' The previous cache was preserved at '+quarantine+'.':' The existing cache was not replaced.')),{code:'CACHE_PROMOTION_FAILED',cause:error,temporary,destination,quarantine});
   }finally{await release();}
 }
-async function extractRuntime(destination,hash){
-  if(await ready(destination,hash))return;
-  const packed=Buffer.from(getAsset('runtime.pack.gz'));
-  if(sha(packed)!==hash)throw Error('The embedded runtime checksum failed.');
-  console.log('Preparing Vanta browser and development tools for first launch…');
-  const unpacked=gunzipSync(packed),length=unpacked.readUInt32LE(0);
+export const RUNTIME_CRITICAL_FILES=Object.freeze(['node.exe','browser/chrome-win/headless_shell.exe','node_modules/playwright/package.json','node_modules/npm/bin/npm-cli.js','cloudflared.exe']);
+export function decodeRuntimePack(packed,hash){
+  if(!/^[a-f0-9]{64}$/.test(hash||'')||sha(packed)!==hash)throw Error('The embedded runtime checksum failed.');
+  const unpacked=gunzipSync(packed);if(unpacked.length<4)throw Error('Invalid runtime archive.');
+  const length=unpacked.readUInt32LE(0);if(length<2||length>unpacked.length-4)throw Error('Invalid runtime manifest length.');
   const manifest=JSON.parse(unpacked.toString('utf8',4,4+length));
-  if(manifest.format!=='VANTA_RUNTIME_1'||!Array.isArray(manifest.files))throw Error('Invalid runtime archive.');
+  if(manifest.format!=='VANTA_RUNTIME_1'||!Array.isArray(manifest.files)||!manifest.files.length)throw Error('Invalid runtime archive.');
+  const paths=new Set();
+  for(const file of manifest.files){
+    safeFile(path.resolve('.'),file.path);const key=file.path.toLowerCase();
+    if(paths.has(key)||!Number.isSafeInteger(file.offset)||file.offset<0||!Number.isSafeInteger(file.size)||file.size<0||!Number.isSafeInteger(4+length+file.offset+file.size)||4+length+file.offset+file.size>unpacked.length||!/^[a-f0-9]{64}$/.test(file.sha256||''))throw Error('Invalid runtime file metadata.');
+    paths.add(key);
+  }
+  if(RUNTIME_CRITICAL_FILES.some(file=>!paths.has(file)))throw Error('Runtime archive is missing a required tool.');
+  return {unpacked,length,manifest};
+}
+export async function readRuntimeRepairRequest(filename,hash){
+  let info;try{info=await lstat(filename);}catch(error){if(error.code==='ENOENT')return null;throw error;}
+  if(!info.isFile()||info.isSymbolicLink()||info.size>4096)throw Object.assign(Error('Runtime repair request is not a small regular file; it was preserved.'),{code:'RUNTIME_REPAIR_REQUEST'});
+  const raw=await readFile(filename,'utf8');let request;try{request=JSON.parse(raw);}catch{throw Object.assign(Error('Runtime repair request is malformed; it was preserved.'),{code:'RUNTIME_REPAIR_REQUEST'});}
+  if(request.version!==1||request.runtimeSha256!==hash||!Number.isFinite(Date.parse(request.requestedAt))||Object.keys(request).some(key=>!['version','runtimeSha256','requestedAt'].includes(key)))throw Object.assign(Error('Runtime repair request does not match this launcher; it was preserved. Launch the version that requested the repair.'),{code:'RUNTIME_REPAIR_MISMATCH'});
+  return {request,raw};
+}
+export async function extractRuntime(destination,hash,{packed=Buffer.from(getAsset('runtime.pack.gz')),repairFile=path.join(path.dirname(destination),'repair-runtime.json')}={}){
+  const repair=await readRuntimeRepairRequest(repairFile,hash),{unpacked,length,manifest}=decodeRuntimePack(packed,hash);
+  const files=repair?manifest.files:manifest.files.filter(file=>RUNTIME_CRITICAL_FILES.includes(file.path));
+  const isReady=(folder,id)=>sourceCacheReady(folder,id,files,{verifyFiles:true});
+  const finishRepair=async()=>{if(!repair)return;const current=await readRuntimeRepairRequest(repairFile,hash);if(!current)return;if(current.raw!==repair.raw)throw Object.assign(Error('Runtime repair request changed during verification and was preserved.'),{code:'RUNTIME_REPAIR_CHANGED'});await rm(repairFile,{force:true});};
+  if(await isReady(destination,hash)){await finishRepair();return {reused:true,repaired:false};}
+  console.log('Preparing verified Vanta browser and development tools…');
   const temporary=destination+'.extract-'+randomUUID();await mkdir(temporary,{recursive:true});let completed=false;
   try{
     for(const file of manifest.files){
@@ -103,7 +125,9 @@ async function extractRuntime(destination,hash){
       const target=safeFile(temporary,file.path);await mkdir(path.dirname(target),{recursive:true});await writeFile(target,bytes);
     }
     await writeReady(temporary,hash);
-    await promoteExtraction(temporary,destination,hash);completed=true;
+    const result=await promoteExtraction(temporary,destination,hash,{isReady});
+    if(!await isReady(destination,hash))throw Error('Runtime verification failed after extraction.');
+    await finishRepair();completed=true;return {...result,repaired:true};
   }finally{
     if(completed&&temporary.startsWith(destination+'.extract-'))await rm(temporary,{recursive:true,force:true}).catch(()=>{});
   }

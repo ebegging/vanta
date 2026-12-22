@@ -1,6 +1,6 @@
 # Vanta Unified
 
-Vanta is a Windows-focused local AI workspace with chat, coding tools, six-role project workflows, desktop/browser controls, and optional local model and coding-agent integrations. Local-only routing is the default. A model runtime such as Ollama must be installed separately.
+Vanta is a Windows-focused local AI workspace with chat, coding tools, six-role project workflows, desktop/browser controls, and optional local model and coding-agent integrations. Local-only routing is the default. Install or repair supported local runtimes from **Settings → Connections → Installation & repair**; chat model downloads remain a separate choice. See [one-click setup](docs/ONE-CLICK-SETUP.md) for covered components and first-launch requirements.
 
 This repository distributes **source code**. It does not include an executable, model weights, runtime archives, chats, saved projects, personal settings, API keys, browser profiles, or a preconfigured installation of the optional services. Existing local installations keep those files on their own machine.
 
@@ -16,7 +16,7 @@ npm start
 
 Open the localhost URL printed by the server, normally `http://127.0.0.1:4185`. Keep the process running while using Vanta. `npm ci` installs the browser/document-extraction dependencies from `package-lock.json`, and `browser:install` downloads Playwright Chromium. The separate `runtime-dependencies.lock.yaml` records the packaged runtime's pinned dependencies.
 
-The app creates local `data/`, `projects/`, and `.vanta-runtime/` folders as needed. Enter optional provider credentials through Vanta's settings on your own PC. Never copy populated configuration, logs, browser profiles, or environment files into a commit. Source configuration changes do not install or configure the external services described in [Local integrations](LOCAL-INTEGRATIONS.md) and [NVIDIA NOCA](NOCA.md).
+The app creates local `data/`, `projects/`, and `.vanta-runtime/` folders as needed. Enter optional provider credentials through Vanta's settings on your own PC. Never copy populated configuration, logs, browser profiles, or environment files into a commit. Opening setup only checks availability; use its explicit installation or repair action for the services described in [Local integrations](LOCAL-INTEGRATIONS.md) and [NVIDIA NOCA](NOCA.md).
 
 For Python tools, install a supported Python interpreter separately; Windows uses the Python launcher (`py -3`) by default, with `VANTA_PYTHON` available for an explicit interpreter. Git, FFmpeg, native compilers, model servers, and third-party coding-agent runtimes are separate dependencies for the features that use them.
 

@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 
 const excluded=new Set(['data','projects','imports','preserved','node_modules','.vanta-runtime','.build']);
-const bundled=name=>/\.(mjs|js|css|html|svg|json|md|txt|cmd|ps1|py|yaml|yml)$|^Modelfile[.]/i.test(name);
+const bundled=name=>/\.(mjs|js|css|html|svg|json|md|txt|cmd|ps1|py|yaml|yml)$|^Modelfile[.]/i.test(name)||['requirements.lock','requirements-windows.lock','browser-safe.toml'].includes(name);
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 function sourcePath(root,name){
   if(typeof name!=='string'||!name||name.includes('\\')||path.isAbsolute(name)||name.split('/').some(part=>!part||part==='.'||part==='..'||part.includes(':')))throw Error('Invalid source manifest path.');
