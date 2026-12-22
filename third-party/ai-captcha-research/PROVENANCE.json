@@ -1,0 +1,37 @@
+{
+  "source": "User-supplied ai-captcha-bypass-main.zip",
+  "archiveSha256": "c693ce9b6c80944f5e0149b68b36a97c4b0551ce20698bfe3ab9b366ec21f789",
+  "upstream": "https://github.com/aydinnyunus/ai-captcha-bypass",
+  "license": "LICENSE.txt",
+  "runtime": "Vanta ports demo browser adapters to Playwright; preserved Python source is not executed by the EXE.",
+  "files": [
+    {
+      "path": "LICENSE.txt",
+      "sha256": "2e291ce698ea6ffc5514af84ae1ada8bf67aca6a9730ee529f43f0fdd1523a22"
+    },
+    {
+      "path": "README.md",
+      "sha256": "94ec351a35365cf46d860d1d35c44510439f933343d2eff93ee631c96810d012"
+    },
+    {
+      "path": "ai_utils.py",
+      "sha256": "05d8a528db720b6eefdd7bea571fae255721441f8435f033496d7067fff54ca1"
+    },
+    {
+      "path": "browser_use/text.py",
+      "sha256": "9758fb729cef687862cfa03aed01b6cebb84e5deb3418a5196b86a531fcb0afa"
+    },
+    {
+      "path": "main.py",
+      "sha256": "fbde9807e340137f407e653bdb488baeb8660d05d68d0f56f25a542133bd87e6"
+    },
+    {
+      "path": "puzzle_solver.py",
+      "sha256": "72e816be0d51c3c6ccd3b36e6f4ebe75f20cb1d0e3a1b312be4c2bb6a975e1b4"
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "e09dd324d01879aae002a08e018e66e8522066bf7b0a5d6cf29afc7a28da21ef"
+    }
+  ]
+}

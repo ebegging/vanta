@@ -1,0 +1,21 @@
+{
+  "name": "vanta-vision-research-optional",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Optional browser dependencies for local vision auditing and research capture",
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "dependencies": {
+    "playwright": "^1.56.0",
+    "@mozilla/readability": "^0.6.0",
+    "jsdom": "^27.0.0",
+    "turndown": "^7.2.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "browser:install": "playwright install chromium",
+    "test": "node --test tests/*.test.mjs"
+  }
+}

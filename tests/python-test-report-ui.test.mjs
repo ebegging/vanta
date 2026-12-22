@@ -1,0 +1,47 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {readFile,readdir,stat} from 'node:fs/promises';
+import {createRequire} from 'node:module';
+const root=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+let runtime=process.env.VANTA_RUNTIME_ROOT;
+if(!runtime){const entry=(await readdir(path.join(root,'.vanta-runtime'),{withFileTypes:true}).catch(()=>[])).find(item=>item.isDirectory()&&item.name.startsWith('runtime-'));if(entry)runtime=path.join(root,'.vanta-runtime',entry.name);}
+const executable=process.env.VANTA_CHROMIUM_EXECUTABLE||(runtime&&path.join(runtime,'browser/chrome-win/headless_shell.exe'));
+const available=Boolean(runtime&&executable&&(await stat(executable).catch(()=>null))?.isFile());
+test('Python test reports preserve real counts and never present zero or skipped execution as passing',{skip:available?false:'Bundled Chromium required',timeout:30000},async t=>{
+  const sessionId='11111111-1111-4111-8111-111111111111',teamId='22222222-2222-4222-8222-222222222222';
+  const report={schema:1,framework:'unittest',status:'no_tests',collected:0,testsRun:0,executed:0,passed:0,failed:0,errors:0,skipped:0,expectedFailures:0,unexpectedSuccesses:0,collectionErrors:0,files:[],message:'No test cases were found. <script>window.testReportInjected=true</script>',guidance:'Add real tests or fix their discovery configuration.'};
+  const action={tool:'site_task',project:'cart-bot',script:'test',success:false,exitCode:5,error:'NO TESTS RAN',testReport:report};
+  const answer={id:'answer-fixture',role:'assistant',model:'qwen3:14b',content:'Read the recorded Python test evidence.',actions:[action],responseState:'completed',createdAt:new Date().toISOString()};
+  const session={id:sessionId,title:'Python discovery evidence',model:'qwen3:14b',messages:[answer]};let team=null;
+  const server=http.createServer(async(req,res)=>{
+    const json=value=>{res.setHeader('content-type','application/json');res.end(JSON.stringify(value));};
+    if(req.url==='/api/status')return json({ollama:{online:true,models:[{name:session.model}],loaded:[]},gpu:null});
+    if(req.url==='/api/cloud')return json({enabled:false,usage:{}});
+    if(req.url==='/api/preferences')return json({memoryInjection:false,stats:{},latest:[]});
+    if(req.url==='/api/speculative')return json({enabled:false,config:{}});
+    if(req.url==='/api/sessions')return json({sessions:[{...session,messages:undefined}]});
+    if(req.url===`/api/sessions/${sessionId}`)return json({session});
+    if(req.url==='/api/teams')return json({tasks:team?[team]:[]});
+    if(req.url===`/api/teams/${teamId}`)return json({task:team});
+    if(req.url?.startsWith('/api/'))return json({ok:true});
+    const files={'/':'index.html','/app.js':'app.js','/teams.js':'teams.js','/research.js':'research.js','/styles.css':'styles.css','/favicon.svg':'favicon.svg'},file=files[req.url];
+    if(!file){res.writeHead(404);return res.end();}res.setHeader('content-type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':'text/html');res.end(await readFile(path.join(root,'public',file)));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('playwright'),browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());
+  const page=await browser.newPage(),errors=[];page.on('pageerror',error=>errors.push(error.message));await page.addInitScript(id=>localStorage.setItem('vanta.lastSession.v1',id),sessionId);
+  await page.goto('http://127.0.0.1:'+server.address().port);const panel=()=>page.locator('.message.assistant .python-test-report');await panel().waitFor();
+  assert.match(await panel().textContent(),/No tests discovered · verification incomplete/);assert.match(await panel().textContent(),/Collected 0 · Ran 0 · Executed 0 · Passed 0/);assert.equal(await panel().evaluate(node=>node.classList.contains('pass')),false);assert.match(await page.locator('.agent-error-details').textContent(),/NO TESTS RAN/);assert.equal(await panel().locator('script').count(),0);assert.equal(await page.evaluate(()=>window.testReportInjected),undefined);
+  action.success=true;action.exitCode=0;delete action.error;action.testReport={...report,status:'passed',collected:3,testsRun:3,executed:2,passed:2,skipped:1,message:'Two actual assertions passed; one case was skipped.',guidance:''};
+  await page.reload();await panel().waitFor();assert.match(await panel().textContent(),/Recorded test run passed/);assert.match(await panel().textContent(),/Ran 3 · Executed 2 · Passed 2 · Failed 0 · Errors 0 · Skipped 1/);assert.equal(await panel().evaluate(node=>node.classList.contains('pass')),true);assert.match(await panel().textContent(),/full application behavior depends on test coverage/);
+  action.success=false;action.exitCode=5;action.error='All selected tests were skipped.';action.testReport={...report,status:'all_skipped',collected:2,testsRun:2,executed:0,skipped:2,message:'No test body executed.'};
+  await page.reload();await panel().waitFor();assert.match(await panel().textContent(),/All tests skipped · verification incomplete/);assert.equal(await panel().evaluate(node=>node.classList.contains('pass')),false);
+  action.testReport={...report,status:'failed',collected:3,testsRun:3,executed:3,passed:2,failed:1,message:'A real assertion failed.'};action.exitCode=1;action.error='AssertionError: expected value';
+  await page.reload();await panel().waitFor();assert.match(await panel().textContent(),/Passed 2 · Failed 1/);assert.equal(await panel().evaluate(node=>node.classList.contains('pass')),false);assert.match(await page.locator('.agent-error-details').textContent(),/AssertionError/);
+  team={id:teamId,completionAuditVersion:1,type:'project',project:'cart-bot',projectType:'python',objective:'Verify real Python test discovery',status:'needs_fixes',steps:[],actions:[action],validation:{passed:false,checks:[],failures:['Python test failed'],skipped:[],testReports:[{testReport:{...report,status:'all_skipped',collected:2,testsRun:2,skipped:2},success:false,script:'test'}]},events:[]};answer.team=team;
+  await page.reload();await page.locator('.response-team-open').click();await page.waitForFunction(()=>document.querySelectorAll('#teams-detail .python-test-report').length===2);
+  const reports=page.locator('#teams-detail .python-test-report');assert.match(await reports.nth(0).textContent(),/Passed 2 · Failed 1/);assert.match(await reports.nth(1).textContent(),/All tests skipped/);assert.equal(await page.locator('#teams-detail .python-test-report.pass').count(),0);assert.deepEqual(errors,[]);
+});

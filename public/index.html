@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101114">
+  <meta name="description" content="A private AI workspace powered by models running on your own computer.">
+  <title>Vanta Unified — Local AI Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/activity.css">
+  <link rel="stylesheet" href="/project-hub.css">
+  <link rel="stylesheet" href="/codex-continuation.css">
+</head>
+<body>
+  <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9M13 4v6M7 14v6"/></symbol>
+    <symbol id="i-message" viewBox="0 0 24 24"><path d="M20 11.5a8 8 0 0 1-8 8 8.5 8.5 0 0 1-3.4-.7L4 20l1.2-4.1A8 8 0 1 1 20 11.5Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.4"/><path d="m15.5 15.5 4.6 4.6"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4.5h6V7m-9 0 .8 12h10.4L18 7M10 10.5v5.5m4-5.5v5.5"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="m4 20 4.2-.9L19 8.3 15.7 5 4.9 15.8 4 20ZM13.7 7l3.3 3.3"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12 5 5 10-10"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M5.9 9A7 7 0 0 1 18 7l2 5M4 12l2 5a7 7 0 0 0 12.1-2"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 2 1.9 7.1L21 11l-7.1 1.9L12 20l-1.9-7.1L3 11l7.1-1.9L12 2ZM19 18l.5 1.5L21 20l-1.5.5L19 22l-.5-1.5L17 20l1.5-.5L19 18Z"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.5 20 6v5.4c0 5-3.4 8.2-8 10.1-4.6-1.9-8-5.1-8-10.1V6l8-3.5Z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9M12 3c-2.5 2.7-3.8 5.7-3.8 9s1.3 6.3 3.8 9"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2c0-3 2.5-4 6-4s6 1 6 4v2M16 5a3 3 0 0 1 0 6m1 2c3 0 4 2 4 5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7Z"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9"/><path d="M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+  </svg>
+
+  <div id="scrim" class="scrim" hidden></div>
+  <dialog id="session-dialog" class="session-dialog" aria-labelledby="dialog-title">
+    <form method="dialog" id="dialog-form">
+      <div class="dialog-symbol"><svg id="dialog-icon"><use href="#i-pencil"/></svg></div>
+      <h2 id="dialog-title">Rename conversation</h2>
+      <p id="dialog-description">Give this conversation a name that is easy to find later.</p>
+      <label id="dialog-label" for="dialog-input">Conversation name</label>
+      <input id="dialog-input" type="text" maxlength="90" autocomplete="off">
+      <div class="dialog-actions"><button id="dialog-cancel" value="cancel" class="dialog-cancel">Cancel</button><button id="dialog-submit" value="confirm" class="dialog-submit">Save name</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="feedback-dialog" class="feedback-dialog" aria-labelledby="feedback-title">
+    <form id="feedback-form">
+      <h2 id="feedback-title">Response feedback</h2>
+      <p id="feedback-description">Tell Vanta what should improve. Your note is optional.</p>
+      <label id="feedback-edit-label" for="feedback-edit" hidden>Corrected response</label>
+      <textarea id="feedback-edit" rows="10" maxlength="100000" spellcheck="false" hidden></textarea>
+      <label for="feedback-note">Optional note</label>
+      <textarea id="feedback-note" rows="3" maxlength="2000" placeholder="Code missing imports, failed tool call, too verbose…"></textarea>
+      <p id="feedback-dialog-error" class="feedback-dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button id="feedback-cancel" type="button" class="dialog-cancel">Cancel</button><button id="feedback-submit" type="submit" class="dialog-submit">Save feedback</button></div>
+    </form>
+  </dialog>
+  <div class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="Chats">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+        <div class="brand-wordmark">vanta<span class="brand-period">.</span><small>LOCAL AI STUDIO</small></div>
+        <button id="close-sidebar" class="icon-button mobile-only sidebar-close" aria-label="Close chats"><svg><use href="#i-close"/></svg></button>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="new-chat" class="new-chat-button"><svg><use href="#i-plus"/></svg><span>New conversation</span><kbd>Ctrl N</kbd></button>
+        <button type="button" id="open-project-hub" class="projects-nav" aria-haspopup="dialog"><svg><use href="#i-folder"/></svg><span>Projects</span></button>
+        <button type="button" id="open-codex-continuation" class="codex-nav" aria-haspopup="dialog"><svg><use href="#i-spark"/></svg><span>Codex improvements</span><span id="codex-nav-state" class="codex-nav-state">Check</span></button>
+        <button type="button" id="teams-nav" class="teams-nav"><svg><use href="#i-users"/></svg><span>Agent teams</span><span id="teams-count" class="teams-nav-count">0</span></button>
+        <label class="search-box"><svg><use href="#i-search"/></svg><input id="search-sessions" type="search" placeholder="Search chats" autocomplete="off"><kbd>Ctrl K</kbd></label>
+      </div>
+
+      <div class="sidebar-section-heading"><span>YOUR CONVERSATIONS</span><span id="session-count" class="session-count">0</span></div>
+      <div id="session-list" class="session-list" role="list"></div>
+
+      <div class="sidebar-footer">
+        <div class="privacy-card"><div class="privacy-icon"><svg><use href="#i-shield"/></svg></div><div><strong>Private by design</strong><p>Conversations are stored on this PC. Cloud routing is optional.</p></div></div>
+        <div class="connection-line"><span id="sidebar-status-dot" class="status-dot"></span><span id="sidebar-status-text">Checking Ollama…</span><button id="sidebar-refresh" class="text-icon-button" aria-label="Refresh connection"><svg><use href="#i-refresh"/></svg></button></div>
+      </div>
+    </aside>
+
+    <main class="main-panel">
+      <div id="file-drop-overlay" class="file-drop-overlay" aria-hidden="true" hidden><div><svg><use href="#i-external"/></svg><strong>Drop files into this chat</strong><span>Work on originals on your PC</span></div></div>
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-sidebar" class="icon-button mobile-only" aria-label="Open chats"><svg><use href="#i-menu"/></svg></button>
+          <span class="breadcrumb-root">Workspace</span><svg class="breadcrumb-chevron"><use href="#i-chevron"/></svg><span id="breadcrumb-title" class="breadcrumb-current">New conversation</span>
+        </div>
+        <div class="topbar-right">
+          <div class="local-badge"><span class="local-badge-pulse"></span><span id="routing-badge">LOCAL ONLY</span></div>
+          <div class="topbar-separator"></div>
+          <button id="open-project-preview" class="project-preview-toggle" type="button" aria-expanded="false" aria-controls="project-preview"><svg><use href="#i-external"/></svg><span>Project preview</span></button>
+          <button id="open-inspector" class="icon-button inspector-toggle" aria-label="Open settings" title="Settings" aria-expanded="false" aria-controls="inspector"><svg><use href="#i-sliders"/></svg></button>
+        </div>
+      </header>
+
+      <div id="offline-banner" class="offline-banner" hidden><svg><use href="#i-terminal"/></svg><div><strong>Ollama is offline</strong><span>Start Ollama to chat with your local models.</span></div><button id="retry-connection" class="small-button">Try again</button></div>
+
+      <section id="project-preview" class="project-preview" hidden aria-label="Project preview">
+        <header class="project-preview-header"><div class="project-preview-title"><span class="project-preview-dot"></span><strong>Project preview</strong><span id="project-preview-state" class="state-pill">Choose a project</span></div><div class="project-preview-window-actions"><button id="project-preview-expand" type="button" title="Expand preview" aria-label="Expand preview">Expand</button><button id="close-project-preview" type="button" aria-label="Close project preview"><svg><use href="#i-close"/></svg></button></div></header>
+        <div class="project-preview-toolbar"><label class="sr-only" for="project-preview-project">Project to preview</label><select id="project-preview-project"><option value="">Choose a project</option></select><button id="project-preview-refresh" type="button"><svg><use href="#i-refresh"/></svg><span>Refresh</span></button><button id="project-preview-start" type="button" disabled>Start preview</button><a id="project-preview-external" target="_blank" rel="noopener noreferrer" hidden>Open separately <svg><use href="#i-external"/></svg></a></div>
+        <p id="project-preview-status" class="project-preview-status" role="status" aria-live="polite">Vanta shows the actual running project here. Opening this panel does not run project code.</p>
+        <div class="project-preview-screen"><iframe id="project-preview-frame" title="Running project preview" sandbox="allow-scripts allow-forms allow-same-origin allow-modals allow-downloads" referrerpolicy="no-referrer" hidden></iframe><img id="project-preview-image" alt="Captured window of the running project" hidden><div id="project-preview-empty" class="project-preview-empty"><svg><use href="#i-terminal"/></svg><strong>Your build, in view.</strong><span>A running website appears here. Desktop apps show their captured window; console programs show their actual output.</span></div><pre id="project-preview-console" hidden></pre></div>
+        <div id="project-preview-caption" class="project-preview-caption" hidden></div>
+      </section>
+
+      <section id="teams-view" class="teams-view" hidden aria-label="Multi-agent workspace">
+        <header class="teams-header"><div><div class="teams-overline">VANTA / MULTI-AGENT WORKSPACE</div><h1>Agent <em>Teams.</em></h1><p>Six specialized roles per task, up to four independent tasks at once. Share Ollama inference slots while keeping each team's handoffs in order.</p></div><button id="team-refresh" type="button" class="teams-refresh"><svg><use href="#i-refresh"/></svg> Refresh</button></header>
+        <div class="teams-roles">
+          <div><b>01</b><strong>Orchestrator</strong><span>Plan</span></div><div><b>02</b><strong>Research</strong><span>Investigate</span></div><div><b>03</b><strong>Code</strong><span>Build</span></div><div><b>04</b><strong>Test</strong><span>Validate</span></div><div><b>05</b><strong>Review</strong><span>Audit</span></div><div><b>06</b><strong>Improve</strong><span>Refine</span></div>
+        </div>
+        <div class="teams-board">
+          <div class="teams-left">
+            <form id="team-form" class="team-form">
+              <div class="teams-panel-heading"><h2>New team task</h2><span>LOCAL</span></div>
+              <label for="team-type">Workflow</label>
+              <select id="team-type" class="team-field"><option value="project">Build / improve a project</option><option value="self-improve">Improve Vanta itself</option></select>
+              <p id="team-type-caption" class="team-help"></p>
+              <div id="team-project-type-row"><label for="team-project-type">What are you building?</label><select id="team-project-type" class="team-field"><option value="auto" selected>Automatic · detect project type</option><option value="application">Software application</option><option value="desktop">Windows desktop app</option><option value="python">Python program</option><option value="website">Website / web app</option></select><p id="team-project-type-help" class="team-help">Determine the runtime and structure from the request and existing files.</p></div>
+              <div id="team-project-row"><label for="team-project">Project folder</label><input id="team-project" class="team-field" type="text" maxlength="50" value="my-app" placeholder="my-app" autocomplete="off"><p class="team-help">Existing projects keep their files and project type. New names create the selected starter.</p></div>
+              <label for="team-hardware-profile">Hardware profile</label>
+              <select id="team-hardware-profile" class="team-field"><option value="rtx-4k" selected>RTX balanced · 4K (default)</option><option value="rtx-8k">RTX expanded · 8K</option><option value="rtx-32k">RTX 5080 · 32K / 16 CPU threads</option><option value="parallel-32k">Parallel teams · 32K</option><option value="ram-70b">70B+ RAM offload · 32K / 32 CPU threads</option><option value="long-64k">Long context · 64K</option></select>
+              <p class="team-help">Up to four independent team tasks. Roles within each task run in order. Large models must be installed in Ollama first.</p>
+              <label for="team-objective">Objective</label>
+              <textarea id="team-objective" class="team-field" rows="5" maxlength="3000" placeholder="Build a Windows desktop task manager, verify its behavior, and package an EXE…" required></textarea>
+              <div class="team-task-toggles"><label><input id="team-web" type="checkbox"> <span>Web research</span></label><label><input id="team-run" type="checkbox" checked> <span>Run, test & package</span></label><label id="team-vision-label"><input id="team-vision" type="checkbox" disabled> <span>Web layout audit</span></label></div>
+              <p class="team-help">Web sends searches online. Run executes project code with your Windows permissions. Public sharing is never automated by a team.</p>
+              <button id="team-submit" class="team-start" type="submit"><svg><use href="#i-spark"/></svg> Start six-agent workflow</button>
+            </form>
+            <section class="team-list-section"><div class="teams-panel-heading"><h2>Team tasks</h2><span id="team-workspace-status">No tasks</span></div><div id="teams-task-list" class="teams-task-list"></div></section>
+          </div>
+          <div class="teams-right"><section id="teams-detail" class="teams-detail"><div class="team-empty">Select a team task to inspect its workflow.</div></section><details class="team-memory-panel"><summary id="team-memory-heading">Persistent project memory</summary><div id="team-memory"></div></details></div>
+        </div>
+      </section>
+      <div class="conversation-area">
+        <div id="empty-state" class="empty-state">
+          <div class="hero-orbit" aria-hidden="true"><div class="hero-orbit-inner"><span class="hero-symbol">✳</span></div><span class="orbit-point point-one"></span><span class="orbit-point point-two"></span></div>
+          <div class="hero-overline"><span class="overline-rule"></span> YOUR PRIVATE THINKING SPACE <span class="overline-rule"></span></div>
+          <h1>Ideas start <em>here.</em></h1>
+          <p>A powerful AI workspace with local models at its core. Work offline by default, or enable cloud help when a task needs more.</p>
+          <div class="prompt-grid" aria-label="Suggested prompts">
+            <button class="prompt-card" data-prompt="Help me build a Windows desktop program locally. First ask what the program should do, then create the actual files and verify its build."><span class="prompt-card-icon violet">✦</span><span><strong>Build a program</strong><small>Create, run and package a local app</small></span><svg><use href="#i-arrow-up"/></svg></button>
+            <button class="prompt-card" data-prompt="Explain a complex topic to me with a simple analogy and a concrete example."><span class="prompt-card-icon coral">◈</span><span><strong>Learn something</strong><small>Understand it deeply</small></span><svg><use href="#i-arrow-up"/></svg></button>
+            <button class="prompt-card" data-prompt="I have a problem I need to think through. Ask me a few questions to help me reason clearly."><span class="prompt-card-icon blue">⌘</span><span><strong>Think it through</strong><small>Find a better perspective</small></span><svg><use href="#i-arrow-up"/></svg></button>
+          </div>
+        </div>
+
+        <div id="chat-view" class="chat-view" hidden>
+          <div class="chat-heading"><div class="chat-heading-icon"><svg><use href="#i-spark"/></svg></div><div><div class="chat-heading-kicker">CONVERSATION</div><h1 id="chat-title">New conversation</h1><div id="chat-meta" class="chat-meta"></div></div></div>
+          <div id="messages" class="messages" aria-live="polite" aria-relevant="additions text"></div>
+        </div>
+      </div>
+
+      <div class="composer-zone">
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+        <div class="composer">
+          <div class="local-files-row">
+            <div id="local-files-menu" class="local-files-menu">
+              <button type="button" id="local-files-toggle" class="local-files-toggle" aria-expanded="false" aria-controls="local-files-options"><svg><use href="#i-external"/></svg><span>Local files</span><svg class="local-files-chevron"><use href="#i-chevron-down"/></svg></button>
+              <div id="local-files-options" class="local-files-options" hidden>
+                <p>Work on originals on this PC</p>
+                <button type="button" id="local-files-choose" aria-describedby="local-files-multiple-hint">Choose multiple files…</button>
+                <p id="local-files-multiple-hint">Hold Ctrl or Shift in the chooser to select several files. More drops and chooser requests queue while originals are waiting.</p>
+                <button type="button" id="local-folder-choose">Choose folder…</button>
+                <label for="local-files-path">Or paste full file or folder paths, one per line</label>
+                <div class="local-files-path-row"><textarea id="local-files-path" rows="3" placeholder="C:\Users\you\Documents\main.py&#10;C:\Users\you\Documents\settings.json" spellcheck="false" aria-describedby="local-files-path-hint"></textarea><button type="button" id="local-files-add-path">Add files</button></div>
+                <p id="local-files-path-hint">Quoted “Copy as path” entries work too. Ctrl+Enter adds the batch. Files stay in their original locations.</p>
+              </div>
+            </div>
+            <button type="button" id="local-files-add-more" class="local-files-add-more">Add files…</button>
+            <span id="local-files-status" class="local-files-status" role="status" aria-live="polite">Drop files here, or choose originals</span>
+          </div>
+          <div id="local-picker-pending" class="local-picker-pending" role="status" aria-live="polite" aria-busy="false" hidden><p id="local-picker-message"></p><div><button type="button" id="local-picker-cancel">Cancel picker</button><button type="button" id="local-picker-retry" hidden>Retry closing</button><button type="button" id="local-picker-path">Enter full path</button><button type="button" id="local-picker-dismiss" hidden>Dismiss</button></div></div>
+          <div id="file-drop-pending" class="file-drop-pending" role="status" aria-live="polite" aria-busy="false" hidden><div class="file-drop-copy"><strong id="file-drop-message"></strong><span id="file-drop-names"></span><ul id="file-drop-candidates" aria-label="Original file paths to confirm" hidden></ul></div><div class="file-drop-actions"><button type="button" id="file-drop-confirm" hidden>Use these originals</button><button type="button" id="file-drop-locate" hidden>Locate originals…</button><button type="button" id="file-drop-cancel">Skip this batch</button></div></div>
+          <div id="local-files-queue" class="local-files-queue" role="status" aria-live="polite" hidden><div><span id="local-files-queue-count"></span><ol id="local-files-queue-list" aria-label="Queued original selections"></ol></div><button type="button" id="local-files-cancel-all">Cancel all pending</button></div>
+          <div id="local-files-selection" class="local-files-selection" aria-label="Selected original files" hidden></div>
+          <label class="sr-only" for="message-input">Message</label>
+          <textarea id="message-input" rows="1" placeholder="Message your local AI…" spellcheck="true"></textarea>
+          <div class="composer-routing"><label for="cloud-route">Routing <select id="cloud-route" aria-label="Choose local or cloud routing"><option value="local" selected>Local only</option><option value="auto">Auto · local first</option><option value="sol" disabled>OpenAI · Sol</option><option value="astra" disabled>OpenAI · Astra / max</option></select></label><span id="cloud-route-status">Local Ollama only · no cloud delegation</span></div>
+          <div class="composer-bottom">
+            <div class="composer-left-tools"><div class="composer-model-wrap"><svg><use href="#i-cpu"/></svg><select id="composer-model" aria-label="Choose model"><option value="">Loading models…</option></select><svg class="small-chevron"><use href="#i-chevron-down"/></svg></div><details id="composer-tools" class="composer-tools"><summary aria-label="Tool permissions"><svg><use href="#i-sliders"/></svg><span>Tools</span><span id="composer-tools-count" class="composer-tools-count">4 on</span><svg class="small-chevron"><use href="#i-chevron-down"/></svg></summary><div class="composer-tool-menu"><p class="composer-tools-heading">Tool permissions</p><button type="button" id="web-toggle" class="web-toggle" aria-pressed="false" title="Turn on internet searches for your local model"><svg><use href="#i-globe"/></svg><span id="web-toggle-label">Web off</span></button><button type="button" id="agent-toggle" class="web-toggle agent-toggle on" aria-pressed="true" title="Agent tools are active. Six-role teams activate automatically for builds, complex repairs and reviews."><svg><use href="#i-terminal"/></svg><span id="agent-toggle-label">Agent on</span></button><button type="button" id="run-toggle" class="web-toggle run-toggle on" aria-pressed="true" title="Permit the agent to install npm packages and run project scripts as your Windows user"><svg><use href="#i-terminal"/></svg><span id="run-toggle-label">Run on</span></button><button type="button" id="computer-toggle" class="web-toggle computer-toggle on" aria-pressed="true" title="Local workspace files, Python, browser and Windows desktop tools are enabled; your choice is saved"><svg><use href="#i-cpu"/></svg><span id="computer-toggle-label">Computer on</span></button><button type="button" id="publish-toggle" class="web-toggle publish-toggle on" aria-pressed="true" title="Temporary public links are enabled when requested; requires Cloudflare Tunnel"><svg><use href="#i-external"/></svg><span id="publish-toggle-label">Public on</span></button><p class="composer-tools-caption">Vanta chooses the tools for your task. Your permissions are saved.</p></div></details></div>
+            <div class="composer-actions"><span id="composer-hint" class="composer-hint">Enter to send · Shift+Enter for a new line</span><button id="send-button" class="send-button" aria-label="Send message" title="Send message"><svg><use href="#i-arrow-up"/></svg></button><button id="stop-button" class="stop-button" aria-label="Stop generating" title="Stop generating" hidden><svg><use href="#i-stop"/></svg></button></div>
+          </div>
+        </div>
+        <p class="composer-note"><svg><use href="#i-shield"/></svg> <span id="composer-privacy-text">Run, Computer and Public tools are enabled. Public links are created only when requested; Web search is off.</span></p>
+      </div>
+    </main>
+
+    <aside id="inspector" class="inspector" aria-label="Workspace settings" aria-hidden="true" inert>
+      <div class="inspector-header"><div><span class="inspector-eyebrow">WORKSPACE</span><h2>Settings</h2></div><button id="close-inspector" class="icon-button inspector-close" aria-label="Close settings"><svg><use href="#i-close"/></svg></button></div>
+      <nav class="settings-jumpbar" aria-label="Settings shortcuts"><button type="button" data-settings-jump="settings-generation">Model</button><button type="button" data-settings-jump="python-build-panel">Build</button><button type="button" data-settings-jump="settings-cloud">Connections</button></nav>
+      <div class="inspector-scroll">
+        <details id="settings-system" class="inspector-section" open><summary class="inspector-section-summary"><div class="section-title-row"><h3>System status</h3><span id="system-state" class="state-pill">Checking</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <div class="gpu-card"><div class="gpu-card-head"><div class="gpu-icon"><svg><use href="#i-cpu"/></svg></div><span id="gpu-live-label" class="live-label"><span class="live-dot"></span> LIVE</span></div><div id="gpu-name" class="gpu-name">Detecting GPU…</div><div class="gpu-stat-row"><span>VRAM usage</span><strong id="gpu-vram-text">—</strong></div><div class="progress-track"><div id="gpu-vram-bar" class="progress-fill"></div></div><div class="gpu-mini-stats"><div><span>UTILIZATION</span><strong id="gpu-util">—</strong></div><div><span>TEMPERATURE</span><strong id="gpu-temp">—</strong></div></div></div>
+          <div class="runtime-row"><span class="runtime-icon"><svg><use href="#i-terminal"/></svg></span><div><strong>Ollama runtime</strong><small id="runtime-caption">Checking connection…</small></div><span id="runtime-dot" class="runtime-dot"></span></div>
+        </div></details>
+
+        <details id="settings-model" class="inspector-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Active model</h3></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body"><div class="model-card"><div class="model-card-top"><span class="model-avatar"><svg><use href="#i-spark"/></svg></span><span id="model-loaded-state" class="model-state">Installed</span></div><strong id="model-display-name">—</strong><p id="model-description">Choose an installed model to begin.</p><p id="model-allocation" class="model-allocation" hidden>Runtime allocation details are not reported.</p><div class="model-specs"><div><span>SIZE</span><strong id="model-size">—</strong></div><div><span>QUANTIZATION</span><strong id="model-quant">—</strong></div></div></div></div></details>
+
+        <section class="inspector-section python-build-section">
+          <details id="python-build-panel" class="python-build-panel">
+            <summary><span><svg><use href="#i-terminal"/></svg><strong>Python builds</strong></span><span id="python-build-state" class="state-pill">Automatic</span></summary>
+            <div class="python-build-automation"><strong>Describe the result in chat.</strong><p>Vanta selects Python tools from your request and project, prepares dependencies, builds, and runs available checks. You do not need to operate these controls.</p></div>
+            <label class="setting-label" for="python-build-target"><span>Source</span></label><select id="python-build-target" class="setting-select"><option value="project">Project folder</option></select>
+            <div id="python-build-project-row"><label class="setting-label" for="python-build-project"><span>Project folder name</span></label><input id="python-build-project" class="spec-input" list="python-build-project-options" placeholder="my-python-app" spellcheck="false"><datalist id="python-build-project-options"></datalist></div>
+            <p id="python-build-permission" class="settings-note">Checking Run permission…</p>
+            <div class="python-build-actions python-build-auto-actions"><button id="python-build-inspect" type="button" data-python-action="inspect">Inspect project</button><button id="python-build-auto" type="button" class="python-build-primary" data-python-action="auto-build">Build automatically</button></div>
+            <details id="python-build-advanced" class="python-build-advanced"><summary>Advanced build controls</summary>
+            <div class="python-build-field-grid"><div><label class="setting-label" for="python-build-backend"><span>Backend</span></label><select id="python-build-backend" class="setting-select"><option value="pyinstaller">PyInstaller</option><option value="cx_freeze">cx_Freeze</option><option value="nuitka">Nuitka</option></select></div><div><label class="setting-label" for="python-build-mode"><span>Format</span></label><select id="python-build-mode" class="setting-select"><option value="directory">Directory</option><option value="onefile">Single EXE</option></select></div></div>
+            <label class="setting-label" for="python-build-entry"><span>Python entry point</span></label><input id="python-build-entry" class="spec-input" value="main.py" placeholder="src/main.py" spellcheck="false">
+            <label class="setting-label" for="python-build-version"><span>Python version</span></label><select id="python-build-version" class="setting-select"><option value="">Automatic · compatible installed Python</option><option value="3.13">Python 3.13</option><option value="3.12">Python 3.12</option><option value="3.11">Python 3.11</option><option value="3.14">Python 3.14</option><option value="3.15">Python 3.15</option></select>
+            <div id="python-build-compiler-row" hidden><label class="setting-label" for="python-build-compiler"><span>Nuitka compiler</span></label><select id="python-build-compiler" class="setting-select"><option value="auto">Automatic · installed compiler</option><option value="zig">Managed Zig · isolated environment</option><option value="msvc">Microsoft Visual C++</option></select><p class="settings-note">Managed Zig installs in this backend environment. Compiler support is checked before the build.</p></div>
+            <div class="python-build-actions"><button id="python-build-check" type="button" data-python-action="status">Check tools</button><button id="python-build-prepare" type="button" data-python-action="prepare">Prepare environment</button><button id="python-build-install" type="button" data-python-action="install">Install dependencies</button><button id="python-build-dependencies" type="button" data-python-action="check">Check dependencies</button><button id="python-build-build" type="button" class="python-build-primary" data-python-action="build">Build application</button><button id="python-build-smoke" type="button" data-python-action="smoke">Test executable</button><button id="python-build-benchmark" type="button" data-python-action="benchmark">Benchmark</button><button id="python-build-ci" type="button" data-python-action="ci">Generate CI files</button></div>
+            <details class="python-git-panel"><summary>Git and version control</summary><p class="settings-note">Inspect the original repository and save only the paths you specify.</p><div class="python-build-actions"><button id="python-git-status" type="button" data-python-action="git-status">Repository status</button><button id="python-git-diff" type="button" data-python-action="git-diff">View changes</button></div><label class="setting-label" for="python-git-branch"><span>New branch name</span></label><input id="python-git-branch" class="spec-input" placeholder="vanta/my-task" spellcheck="false"><div class="python-build-actions"><button id="python-git-create-branch" type="button" data-python-action="git-branch">Create branch</button></div><label class="setting-label" for="python-git-paths"><span>Paths to commit · one per line</span></label><textarea id="python-git-paths" class="spec-input python-git-paths" rows="3" placeholder="src/main.py&#10;tests/test_app.py" spellcheck="false"></textarea><label class="setting-label" for="python-git-message"><span>Commit message</span></label><input id="python-git-message" class="spec-input" placeholder="Implement and verify application changes"><div class="python-build-actions"><button id="python-git-commit" type="button" data-python-action="git-commit">Commit selected paths</button></div></details>
+            </details>
+            <div class="python-build-stop-row"><button id="python-build-stop" type="button" hidden>Stop current job</button></div>
+            <p id="python-build-status" class="python-build-status" role="status" aria-live="polite">Ask Vanta in chat, or inspect a source here to see its build plan.</p>
+            <div id="python-build-plan" class="python-build-plan" aria-label="Vanta build plan" hidden></div>
+            <div id="python-build-capabilities" class="python-build-capabilities" hidden></div>
+            <div id="python-build-artifacts" class="python-build-artifacts" aria-label="Python build artifacts" hidden></div>
+            <details id="python-build-receipt" class="python-build-receipt" hidden><summary>Job results and logs</summary><pre id="python-build-log"></pre></details>
+
+          </details>
+        </section>
+
+        <details id="settings-generation" class="inspector-section settings-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Generation</h3><span class="section-caption">NEXT REPLY</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body"><label class="setting-label" for="temperature"><span>Temperature</span><strong id="temperature-value">0.7</strong></label><input id="temperature" type="range" min="0" max="2" step="0.1" value="0.7"><div class="range-labels"><span>Precise</span><span>Creative</span></div><label class="setting-label context-label" for="context-size"><span>Context window</span><strong id="context-value">Auto · fit this task</strong></label><select id="context-size" class="setting-select"><option value="auto" selected>Auto · fit this task</option><option value="2048">2,048 tokens</option><option value="4096">4,096 tokens</option><option value="8192">8,192 tokens</option><option value="16384">16,384 tokens</option><option value="32768">32,768 tokens</option><option value="65536">65,536 tokens</option><option value="131072">131,072 tokens</option></select><label class="thinking-setting" for="thinking-mode"><span><strong>Deep thinking</strong><small>Extra reasoning on supported models; your choice is saved</small></span><input id="thinking-mode" type="checkbox" role="switch" checked><span class="thinking-switch" aria-hidden="true"></span></label><p class="settings-note">Auto context starts at 4K for plain chat and at least 16K for agent tools, expanding for the actual request. Numeric choices keep your manual context. One inference slot avoids multiplying model memory; larger and parallel profiles remain available.</p></div></details>
+
+        <details id="settings-feedback" class="inspector-section preference-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Human preference feedback</h3><span id="preference-state" class="state-pill">Off</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <label class="thinking-setting preference-enable" for="preference-memory"><span><strong>Enable RLHF Memory Injection</strong><small>Use relevant saved feedback in future replies</small></span><input id="preference-memory" type="checkbox" role="switch"><span class="thinking-switch" aria-hidden="true"></span></label>
+          <p class="settings-note">Rate or correct replies in chat and Agent Teams. Feedback stays in <strong>data/rlhf_dataset.jsonl</strong>. Memory changes future prompts; it does not retrain model weights.</p>
+          <div class="preference-counts"><div><span>FEEDBACK</span><strong id="preference-total">0</strong></div><div><span>DPO PAIRS</span><strong id="preference-pairs">0</strong></div></div>
+          <label class="setting-label" for="preference-export-format"><span>Dataset export format</span></label>
+          <select id="preference-export-format" class="setting-select"><option value="dpo">DPO · prompt / chosen / rejected</option><option value="llamafactory">LLaMA-Factory preference pairs</option><option value="raw">Full feedback log · JSONL</option></select>
+          <div class="preference-export-actions"><button id="preference-export" type="button">Export DPO / Preference Dataset</button><button id="preference-export-info" type="button" class="subtle">Download training mapping</button></div>
+          <p id="preference-export-status" class="settings-note">No complete preference pairs yet. Edit and fix a response to create a pair.</p>
+          <p id="preference-status" class="settings-note" aria-live="polite">Loading preference settings…</p>
+        </div></details>
+        <details id="settings-cloud" class="inspector-section cloud-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>OpenAI fallback</h3><span id="cloud-state" class="state-pill">Off</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <form id="cloud-settings-form" autocomplete="off">
+            <label class="thinking-setting cloud-enable" for="cloud-enabled"><span><strong>Cloud fallback</strong><small>Local models remain the first choice</small></span><input id="cloud-enabled" type="checkbox" role="switch"><span class="thinking-switch" aria-hidden="true"></span></label>
+            <label class="setting-label" for="cloud-api-key"><span>OpenAI API key</span></label><input id="cloud-api-key" class="spec-input" type="password" autocomplete="new-password" maxlength="500" placeholder="Enter a key to save or replace it" spellcheck="false" aria-describedby="cloud-key-status">
+            <p id="cloud-key-status" class="cloud-key-status" aria-live="polite">Checking key storage…</p>
+            <label class="setting-label" for="cloud-balanced-model"><span>Balanced fallback model</span></label><input id="cloud-balanced-model" class="spec-input" list="cloud-model-options" value="gpt-6.1-sol" spellcheck="false" required>
+            <label class="setting-label" for="cloud-flagship-model"><span>Max-effort model</span></label><input id="cloud-flagship-model" class="spec-input" list="cloud-model-options" value="gpt-6-astra" spellcheck="false" required>
+            <datalist id="cloud-model-options"><option value="gpt-6.1-sol">GPT-6.1 Sol</option><option value="gpt-6-astra">GPT-6 Astra</option></datalist>
+            <div class="cloud-actions"><button id="cloud-save" type="submit">Save settings</button><button id="cloud-clear-key" type="button" class="subtle" disabled>Remove saved key</button></div>
+            <p id="cloud-config-status" class="settings-note" aria-live="polite">Cloud calls start only after fallback is enabled and a key is configured.</p>
+          </form>
+          <p class="cloud-disclosure">When a task routes to OpenAI, its conversation and relevant tool results leave this PC. Routine messages and local-only tasks stay with Ollama.</p>
+          <div class="cloud-usage-heading"><strong>API usage</strong><button id="cloud-refresh-usage" type="button" aria-label="Refresh OpenAI token usage">Refresh</button></div>
+          <div class="cloud-usage-grid"><div><span>REQUESTS</span><strong id="cloud-usage-requests">0</strong></div><div><span>INPUT TOKENS</span><strong id="cloud-usage-input">0</strong></div><div><span>OUTPUT TOKENS</span><strong id="cloud-usage-output">0</strong></div><div><span>CACHED INPUT</span><strong id="cloud-usage-cached">0</strong></div><div><span>REASONING</span><strong id="cloud-usage-reasoning">0</strong></div></div>
+          <p id="cloud-usage-models" class="settings-note">No API calls recorded.</p><p class="cloud-usage-note">API-reported tokens recorded by Vanta; this is not an account balance or billing total.</p>
+        </div></details>
+        <details id="settings-hosting" class="inspector-section hosting-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Cloudflare connection</h3><span id="hosting-state" class="state-pill">Checking</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <p class="hosting-intro">Connect a domain and manage DNS in your Cloudflare account, or publish a built static site with Pages. Actions start when you request them in chat.</p>
+          <form id="hosting-settings-form" autocomplete="off">
+            <label class="thinking-setting" for="hosting-enabled"><span><strong>Enable Cloudflare tools</strong><small>Use the saved connection for domain and publishing tasks</small></span><input id="hosting-enabled" type="checkbox" role="switch"><span class="thinking-switch" aria-hidden="true"></span></label>
+            <label class="setting-label" for="hosting-account-id"><span>Cloudflare Account ID</span></label><input id="hosting-account-id" class="spec-input" maxlength="128" spellcheck="false" autocomplete="off" placeholder="Account ID from your Cloudflare dashboard">
+            <label class="setting-label" for="hosting-api-token"><span>Cloudflare API token</span><small>Separate from your AI API key</small></label><input id="hosting-api-token" class="spec-input" type="password" autocomplete="new-password" spellcheck="false" maxlength="2000" placeholder="Enter a token to save or replace it">
+            <p id="hosting-key-status" class="settings-note">Checking the saved Cloudflare connection…</p>
+            <div class="cloud-actions hosting-actions"><button id="hosting-save" type="submit">Save &amp; verify</button><button id="hosting-verify" type="button" class="subtle" disabled>Verify connection</button><button id="hosting-remove-key" type="button" class="subtle" disabled>Remove key</button></div>
+            <p id="hosting-config-status" class="hosting-config-status" aria-live="polite">The Cloudflare connection has not been checked.</p>
+          </form>
+          <div class="hosting-connection-meta"><p id="hosting-runtime-status">Checking the deployment runner…</p><p id="hosting-account-status"></p><p id="hosting-permissions-status"></p></div>
+          <p class="settings-note hosting-permissions">DNS setup needs permission to read and edit the domain's zone and DNS records. Adding a new zone also needs zone-creation access for your Cloudflare account. Static publishing needs <strong>Account → Cloudflare Pages → Edit</strong>. Scope the token to the intended account and domains. Vanta uses the saved token; keep it out of chat.</p>
+          <p class="settings-note">Ask Vanta to connect your GoDaddy domain, such as <strong id="hosting-domain-hint">example.com</strong>. Connecting DNS does not create a replacement website; publishing with Pages also needs a built static output folder.</p>
+          <form id="hosting-diagnose-form" class="hosting-diagnose-form"><label class="setting-label" for="hosting-diagnose-hostname"><span>Domain migration check</span></label><div class="hosting-diagnose-input"><input id="hosting-diagnose-hostname" class="spec-input" value="example.com" placeholder="example.com" maxlength="253" spellcheck="false" required aria-label="Domain to diagnose"><button id="hosting-diagnose" type="submit">Diagnose domain</button></div></form>
+          <p class="settings-note">This read-only check separates DNS delegation, website hosting and registrar transfer. It makes no account changes.</p>
+          <div id="hosting-diagnosis" class="hosting-diagnosis" aria-live="polite"><p>Run a read-only domain check to see the remaining migration steps.</p></div>
+          <div class="hosting-links"><a href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer nofollow">Account dashboard</a><a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer nofollow">Create an API token</a></div>
+        </div></details>
+        <details id="settings-hardware" class="inspector-section hardware-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Hardware acceleration</h3><span class="section-caption">DETECTED</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <p class="hardware-summary" id="hardware-summary">Detecting CPU, RAM and GPU…</p>
+          <div class="automatic-performance-card"><label class="thinking-setting" for="automatic-performance"><span><strong>Automatic model settings</strong><small>Select hardware settings whenever the model changes</small></span><input id="automatic-performance" type="checkbox" role="switch" checked><span class="thinking-switch" aria-hidden="true"></span></label><p><span id="automatic-performance-state" class="automatic-performance-state">Automatic</span> CPU, GPU placement and context follow the selected model. Turn off to use saved manual settings for each model.</p></div>
+          <label class="setting-label" for="hardware-profile"><span>Performance profile</span></label>
+          <select id="hardware-profile" class="setting-select"><option value="rtx-4k" selected>RTX balanced · 4K (default)</option><option value="rtx-8k">RTX expanded · 8K</option><option value="rtx-32k">RTX 5080 · 32K balanced</option><option value="parallel-32k">Parallel teams · 32K</option><option value="ram-70b">70B+ · system RAM offload</option><option value="long-64k">Extended context · 64K</option></select>
+          <label class="setting-label" for="cpu-threads"><span>Ollama CPU threads</span></label>
+          <select id="cpu-threads" class="setting-select"><option value="auto" selected>Detected default</option><option value="1">1 thread</option><option value="2">2 threads</option><option value="4">4 threads</option><option value="8">8 threads</option><option value="12">12 threads</option><option value="16">16 threads</option><option value="24">24 threads</option><option value="32">32 logical threads</option></select>
+          <label class="setting-label" for="gpu-layers"><span>GPU offload</span></label>
+          <select id="gpu-layers" class="setting-select"><option value="auto">Automatic GPU/RAM split</option><option value="0">CPU only</option><option value="16">16 GPU layers</option><option value="32">32 GPU layers</option><option value="48">48 GPU layers</option></select>
+          <label class="setting-label" for="model-keep-alive"><span>Keep model loaded</span></label>
+          <select id="model-keep-alive" class="setting-select"><option value="1h">1 hour (default)</option><option value="-1">Until manually unloaded</option><option value="4h">4 hours</option><option value="30m">30 minutes</option></select>
+          <div class="hardware-telemetry" id="hardware-telemetry">Detecting inference, team and build capacity…</div>
+          <p id="performance-hint" class="performance-hint" aria-live="polite">Checking the selected model's measured settings and runtime allocation…</p>
+          <p class="settings-note">70B options appear after installation. Larger contexts and parallel operation are opt-in. <strong>Configure Ollama - High Performance.cmd</strong> changes Ollama service settings and requires restarting Ollama.</p>
+        </div></details>
+        <details id="settings-speculative" class="inspector-section speculative-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Speculative decoding</h3><span class="section-caption">OPTIONAL · LLAMA.CPP</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <p class="settings-note">Ollama remains the default. Draft-model decoding is provided by a separate local <strong>llama-server</strong> process; this is not an Ollama Modelfile parameter.</p>
+          <label class="setting-label" for="spec-exe">llama-server.exe (absolute path)</label><input id="spec-exe" class="spec-input" placeholder="C:\\llama.cpp\\llama-server.exe" spellcheck="false">
+          <label class="setting-label" for="spec-target">Primary model GGUF</label><input id="spec-target" class="spec-input" placeholder="C:\\models\\qwen3-14b.gguf" spellcheck="false">
+          <label class="setting-label" for="spec-draft">Compatible draft GGUF</label><input id="spec-draft" class="spec-input" placeholder="C:\\models\\qwen3-draft.gguf" spellcheck="false">
+          <div class="spec-settings"><label>GPU layers<input id="spec-gpu" type="number" min="0" max="100" value="12"></label><label>Draft tokens<input id="spec-tokens" type="number" min="1" max="16" value="4"></label></div>
+          <div class="spec-actions"><button type="button" id="spec-save">Save pairing</button><button type="button" id="spec-start">Start backend</button><button type="button" id="spec-stop">Stop</button></div>
+          <p id="spec-status" class="settings-note" aria-live="polite">Checking llama.cpp backend…</p>
+        </div></details>
+        <details id="settings-behavior" class="inspector-section behavior-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>AI behavior</h3><span class="section-caption">LOCAL</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <label class="setting-label" for="behavior-profile"><span>Response profile</span></label>
+          <select id="behavior-profile" class="setting-select"><option value="open">Direct answers · action-first</option><option value="action">Action-first · build and execute</option><option value="default">Model default</option></select>
+          <label class="setting-label" for="system-instructions"><span>Custom system instructions</span><strong id="instructions-count">0 / 6000</strong></label>
+          <textarea id="system-instructions" class="behavior-instructions" rows="4" maxlength="6000" placeholder="Optional: Tell Vanta how you want it to behave, code, and complete tasks."></textarea>
+          <p class="settings-note">Answers stay direct, without routine preambles. Custom instructions apply to your next reply.</p>
+        </div></details>
+        <details id="settings-computer" class="inspector-section computer-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Computer tools</h3><span class="section-caption">ON BY DEFAULT</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <div id="computer-capability-card" class="computer-capability-card" data-status="checking" aria-live="polite">
+            <div class="computer-capability-heading"><span class="computer-capability-dot" aria-hidden="true"></span><strong id="computer-capability-title">Checking computer controls…</strong></div>
+            <p id="computer-capability-detail">Describe the task in chat to use your enabled computer tools.</p>
+            <div id="computer-capability-tools" class="computer-capability-tools" aria-label="Available computer controls"></div>
+            <p id="computer-vision-status" class="computer-vision-status">Screen understanding has not been checked.</p>
+            <p class="computer-browser-guidance">Real-browser screen controls use your open browser window and its sign-in. Separate browser automation has its own session. Screen maps and verified page addresses appear in Computer activity.</p>
+            <p class="computer-managed-browser-guidance">If the open browser cannot expose its page address, ask Vanta to open a visible Vanta browser. Sign in there yourself, then ask Vanta to continue in that saved session.</p>
+          </div>
+          <label class="setting-label" for="computer-workspace"><span>Computer workspace</span></label><input id="computer-workspace" class="spec-input" placeholder="Optional absolute folder, e.g. C:\Users\you\Documents\Vanta work" spellcheck="false"><p class="settings-note">Computer tools start enabled and your changes are saved across chats and launches. File tools read and write text inside this folder; leave it blank to use <strong>projects/</strong>. Python, browser automation and Windows desktop actions use your Windows account. Saved observations and action results appear under the response.</p>
+        </div></details>
+        <details id="settings-integrations" class="inspector-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Local integrations</h3><span id="integrations-state" class="state-pill">On demand</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <p class="settings-note">Local model serving, coding agents and document knowledge in Vanta. Your selected model supplies the intelligence; integrations add tools and workflows.</p>
+          <h4>LM Studio</h4><form id="lmstudio-settings"><label class="thinking-setting"><span><strong>Show LM Studio models</strong><small>Keep model inference on this computer</small></span><input id="lmstudio-enabled" type="checkbox" role="switch"><span class="thinking-switch" aria-hidden="true"></span></label><label class="setting-label" for="lmstudio-url">Local API server</label><input id="lmstudio-url" class="spec-input" value="http://127.0.0.1:1234" spellcheck="false"><div class="spec-actions"><button type="submit">Save</button><button type="button" data-integration-action="/provider/start">Start server</button><button type="button" data-integration-action="/provider/stop">Stop server</button></div></form><p id="lmstudio-status" class="settings-note">Open this section to check the local server.</p>
+          <h4>Coding agents</h4><div id="integrations-engines"></div><p class="settings-note">Vanta can choose an installed coding agent when a task calls for it. One agent works on a workspace at a time. Results still need verification.</p><div id="integrations-jobs"></div>
+          <h4>Open WebUI knowledge</h4><p id="knowledge-status" class="settings-note">Local document search has not been checked.</p><div class="spec-actions"><button type="button" data-integration-action="/knowledge/start">Start knowledge</button><button type="button" data-integration-action="/knowledge/stop">Stop knowledge</button><a href="http://127.0.0.1:18810" target="_blank" rel="noopener noreferrer">Open WebUI</a></div><p class="settings-note">Attach the documents you want indexed and ask Vanta to add them to its local knowledge. Indexes are derived copies; original files stay unchanged.</p>
+          <div class="spec-actions"><button id="integrations-refresh" type="button">Refresh status</button></div><p id="integrations-notice" class="settings-note" role="status" aria-live="polite"></p>
+        </div></details>
+        <details id="settings-noca" class="inspector-section computer-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>NVIDIA NOCA</h3><span id="noca-state" class="state-pill">Local tools</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body">
+          <p class="settings-note">Desktop observation and controls, browser automation, and a persistent terminal for your local model. Enable Computer in chat; terminal commands also need Run.</p>
+          <div id="noca-services" aria-label="NOCA controllers"></div>
+          <div class="spec-actions"><button type="button" data-noca-action="start">Start</button><button type="button" data-noca-action="stop">Stop</button><button type="button" data-noca-action="status">Refresh</button></div>
+          <p id="noca-detail" class="settings-note" role="status" aria-live="polite">Open this section to check the installed controllers.</p>
+          <p class="settings-note">Starts on demand. Browser uses its own profile. Desktop input needs an unlocked desktop and a model with vision.</p>
+        </div></details>
+        <details id="settings-research" class="inspector-section research-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>CAPTCHA research</h3><span class="section-caption">OPTIONAL</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body"><p class="settings-note">Run isolated image and audio experiments on supported demo challenges. Everyday browser tasks keep their existing behavior.</p><div class="spec-actions"><button id="research-open" type="button">Open research lab</button></div></div></details>
+        <details id="settings-agents" class="inspector-section agent-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Agent tools</h3><span class="section-caption">ON IN NEW CHATS</span></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body"><p class="agent-description">Agent tools start enabled in the main chat. Six-role teams activate automatically for builds, complex repairs and reviews; simple questions and small edits stay direct. Track the roles in your response or open <strong>Agent Teams</strong> for full details and manual tasks. <strong>Run</strong>, <strong>Computer</strong>, <strong>Public</strong> and <strong>Deep thinking</strong> default to on; your later choices are saved. Run permits dependency installation, checks and packaging. Computer enables workspace files, Python, browser and desktop actions. Public permits a sharing link when requested; enabling it alone does not publish anything. Deep thinking applies to models that support it.</p><p class="agent-description" id="agent-projects-count">Projects stored locally</p></div></details>
+        <details id="settings-shortcuts" class="inspector-section shortcuts-section"><summary class="inspector-section-summary"><div class="section-title-row"><h3>Shortcuts</h3></div><svg class="settings-chevron"><use href="#i-chevron-down"/></svg></summary><div class="inspector-section-body"><div class="shortcut-row"><span>New conversation</span><kbd>Ctrl + N</kbd></div><div class="shortcut-row"><span>Search chats</span><kbd>Ctrl + K</kbd></div><div class="shortcut-row"><span>Send message</span><kbd>Enter</kbd></div></div></details>
+      </div>
+      <div class="inspector-footer"><span class="footer-brand-mark">✳</span><div><strong>Built for your machine.</strong><span>Local first. Web when you choose.</span></div></div>
+    </aside>
+  </div>
+
+  <dialog id="research-dialog" class="research-dialog" aria-labelledby="research-title">
+    <div class="research-heading"><div><span class="section-caption">OPTIONAL EXPERIMENTS</span><h2 id="research-title">CAPTCHA research lab</h2></div><button id="research-close" type="button" class="icon-button" aria-label="Close research lab"><svg><use href="#i-close"/></svg></button></div>
+    <p class="research-intro">Test supported challenges on demos or a page you specify. In chat, explicitly request CAPTCHA assistance to use the current browser session. Results require observed verification evidence.</p>
+    <div class="research-columns">
+      <div class="research-controls">
+        <form id="research-settings-form" autocomplete="off">
+          <label class="thinking-setting" for="research-enabled"><span><strong>Enable research tool</strong><small>Off until you choose to enable it</small></span><input id="research-enabled" type="checkbox" role="switch"><span class="thinking-switch" aria-hidden="true"></span></label>
+          <label class="setting-label" for="research-provider">Inference provider</label>
+          <select id="research-provider" class="setting-select"><option value="ollama">Local Ollama · vision model</option><option value="openai">OpenAI · cloud</option><option value="gemini">Google Gemini · cloud</option></select>
+          <div id="research-local-fields"><label class="setting-label" for="research-local-model">Local vision model</label><input id="research-local-model" class="spec-input" list="research-local-models" value="qwen3.8:27b" maxlength="240" spellcheck="false"><datalist id="research-local-models"></datalist></div>
+          <div id="research-openai-fields" hidden><label class="setting-label" for="research-openai-model">OpenAI model</label><input id="research-openai-model" class="spec-input" value="gpt-6.1-sol" maxlength="120" spellcheck="false"><p id="research-openai-key-status" class="settings-note">Uses your saved OpenAI fallback key.</p></div>
+          <div id="research-gemini-fields" hidden><label class="setting-label" for="research-gemini-model">Gemini model</label><input id="research-gemini-model" class="spec-input" value="gemini-2.5-flash" maxlength="120" spellcheck="false"><label class="setting-label" for="research-google-key">Google API key</label><input id="research-google-key" class="spec-input" type="password" autocomplete="new-password" maxlength="500" placeholder="Enter a key to save or replace it" spellcheck="false"><p id="research-google-key-status" class="settings-note">Key storage has not been checked.</p></div>
+          <p id="research-disclosure" class="cloud-disclosure">Local Ollama analyzes demo screenshots on this computer. No automatic cloud fallback.</p>
+          <div class="cloud-actions"><button id="research-save" type="submit">Save settings</button></div>
+        </form>
+        <form id="research-run-form">
+          <label class="setting-label" for="research-demo">Experiment</label><select id="research-demo" class="setting-select"><option value="text">Text CAPTCHA</option><option value="complicated_text">Distorted text</option><option value="recaptcha_v2">reCAPTCHA v2 demo</option><option value="puzzle">Slider puzzle</option><option value="audio">Audio transcription</option></select>
+          <p id="research-demo-description" class="settings-note">Use a demo or enter a research page below.</p>
+          <div id="research-target-fields"><label class="setting-label" for="research-target-url">Research page URL · optional</label><input id="research-target-url" class="spec-input" type="url" placeholder="https://your-test-page.example/challenge" maxlength="2500" spellcheck="false"><p class="settings-note">Leave blank for the included demo. Chat requests use the same browser session; runs started here use an isolated browser. Supported challenge layouts only.</p></div>
+          <div id="research-audio-fields" hidden><label class="setting-label" for="research-audio">Audio sample · up to 8 MB</label><input id="research-audio" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/mp4,audio/ogg,audio/webm,audio/flac"><p class="settings-note">Only the sample you select is uploaded. Transcription is not proof that a CAPTCHA was passed.</p></div>
+          <div class="cloud-actions"><button id="research-run" type="submit" disabled>Run demo</button><button id="research-refresh" class="subtle" type="button">Refresh</button></div>
+        </form>
+        <p id="research-status" class="settings-note" role="status" aria-live="polite">Open the lab to load its settings.</p>
+        <details class="research-license"><summary>Research scope and attribution</summary><p id="research-license-summary">For research, education, or authorized security testing only. The supplied project license prohibits commercial use.</p><p>Adapted from <a href="https://github.com/aydinnyunus/ai-captcha-bypass" target="_blank" rel="noopener noreferrer">AI-Powered CAPTCHA Solver by Yunus Aydın</a>. Available on explicit requests for supported challenge types on your specified pages.</p></details>
+      </div>
+      <section class="research-results" aria-labelledby="research-results-title"><div class="section-title-row"><h3 id="research-results-title">Experiment history</h3><span id="research-job-count" class="section-caption">0 RUNS</span></div><div id="research-jobs"><p class="settings-note">No research runs yet.</p></div></section>
+    </div>
+  </dialog>
+  <link rel="stylesheet" href="/integrations.css">
+  <script src="/integrations.js" defer></script>
+  <script src="/noca.js" defer></script>
+  <script src="/activity.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/teams.js" defer></script>
+  <script src="/research.js" defer></script>
+  <dialog id="project-hub-dialog" class="project-hub-dialog" aria-labelledby="project-hub-title"></dialog>
+  <script src="/project-hub.js" defer></script>
+  <dialog id="codex-continuation-dialog" class="codex-dialog" aria-labelledby="codex-continuation-title"></dialog>
+  <script src="/codex-continuation.js" defer></script>
+</body>
+</html>
+

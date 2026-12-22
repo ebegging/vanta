@@ -1,0 +1,327 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import {spawn} from 'node:child_process';
+import {mkdtemp,mkdir,cp,readFile,writeFile,lstat,rm} from 'node:fs/promises';
+
+const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const MODEL='huihui_ai/Qwen3.8-abliterated:27b-q4_K_M';
+const ROLES=['Orchestrator','Researcher','Coding agent','Testing agent','Review agent','Improvement agent'];
+const PARSE_ERROR='XML syntax error on line 9: unexpected EOF';
+const RETRY_ERROR='XML syntax error on line 19: unexpected EOF';
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function until(predicate,message){for(let i=0;i<200;i++){if(await predicate())return;await wait(25);}throw Error(message);}
+async function freePort(){const s=net.createServer();await new Promise(resolve=>s.listen(0,'127.0.0.1',resolve));const p=s.address().port;await new Promise(resolve=>s.close(resolve));return p;}
+async function bodyJson(req){let raw='';for await(const part of req)raw+=part;return JSON.parse(raw||'{}');}
+const eventsFrom=text=>text.trim().split('\n').filter(Boolean).map(JSON.parse);
+
+// These tests execute only throwaway project files and loopback model fixtures.
+// A generated tool call is not a completed action until the normal executor runs it.
+async function fixture(t,respond){
+  const root=await mkdtemp(path.join(tmpdir(),'vanta-tool-parser-'));
+  for(const file of ['server.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(sourceRoot,file),path.join(root,file));
+  for(const dir of ['public','tools'])await cp(path.join(sourceRoot,dir),path.join(root,dir),{recursive:true});
+  const calls=[],cloudCalls=[];
+  const model=http.createServer(async(req,res)=>{
+    res.setHeader('content-type','application/json');
+    if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:MODEL,capabilities:['completion','thinking','tools']}]}));
+    if(req.url==='/api/ps')return res.end('{"models":[]}');
+    if(req.url!=='/api/chat'){res.statusCode=404;return res.end('{}');}
+    const body=await bodyJson(req);
+    const system=body.messages.find(m=>m.role==='system')?.content||'';
+    const role=ROLES.find(name=>system.includes('Your role is '+name+'.'))||'Direct';
+    const project=body.messages.find(m=>m.role==='user')?.content.match(/^PROJECT:\s*([a-z0-9-]+)\s*$/m)?.[1];
+    const call={body,role,project};calls.push(call);
+    const send=part=>{if(!res.destroyed)res.write(JSON.stringify(part)+'\n');};
+    const part=({content,thinking,toolCalls}={})=>{
+      res.setHeader('content-type','application/x-ndjson');
+      send({message:{role:'assistant',...(content?{content}:{}),...(thinking?{thinking}:{}),...(toolCalls?{tool_calls:toolCalls}:{})},done:false});
+    };
+    const finish=(content='Verified fixture response.',toolCalls)=>{
+      part({content,toolCalls});send({done:true,prompt_eval_count:20,eval_count:10,total_duration:1000000,eval_duration:500000});res.end();
+    };
+    const fail=({error=PARSE_ERROR,httpError=false,...partial}={})=>{
+      if(httpError){res.statusCode=500;return res.end(JSON.stringify({error}));}
+      part(partial);send({error});res.end();
+    };
+    try{await respond({body,role,project,index:calls.length,roleAttempt:calls.filter(c=>c.role===role).length,res,part,finish,fail});}
+    catch(error){if(!res.destroyed){if(!res.headersSent)res.statusCode=500;res.end(JSON.stringify({error:error.message})+'\n');}}
+  });
+  const cloud=http.createServer(async(req,res)=>{cloudCalls.push({url:req.url,body:await bodyJson(req)});res.statusCode=500;res.end('{"error":{"message":"Unexpected cloud request"}}');});
+  await Promise.all([model,cloud].map(s=>new Promise(resolve=>s.listen(0,'127.0.0.1',resolve))));
+  const base='http://127.0.0.1:'+await freePort();
+  const child=spawn(process.execPath,[path.join(root,'server.mjs')],{cwd:root,env:{...process.env,VANTA_HOME:root,VANTA_SOURCE_ROOT:root,VANTA_PUBLIC_ROOT:path.join(root,'public'),VANTA_NODE_BINARY:process.execPath,PORT:new URL(base).port,OPEN_BROWSER:'0',OPENAI_API_KEY:'fixture-tool-parser-fixture-key',OLLAMA_BASE:'http://127.0.0.1:'+model.address().port,VANTA_OPENAI_TEST_BASE:'http://127.0.0.1:'+cloud.address().port+'/v1',VANTA_HEARTBEAT_MS:'50'},windowsHide:true,stdio:['ignore','pipe','pipe']});
+  let logs='';child.stdout.on('data',d=>logs+=d);child.stderr.on('data',d=>logs+=d);
+  t.after(async()=>{
+    if(child.exitCode===null){const exit=new Promise(resolve=>child.once('exit',resolve));child.kill('SIGTERM');await Promise.race([exit,wait(5000)]);}
+    for(const server of [model,cloud]){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+    const absolute=path.resolve(root),parent=path.resolve(tmpdir());
+    assert.equal(path.dirname(absolute).toLowerCase(),parent.toLowerCase());assert.ok(path.basename(absolute).startsWith('vanta-tool-parser-'));
+    assert.equal((await lstat(absolute)).isSymbolicLink(),false);
+    await rm(absolute,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  });
+  async function api(route,method='GET',body){const r=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
+  await until(async()=>{if(child.exitCode!==null)throw Error(logs);try{return (await api('/api/teams')).status===200;}catch{return false;}},'Fixture failed to start: '+logs);
+  async function create(){const r=await api('/api/sessions','POST',{model:MODEL});assert.equal(r.status,201,r.text);return r.data.session.id;}
+  async function message(id,options={}){
+    const body={content:'Please inspect this fixture and describe the result.',model:MODEL,agent:true,web:false,run:false,computer:false,publish:false,cloudMode:'local',profile:'balanced',options:{num_ctx:4096,think:true},systemInstructions:'Use a single agent for this request.',...options};
+    const r=await api('/api/sessions/'+id+'/messages','POST',body);assert.equal(r.status,200,r.text);
+    const events=eventsFrom(r.text),done=events.findLast(e=>e.type==='done');assert.ok(done,r.text);
+    const saved=(await api('/api/sessions/'+id)).data.session.messages.at(-1);
+    assert.equal(saved.id,done.message.id);assert.equal(saved.content,done.message.content);
+    return {saved,done,events,response:r};
+  }
+  return {root,base,calls,cloudCalls,api,create,message,chat:async options=>message(await create(),options)};
+}
+
+function assertRecovered(result,originalError=PARSE_ERROR){
+  assert.equal(result.done.complete,true,result.response.text);assert.equal(result.saved.responseState,'completed');
+  assert.equal(result.saved.recovery?.reason,'tool_call_parse_error');assert.equal(result.saved.recovery.status,'recovered');
+  assert.equal(result.saved.recovery.originalError,originalError);assert.ok(!result.saved.error,result.saved.error);
+  const updates=result.events.filter(e=>e.type==='recovery').map(e=>e.recovery);
+  assert.deepEqual(updates.map(r=>r.status),['retrying','recovered']);
+  assert.ok(updates.every(r=>r.attempt===1&&r.maxAttempts===1));
+}
+
+test('a malformed Orchestrator tool turn recovers before all six real roles and the actual file edit',async t=>{
+  const f=await fixture(t,({role,roleAttempt,body,project,fail,finish})=>{
+    if(role==='Orchestrator'&&roleAttempt===1)return fail({thinking:'Abandoned malformed planner draft.'});
+    if(role==='Coding agent'&&!body.messages.some(m=>m.role==='tool'))return finish('',[{function:{name:'site_write',arguments:{project,file:'index.html',content:'<!doctype html><title>Parser fixture</title><h1>Verified recovered team edit</h1>'}}}]);
+    finish(role+': inspected the actual fixture results.');
+  });
+  const result=await f.chat({content:'Build a complete website project named parser-team with a homepage, testing and review.',systemInstructions:''});
+  assert.equal(result.saved.team?.status,'completed',result.response.text);assert.equal(result.saved.team.steps.length,6);assert.ok(result.saved.team.steps.every(s=>s.status==='completed'));
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;
+  assert.equal(task.steps[0].recovery?.reason,'tool_call_parse_error');assert.equal(task.steps[0].recovery.status,'recovered');assert.equal(task.steps[0].recovery.originalError,PARSE_ERROR);
+  const roles=f.calls.map(c=>c.role).filter((role,index,list)=>role!==list[index-1]);assert.deepEqual(roles,ROLES);
+  const planner=f.calls.filter(c=>c.role==='Orchestrator').map(c=>c.body);assert.equal(planner.length,2);
+  assert.equal((planner[0].tools||[]).length,0,'The actual planning role advertises no executable tools.');
+  assert.equal((planner[1].tools||[]).length,0,'Recovering a no-tool planning role must not grant tools.');
+  const plannerSystem=planner[0].messages.find(m=>m.role==='system').content;
+  assert.doesNotMatch(plannerSystem,/Use site_grep|PROJECT:\s*Produce functioning code/i,'A planning prompt must not order unavailable tools or code edits.');
+  assert.equal(planner[0].think,false,'Planning starts with thinking disabled so it can hand off promptly.');assert.equal(planner[1].think,false);assert.deepEqual(planner[1].tools,planner[0].tools);assert.equal(planner[1].model,MODEL);
+  assert.ok(!JSON.stringify(planner[1].messages).includes('Abandoned malformed planner draft.'));
+  assert.ok(!result.saved.content.includes('Abandoned malformed planner draft.'));
+  assert.match(await readFile(path.join(f.root,'projects','parser-team','index.html'),'utf8'),/Verified recovered team edit/);
+  assert.equal(task.actions.filter(a=>a.tool==='site_write'&&a.success).length,1);assert.equal(f.cloudCalls.length,0);
+});
+
+test('team project arguments recover assigned CSS paths without granting access to another project',async t=>{
+  const css='body { color: #abc; }\n',theme=':root { --accent: #def; }\n';
+  const f=await fixture(t,({role,body,finish})=>{
+    if(role==='Coding agent'&&!body.messages.some(m=>m.role==='tool'))return finish('',[
+      {function:{name:'site_write',arguments:{project:'css/styles.css',file:'css/styles.css',content:css}}},
+      {function:{name:'site_write',arguments:{file:'css/theme.css',content:theme}}},
+      {function:{name:'site_write',arguments:{project:'projects/other/css/styles.css',file:'css/styles.css',content:'Forbidden outside edit.\n'}}},
+    ]);
+    finish(role+': reported the actual file and scope results.');
+  });
+  const outside=path.join(f.root,'projects','other','css','styles.css');
+  await mkdir(path.dirname(outside),{recursive:true});await writeFile(outside,'Outside sentinel.\n');
+  const result=await f.chat({content:'Build a complete website project named css-team with styling, testing and review.',systemInstructions:''});
+  assert.ok(result.saved.team?.id,result.response.text);
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;
+  const coder=f.calls.filter(c=>c.role==='Coding agent').at(-1);
+  const values=coder.body.messages.filter(m=>m.role==='tool'&&m.tool_name==='site_write').map(m=>JSON.parse(m.content));
+  assert.equal(values.length,3);
+  for(const [index,file] of [[0,'css/styles.css'],[1,'css/theme.css']]){
+    assert.notEqual(values[index].success,false,JSON.stringify(values[index]));
+    assert.equal(values[index].project,'css-team');assert.equal(values[index].file,file);
+    assert.ok(values[index].argumentCorrection,'The corrected arguments must be disclosed.');
+  }
+  assert.equal(values[0].argumentCorrection.originalProject,'css/styles.css');
+  assert.equal(values[0].argumentCorrection.originalFile,'css/styles.css');
+  assert.equal(values[2].success,false);assert.match(values[2].error||values[2].message,/assigned project|project.*scope/i);
+  assert.equal(await readFile(path.join(f.root,'projects','css-team','css','styles.css'),'utf8'),css);
+  assert.equal(await readFile(path.join(f.root,'projects','css-team','css','theme.css'),'utf8'),theme);
+  assert.equal(await readFile(outside,'utf8'),'Outside sentinel.\n');
+  const writes=task.actions.filter(a=>a.tool==='site_write'&&a.success);
+  assert.deepEqual(writes.map(a=>[a.project,a.file]),[['css-team','css/styles.css'],['css-team','css/theme.css']]);
+  assert.ok(writes.every(a=>a.argumentCorrection),'The persisted action audit must retain argument repairs.');
+  assert.ok(task.actions.some(a=>a.tool==='site_write'&&a.success===false),'The rejected cross-project action must remain visible.');
+  assert.equal(await lstat(path.join(f.root,'projects','css')).catch(()=>null),null);
+  assert.equal(f.cloudCalls.length,0);
+});
+
+test('self-improvement project argument correction preserves the canonical source allowlist',async t=>{
+  const css='body { color: #bca; }\n';
+  const f=await fixture(t,({role,body,project,finish})=>{
+    if(role==='Coding agent'&&!body.messages.some(m=>m.role==='tool'))return finish('',[
+      {function:{name:'site_write',arguments:{project:`projects/${project}/public/styles.css`,file:`projects/${project}/public/styles.css`,content:css}}},
+      {function:{name:'site_write',arguments:{project:'css/styles.css',file:'css/styles.css',content:'This path is outside the reviewed source allowlist.\n'}}},
+    ]);
+    finish(role+': reported the allowed patch and refused extra source path.');
+  });
+  const sourceBefore=await readFile(path.join(f.root,'public','styles.css'),'utf8');
+  const result=await f.chat({content:'Improve Vanta by updating its dashboard stylesheet with a reviewed patch and validation.',systemInstructions:''});
+  assert.equal(result.saved.team?.type,'self-improve',result.response.text);
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;
+  const coder=f.calls.filter(c=>c.role==='Coding agent').at(-1);
+  const values=coder.body.messages.filter(m=>m.role==='tool'&&m.tool_name==='site_write').map(m=>JSON.parse(m.content));
+  assert.equal(values.length,2);
+  assert.notEqual(values[0].success,false,JSON.stringify(values[0]));
+  assert.equal(values[0].project,task.project);assert.equal(values[0].file,'public/styles.css');
+  assert.ok(values[0].argumentCorrection);
+  assert.equal(values[1].success,false);assert.match(values[1].error||values[1].message,/allowlisted Vanta source|allowed.*source/i);
+  assert.equal(await readFile(path.join(f.root,'projects',task.project,'public','styles.css'),'utf8'),css);
+  assert.equal(await lstat(path.join(f.root,'projects',task.project,'css','styles.css')).catch(()=>null),null);
+  assert.equal(await readFile(path.join(f.root,'public','styles.css'),'utf8'),sourceBefore,'The source proposal must not apply itself to the running app.');
+  const writes=task.actions.filter(a=>a.tool==='site_write'&&a.success);
+  assert.deepEqual(writes.map(a=>[a.project,a.file]),[[task.project,'public/styles.css']]);
+  assert.ok(writes[0].argumentCorrection);
+  assert.equal(f.cloudCalls.length,0);
+});
+
+test('a no-tool Orchestrator rejects parsed unadvertised calls and recovers as plain text before all six roles',async t=>{
+  const f=await fixture(t,({role,roleAttempt,body,project,finish})=>{
+    if(role==='Orchestrator'&&roleAttempt===1)return finish('',[
+      {function:{name:'site_files',arguments:{project}}},
+      {function:{name:'site_read',arguments:{project,file:'index.html'}}},
+    ]);
+    if(role==='Coding agent'&&!body.messages.some(m=>m.role==='tool'))return finish('',[{function:{name:'site_write',arguments:{project,file:'index.html',content:'<!doctype html><title>Plain planner</title><h1>Verified capability-aware team edit</h1>'}}}]);
+    finish(role+': completed the allowed plain-text report.');
+  });
+  const result=await f.chat({content:'Build a complete website project named plain-planner with a homepage, testing and review.',systemInstructions:''});
+  assert.equal(result.saved.team?.status,'completed',result.response.text);
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,planner=f.calls.filter(c=>c.role==='Orchestrator').map(c=>c.body);
+  assert.equal(planner.length,2);assert.ok(planner.every(body=>(body.tools||[]).length===0));assert.equal(planner[1].think,false);
+  assert.equal(task.steps[0].recovery?.reason,'tool_call_parse_error');assert.equal(task.steps[0].recovery.status,'recovered');assert.match(task.steps[0].recovery.originalError,/MODEL_UNADVERTISED_TOOL_CALL/);
+  assert.match(task.steps[0].recovery.originalError,/site_files/);assert.match(task.steps[0].recovery.originalError,/site_read/);
+  assert.equal(task.steps[0].calls,0,'Rejected calls must not enter the tool executor or its budget.');
+  assert.ok(!task.actions.some(a=>a.agentRole==='orchestrator'),'No invented failed action should stand in for the rejected model output.');
+  assert.ok(!planner[1].messages.some(m=>m.role==='tool'),'A rejected call has no fabricated tool result.');
+  assert.deepEqual(f.calls.map(c=>c.role).filter((role,index,list)=>role!==list[index-1]),ROLES);assert.ok(task.steps.every(s=>s.status==='completed'));
+  assert.match(await readFile(path.join(f.root,'projects','plain-planner','index.html'),'utf8'),/Verified capability-aware team edit/);assert.equal(f.cloudCalls.length,0);
+});
+
+test('repeated parsed unadvertised calls fail a no-tool role after one retry and preserve both tool names',async t=>{
+  const f=await fixture(t,({index,project,finish})=>finish('',[{function:{name:index===1?'site_files':'site_read',arguments:{project,file:'index.html'}}}]));
+  const result=await f.chat({content:'Build a complete website project named denied-planner with a homepage, testing and review.',systemInstructions:''});
+  assert.equal(result.saved.team?.status,'failed',result.response.text);assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.role==='Orchestrator'));
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,step=task.steps[0];
+  assert.equal(step.status,'failed');assert.equal(step.calls,0);assert.equal(step.recovery?.status,'exhausted');assert.match(step.recovery.originalError,/MODEL_UNADVERTISED_TOOL_CALL.*site_files/);assert.match(step.recovery.retryError,/MODEL_UNADVERTISED_TOOL_CALL.*site_read/);
+  assert.match(result.saved.content,/site_files/);assert.match(result.saved.content,/site_read/);assert.deepEqual(task.actions,[]);assert.ok(task.steps.slice(1).every(s=>s.status==='pending'));assert.equal(f.cloudCalls.length,0);
+});
+
+for(const httpError of [false,true])test(`direct tool-enabled chat recovers an explicit Ollama parser error (${httpError?'HTTP error':'NDJSON error'})`,async t=>{
+  const f=await fixture(t,({index,fail,finish})=>index===1?fail({httpError,thinking:httpError?undefined:'Abandoned malformed direct draft.'}):finish());
+  const result=await f.chat();assertRecovered(result,httpError?'Ollama returned HTTP 500: '+PARSE_ERROR:PARSE_ERROR);assert.equal(f.calls.length,2);assert.equal(f.calls[1].body.think,false);assert.deepEqual(f.calls[1].body.tools,f.calls[0].body.tools);
+  assert.ok(!JSON.stringify(f.calls[1].body.messages).includes('Abandoned malformed direct draft.'));assert.ok(!result.saved.thinking.includes('Abandoned malformed direct draft.'));assert.equal(f.cloudCalls.length,0);
+});
+
+test('a repeated parser error leaves the team failed with original and retry diagnostics, without starting later roles',async t=>{
+  const f=await fixture(t,({index,fail})=>fail({error:index===1?PARSE_ERROR:RETRY_ERROR}));
+  const result=await f.chat({content:'Build a complete website project named parser-failed with a homepage, testing and review.',systemInstructions:''});
+  assert.equal(result.saved.team?.status,'failed',result.response.text);assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.role==='Orchestrator'));
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,step=task.steps[0];
+  assert.equal(step.status,'failed');assert.equal(step.recovery?.status,'exhausted');assert.equal(step.recovery.originalError,PARSE_ERROR);assert.equal(step.recovery.retryError,RETRY_ERROR);
+  assert.ok(task.steps.slice(1).every(s=>s.status==='pending'));assert.deepEqual(task.actions,[]);assert.equal(f.cloudCalls.length,0);
+});
+
+test('recovery retains an earlier completed tool result and never replays the actual file write',async t=>{
+  const f=await fixture(t,({index,body,fail,finish})=>{
+    if(index===1)return finish('',[{function:{name:'site_write',arguments:{project:'committed-parser',file:'README.md',content:'One completed write.\n'}}}]);
+    if(index===2)return fail({content:'Abandoned incomplete final draft.'});
+    assert.ok(body.messages.some(m=>m.role==='tool'&&m.tool_name==='site_write'));
+    finish();
+  });
+  await mkdir(path.join(f.root,'projects','committed-parser'),{recursive:true});await writeFile(path.join(f.root,'projects','committed-parser','index.html'),'<h1>Existing fixture</h1>');
+  const result=await f.chat();assertRecovered(result);assert.equal(f.calls.length,3);
+  assert.equal(result.saved.actions.filter(a=>a.tool==='site_write'&&a.success).length,1);assert.equal(await readFile(path.join(f.root,'projects','committed-parser','README.md'),'utf8'),'One completed write.\n');
+  assert.ok(!JSON.stringify(f.calls[2].body.messages).includes('Abandoned incomplete final draft.'));
+});
+
+test('the single parser recovery budget spans successful tool rounds and a new response starts fresh',async t=>{
+  const f=await fixture(t,({index,fail,finish})=>{
+    if(index===2)return finish('',[{function:{name:'site_write',arguments:{project:'parser-budget',file:'README.md',content:'Committed after recovery.\n'}}}]);
+    if(index===4)return fail();
+    if(index>=5)return finish();
+    fail({error:index===1?PARSE_ERROR:RETRY_ERROR});
+  });
+  await mkdir(path.join(f.root,'projects','parser-budget'),{recursive:true});await writeFile(path.join(f.root,'projects','parser-budget','index.html'),'<h1>Existing fixture</h1>');
+  const id=await f.create(),first=await f.message(id);
+  assert.equal(f.calls.length,3);assert.equal(first.done.complete,false);assert.equal(first.saved.recovery?.status,'exhausted');
+  assert.equal(first.saved.actions.filter(a=>a.tool==='site_write'&&a.success).length,1);assert.equal(await readFile(path.join(f.root,'projects','parser-budget','README.md'),'utf8'),'Committed after recovery.\n');
+  const next=await f.message(id);assertRecovered(next);assert.equal(f.calls.length,5);assert.equal(f.calls[3].body.think,true);
+});
+
+test('provisional tool calls in a failed parser stream are not guessed, executed or retried',async t=>{
+  const f=await fixture(t,({fail})=>fail({toolCalls:[{function:{name:'site_create',arguments:{project:'must-not-create',title:'Provisional call'}}}]}));
+  const result=await f.chat();assert.equal(f.calls.length,1);assert.equal(result.done.complete,false);assert.deepEqual(result.saved.actions,[]);assert.ok(!result.saved.recovery);
+  assert.equal(await lstat(path.join(f.root,'projects','must-not-create')).catch(()=>null),null);assert.equal(f.cloudCalls.length,0);
+});
+
+test('an error frame rejects its co-located draft and tool call before recovering from committed context',async t=>{
+  const f=await fixture(t,({index,res,finish})=>{
+    if(index!==1)return finish();
+    res.setHeader('content-type','application/x-ndjson');
+    res.end(JSON.stringify({error:PARSE_ERROR,message:{role:'assistant',content:'Discarded same-frame draft.',tool_calls:[{function:{name:'site_create',arguments:{project:'same-frame-must-not-create',title:'Rejected frame'}}}]}})+'\n');
+  });
+  const result=await f.chat();assertRecovered(result);assert.equal(f.calls.length,2);assert.deepEqual(result.saved.actions,[]);
+  assert.equal(await lstat(path.join(f.root,'projects','same-frame-must-not-create')).catch(()=>null),null);
+  assert.ok(!JSON.stringify(f.calls[1].body.messages).includes('Discarded same-frame draft.'));
+  assert.ok(!JSON.stringify(f.calls[1].body.messages).includes('same-frame-must-not-create'));assert.equal(f.cloudCalls.length,0);
+});
+
+for(const [label,options,respond,pattern] of [
+  ['no advertised tools',{agent:false},({fail})=>fail(),/XML syntax error/],
+  ['plain EOF network failure',{},({fail})=>fail({httpError:true,error:'EOF'}),/EOF/],
+  ['out-of-memory failure',{},({fail})=>fail({httpError:true,error:'model runner out of memory'}),/out of memory/],
+  ['an XML error quoted in a successful answer',{},({finish})=>finish('Example diagnostic: '+PARSE_ERROR),null],
+])test(`${label} does not trigger tool-parser recovery`,async t=>{
+  const f=await fixture(t,respond),result=await f.chat(options);assert.equal(f.calls.length,1);assert.ok(!result.saved.recovery);assert.ok(!result.events.some(e=>e.type==='recovery'));
+  if(pattern){assert.equal(result.done.complete,false);assert.match(result.saved.error,pattern);}else{assert.equal(result.done.complete,true);assert.match(result.saved.content,/Example diagnostic/);}
+});
+
+test('a non-parser failure during recovery remains visible and never delegates to cloud',async t=>{
+  const f=await fixture(t,({index,fail})=>index===1?fail():fail({httpError:true,error:'Fixture retry runner failed.'}));
+  assert.equal((await f.api('/api/cloud','POST',{enabled:true})).status,200);
+  const result=await f.chat({cloudMode:'auto'});assert.equal(result.done.complete,false);assert.equal(result.saved.recovery?.status,'failed');assert.match(result.saved.error,/Fixture retry runner failed/);
+  assert.equal(result.saved.recovery.originalError,PARSE_ERROR);assert.match(result.saved.recovery.retryError,/Fixture retry runner failed/);assert.equal(f.calls.length,2);assert.equal(f.cloudCalls.length,0);
+});
+
+test('a non-parser failure during planner recovery retains diagnostics and never delegates to cloud in Auto routing',async t=>{
+  const retryError='Fixture planner retry runner failed.';
+  const f=await fixture(t,({index,fail})=>index===1?fail():fail({httpError:true,error:retryError}));
+  assert.equal((await f.api('/api/cloud','POST',{enabled:true})).status,200);
+  const result=await f.chat({content:'Build a complete website project named planner-retry-failed with a homepage, testing and review.',systemInstructions:'',cloudMode:'auto'});
+  assert.equal(result.saved.team?.status,'failed',result.response.text);
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,step=task.steps[0];
+  assert.equal(step.status,'failed');assert.equal(step.planning?.status,'failed');assert.equal(step.planning.attempts,2);
+  assert.equal(step.recovery?.reason,'tool_call_parse_error');assert.equal(step.recovery.status,'failed');
+  assert.equal(step.recovery.originalError,PARSE_ERROR);assert.equal(step.recovery.retryError,'Ollama returned HTTP 500: '+retryError);
+  assert.equal(step.recovery.attempt,1);assert.equal(step.recovery.maxAttempts,1);assert.match(result.saved.content,/Fixture planner retry runner failed/);
+  assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.role==='Orchestrator'));
+  assert.equal(step.calls,0);assert.deepEqual(task.actions,[]);assert.ok(task.steps.slice(1).every(s=>s.status==='pending'));assert.equal(f.cloudCalls.length,0);
+});
+
+test('Stop during the first inference prevents a parser retry and every later role',async t=>{
+  const f=await fixture(t,async({part,fail,res})=>{part({thinking:'Waiting for user Stop.'});await wait(650);if(!res.destroyed)fail();});
+  const id=await f.create(),pending=f.message(id,{content:'Build a complete website project named parser-stop with a homepage, testing and review.',systemInstructions:''});
+  await until(()=>f.calls.length===1,'The Orchestrator never started.');assert.equal((await f.api('/api/sessions/'+id+'/stop','POST',{})).data.stopped,true);
+  const result=await pending;assert.equal(result.saved.responseState,'stopped');await wait(700);assert.equal(f.calls.length,1);assert.equal(result.saved.team.status,'cancelled');
+});
+
+test('Stop during an in-flight recovery cancels it without another model attempt',async t=>{
+  const f=await fixture(t,async({index,fail,part,finish,res})=>{if(index===1)return fail();part({thinking:'Recovery is running.'});await wait(650);if(!res.destroyed)finish();});
+  const id=await f.create(),pending=f.message(id);await until(()=>f.calls.length===2,'The parser recovery did not start.');assert.equal((await f.api('/api/sessions/'+id+'/stop','POST',{})).data.stopped,true);
+  const result=await pending;assert.equal(result.saved.responseState,'stopped');await wait(700);assert.equal(f.calls.length,2);assert.equal(f.cloudCalls.length,0);
+});
+
+test('Stop during planner recovery retains stopped diagnostics without starting another attempt or role',async t=>{
+  const f=await fixture(t,async({index,fail,part,finish,res})=>{if(index===1)return fail();part({thinking:'Planner recovery is running.'});await wait(650);if(!res.destroyed)finish();});
+  const id=await f.create(),pending=f.message(id,{content:'Build a complete website project named planner-recovery-stop with a homepage, testing and review.',systemInstructions:''});
+  await until(()=>f.calls.length===2,'The planner recovery did not start.');assert.equal((await f.api('/api/sessions/'+id+'/stop','POST',{})).data.stopped,true);
+  const result=await pending;assert.equal(result.saved.responseState,'stopped');assert.equal(result.saved.team?.status,'cancelled');
+  await wait(700);
+  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,step=task.steps[0];
+  assert.equal(step.status,'cancelled');assert.equal(step.planning?.status,'stopped');assert.equal(step.planning.attempts,2);
+  assert.equal(step.recovery?.reason,'tool_call_parse_error');assert.equal(step.recovery.status,'stopped');assert.equal(step.recovery.originalError,PARSE_ERROR);
+  assert.equal(step.recovery.attempt,1);assert.equal(step.recovery.maxAttempts,1);
+  assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.role==='Orchestrator'));
+  assert.equal(step.calls,0);assert.deepEqual(task.actions,[]);assert.ok(task.steps.slice(1).every(s=>s.status==='pending'));assert.equal(f.cloudCalls.length,0);
+});

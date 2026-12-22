@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+node_bin=$(git config --get vanta.nodePath || printf '%s' node)
+scanner=$(git config --get vanta.gitleaksPath || printf '%s' gitleaks)
+"$node_bin" tools/check-public-source.mjs --history
+"$scanner" git --redact=100 --no-banner --no-color .

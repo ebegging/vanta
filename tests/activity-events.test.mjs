@@ -1,0 +1,125 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import {spawn} from 'node:child_process';
+import {mkdtemp,mkdir,cp,readFile,writeFile,lstat,rm} from 'node:fs/promises';
+
+const source=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const temporaryParent=path.join(tmpdir(),'vanta-activity-event-tests');
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const tool=(name,args)=>({function:{name,arguments:args}});
+const roles=['orchestrator','researcher','coder','tester','reviewer','improver'];
+const roleNames=['Orchestrator','Researcher','Coding agent','Testing agent','Review agent','Improvement agent'];
+const frame=(res,value)=>res.write(JSON.stringify(value)+'\n');
+const finish=(res,{content='The recorded fixture work finished.',calls=[],thinking=''}={})=>res.end(JSON.stringify({message:{role:'assistant',content,thinking,...(calls.length?{tool_calls:calls}:{})},done:true,prompt_eval_count:7,eval_count:5})+'\n');
+async function freePort(){const socket=net.createServer();await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));const value=socket.address().port;await new Promise(resolve=>socket.close(resolve));return value;}
+async function until(predicate,description,timeout=10000){const end=Date.now()+timeout;while(Date.now()<end){if(await predicate())return;await pause(20);}throw Error(description);}
+
+async function fixture(t,{plan,prepare}={}){
+ await mkdir(temporaryParent,{recursive:true});const base=await mkdtemp(path.join(temporaryParent,'case-')),home=path.join(base,'app');await mkdir(home);
+ const executable=process.env.VANTA_TEST_EXE;
+ if(!executable)for(const name of ['server.mjs','package.json','tools','public','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(source,name),path.join(home,name),{recursive:true});
+ await mkdir(path.join(home,'projects/activity-fixture'),{recursive:true});await writeFile(path.join(home,'projects/activity-fixture/index.html'),'<h1>Existing activity fixture</h1>\n');await prepare?.(home);
+ const submissions=[],sessions=new Set(),timers=new Set();let planFailure=null;
+ const delay=ms=>new Promise(resolve=>{const timer=setTimeout(()=>{timers.delete(timer);resolve();},ms);timers.add(timer);});
+ const model=http.createServer(async(req,res)=>{
+  res.setHeader('content-type','application/json');
+  if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:'qwen3:14b',capabilities:['completion','tools']}]}));
+  if(req.url==='/api/ps')return res.end('{"models":[]}');
+  if(req.url==='/api/show'){for await(const part of req){}return res.end(JSON.stringify({model_info:{'general.architecture':'qwen3','qwen3.context_length':32768}}));}
+  if(req.url!=='/api/chat'){res.statusCode=404;return res.end('{}');}
+  let raw='';for await(const part of req)raw+=part;const body=JSON.parse(raw);submissions.push(body);
+  const system=body.messages.find(message=>message.role==='system')?.content||'',roleIndex=roleNames.findIndex(name=>system.includes('Your role is '+name+'.'));
+  const role=roleIndex>=0?roles[roleIndex]:'direct',results=body.messages.filter(message=>message.role==='tool').map(message=>({name:message.tool_name,value:JSON.parse(message.content)}));
+  res.setHeader('content-type','application/x-ndjson');
+  try{await plan?.({body,res,index:submissions.length,results,role,delay,home});}catch(error){planFailure=error;if(!res.destroyed)res.end(JSON.stringify({error:'Fixture plan failed: '+error.message})+'\n');}
+ });
+ await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve));const url='http://127.0.0.1:'+await freePort();
+ const env={...process.env,VANTA_HOME:home,VANTA_SOURCE_ROOT:home,VANTA_PUBLIC_ROOT:path.join(home,'public'),VANTA_NODE_BINARY:process.execPath,OPEN_BROWSER:'0',PORT:new URL(url).port,OLLAMA_BASE:'http://127.0.0.1:'+model.address().port,OPENAI_API_KEY:'',VANTA_MODEL_IDLE_REPORT_MS:'100',VANTA_HEARTBEAT_MS:'50'};
+ for(const key of ['VANTA_RUNNING_EXE','VANTA_BUILD_ID','VANTA_RUNTIME_ROOT','VANTA_BROWSER_WORKER','VANTA_DESKTOP_WORKER','VANTA_OPENAI_TEST_BASE','VANTA_MODEL_IDLE_TIMEOUT_MS'])delete env[key];
+ if(executable)for(const key of ['VANTA_SOURCE_ROOT','VANTA_PUBLIC_ROOT','VANTA_NODE_BINARY'])delete env[key];
+ const child=spawn(executable||process.execPath,executable?[]:[path.join(home,'server.mjs')],{cwd:home,env,windowsHide:true,stdio:['ignore','pipe','pipe']});let logs='';child.stdout.on('data',part=>logs+=part);child.stderr.on('data',part=>logs+=part);
+ const closed=new Promise(resolve=>child.once('close',resolve));
+ async function closeWithin(ms){let timer;try{await Promise.race([closed,new Promise(resolve=>timer=setTimeout(resolve,ms))]);}finally{clearTimeout(timer);}}
+ async function api(route,body){const response=await fetch(url+route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await response.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text};}
+ t.after(async()=>{
+  if(child.exitCode===null&&child.signalCode===null){
+   for(const id of sessions)await api('/api/sessions/'+id+'/stop',{}).catch(()=>{});await pause(30);
+   try{const instance=JSON.parse(await readFile(path.join(home,'.vanta-runtime/instance.json'),'utf8'));await fetch(url+'/api/instance/shutdown',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+instance.controlToken},body:'{}',signal:AbortSignal.timeout(2500)});}catch{}
+   await closeWithin(3500);
+   if(child.exitCode===null&&child.signalCode===null){if(process.platform==='win32')await new Promise(resolve=>{const killer=spawn('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.once('error',resolve);killer.once('close',resolve);});else child.kill('SIGTERM');await closeWithin(3000);}
+  }
+  for(const timer of timers)clearTimeout(timer);model.closeAllConnections();await new Promise(resolve=>model.close(resolve));
+  assert.ok(child.exitCode!==null||child.signalCode!==null,'Fixture server must exit before removing its workspace');assert.equal(path.dirname(path.resolve(base)).toLowerCase(),path.resolve(temporaryParent).toLowerCase());assert.match(path.basename(base),/^case-/);assert.equal((await lstat(base)).isSymbolicLink(),false);await rm(base,{recursive:true,force:true,maxRetries:8,retryDelay:100});
+  if(planFailure)throw planFailure;
+ });
+ const startupEnd=Date.now()+(executable?120000:12000);for(;;){if(child.exitCode!==null)throw Error(logs);try{if((await api('/api/teams')).status===200)break;}catch{}if(Date.now()>startupEnd)throw Error('Activity fixture did not start: '+logs);await pause(40);}
+ if(process.env.VANTA_TEST_BUILD_ID)assert.equal((await api('/api/instance')).data.buildId,process.env.VANTA_TEST_BUILD_ID);
+ async function session(){const result=await api('/api/sessions',{model:'qwen3:14b'});assert.equal(result.status,201,result.text);const id=result.data.session.id;sessions.add(id);return id;}
+ async function start(id,overrides={}){
+  const response=await fetch(url+'/api/sessions/'+id+'/messages',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'qwen3:14b',content:'Inspect this fixture with the selected tools.',agent:true,computer:false,run:false,web:false,publish:false,cloudMode:'local',systemInstructions:'Use a single agent for this request.',...overrides}),signal:AbortSignal.timeout(20000)});assert.equal(response.status,200,await (response.ok?Promise.resolve(''):response.text()));
+  const reader=response.body.getReader(),decoder=new TextDecoder(),events=[];
+  const complete=(async()=>{let buffer='';for(;;){const {done,value}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let at;while((at=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,at);buffer=buffer.slice(at+1);if(line.trim())events.push(JSON.parse(line));}}buffer+=decoder.decode();if(buffer.trim())events.push(JSON.parse(buffer));const final=events.findLast(event=>event.type==='done');assert.ok(final,JSON.stringify(events));return final;})();
+  return {events,complete};
+ }
+ return {home,api,session,start,submissions,logs:()=>logs};
+}
+
+const snapshots=events=>events.filter(event=>event.type==='activity').map(event=>event.activity);
+const eventsFor=(activity,toolName)=>activity.events.filter(event=>event.type==='tool'&&event.tool===toolName);
+function assertActivity(activity){assert.ok(activity&&typeof activity==='object','An authoritative activity snapshot must be recorded');assert.equal(typeof activity.id,'string');assert.ok(Number.isFinite(Date.parse(activity.startedAt)));assert.ok(Array.isArray(activity.events));const ids=activity.events.map(event=>event.id);assert.equal(new Set(ids).size,ids.length,'Updates must reuse an event, not append duplicate started/completed rows');for(const event of activity.events){assert.equal(typeof event.id,'string');assert.ok(Number.isFinite(Date.parse(event.at)));assert.equal(typeof event.label,'string');assert.ok(['model','tool','role','phase'].includes(event.type),event.type);}}
+
+test('direct tools publish a pending event then one completed canonical file result and persist its history',async t=>{
+ const privateContent='PRIVATE_FILE_BODY_NEVER_IN_ACTIVITY_6738';
+ const f=await fixture(t,{plan:async({res,results})=>finish(res,results.length?{}:{content:'',calls:[tool('site_write',{project:'activity-fixture',file:'written.txt',content:privateContent})]})}),id=await f.session(),stream=await f.start(id,{content:'Inspect fixture metadata; PRIVATE_PROMPT_NEVER_IN_ACTIVITY_9172'}),final=await stream.complete;
+ assert.equal(final.complete,true);assert.equal(await readFile(path.join(f.home,'projects/activity-fixture/written.txt'),'utf8'),privateContent);
+ const history=snapshots(stream.events);assert.ok(history.some(item=>item.events.some(event=>event.tool==='site_write'&&event.status==='started')),'The write must become visibly pending before its completed result');
+ const activity=final.message.activity;assertActivity(activity);assert.equal(activity.phase,'completed');assert.ok(Number.isFinite(Date.parse(activity.endedAt)));
+ const writes=eventsFor(activity,'site_write');assert.equal(writes.length,1);assert.equal(writes[0].status,'completed');assert.ok(Number.isFinite(writes[0].durationMs)&&writes[0].durationMs>=0);assert.match(String(writes[0].path).replaceAll('\\','/'),/projects\/activity-fixture\/written\.txt$/);
+ assert.ok(history.findIndex(item=>eventsFor(item,'site_write').some(event=>event.status==='started'))<history.findIndex(item=>eventsFor(item,'site_write').some(event=>event.status==='completed')));
+ const serialized=JSON.stringify(activity);assert.ok(!serialized.includes(privateContent));assert.ok(!serialized.includes('PRIVATE_PROMPT_NEVER_IN_ACTIVITY_9172'));assert.ok(!serialized.includes('"arguments"'));assert.ok(!serialized.includes('"thinking"'));
+ const saved=(await f.api('/api/sessions/'+id)).data.session.messages.at(-1);assert.deepEqual(saved.activity,activity);assert.equal(f.submissions.length,2);
+});
+
+test('a recoverable exact-patch conflict stays a needs-context event instead of becoming a completed edit',async t=>{
+ const f=await fixture(t,{plan:async({res,results})=>finish(res,results.length?{}:{content:'',calls:[tool('site_patch',{project:'activity-fixture',file:'index.html',search:'Missing exact search',replacement:'UNAPPLIED_PATCH'})]})}),id=await f.session(),stream=await f.start(id),final=await stream.complete;
+ assertActivity(final.message.activity);const patches=eventsFor(final.message.activity,'site_patch');assert.equal(patches.length,1);assert.equal(patches[0].status,'needs_context');assert.ok(!patches.some(event=>event.status==='completed'));assert.equal(await readFile(path.join(f.home,'projects/activity-fixture/index.html'),'utf8'),'<h1>Existing activity fixture</h1>\n');assert.equal(final.message.actions[0].recoverable,true);
+});
+
+test('a genuine tool failure remains visible with its real diagnostic in saved activity',async t=>{
+ const f=await fixture(t,{plan:async({res,results})=>finish(res,results.length?{}:{content:'',calls:[tool('site_read',{project:'activity-fixture',file:'missing-file.txt'})]})}),id=await f.session(),stream=await f.start(id),final=await stream.complete;
+ const reads=eventsFor(final.message.activity,'site_read');assert.equal(reads.length,1);assert.equal(reads[0].status,'failed');assert.match(reads[0].error,/not exist|not found|ENOENT/i);assert.equal(final.message.actions[0].success,false);assert.ok(!reads.some(event=>event.status==='completed'));assert.deepEqual((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).activity,final.message.activity);
+});
+
+test('silent inference is visibly waiting without invented progress and Stop records the real terminal state',async t=>{
+ const f=await fixture(t,{plan:async({res})=>{await new Promise(resolve=>res.once('close',resolve));}}),id=await f.session(),stream=await f.start(id,{agent:false});
+ await until(()=>snapshots(stream.events).some(activity=>activity.phase==='waiting'),'No waiting activity reached the stream');
+ const activity=snapshots(stream.events).findLast(item=>item.phase==='waiting');assertActivity(activity);assert.ok(activity.events.some(event=>event.status==='waiting'));assert.ok(!JSON.stringify(activity).includes('tokensPerSecond'));assert.ok(!JSON.stringify(activity).includes('percentComplete'));assert.ok(!activity.endedAt);
+ const stop=await f.api('/api/sessions/'+id+'/stop',{});assert.equal(stop.data.stopped,true);const final=await stream.complete;assert.equal(final.message.responseState,'stopped');assert.equal(final.message.activity.phase,'stopped');assert.ok(Number.isFinite(Date.parse(final.message.activity.endedAt)));assert.equal(final.complete,false);assert.equal(f.submissions.length,1);assert.equal((await f.api('/api/instance')).data.busy.chats,0);
+});
+
+test('a provisional tool call remains model activity until completed and Stop never records a successful file change',async t=>{
+ const f=await fixture(t,{plan:async({res})=>{frame(res,{message:{role:'assistant',content:'',tool_calls:[tool('site_write',{project:'activity-fixture',file:'unfinished.txt',content:'MUST_NOT_WRITE'})]},done:false});await new Promise(resolve=>res.once('close',resolve));}}),id=await f.session(),stream=await f.start(id);
+ await until(()=>snapshots(stream.events).some(activity=>activity.phase==='waiting'),'No waiting activity for provisional call');await f.api('/api/sessions/'+id+'/stop',{});const final=await stream.complete;
+ assert.equal(final.message.activity.phase,'stopped');assert.equal(eventsFor(final.message.activity,'site_write').length,0,'Unfinished model arguments are not executing tools');assert.equal(final.message.actions.length,0);assert.equal(await lstat(path.join(f.home,'projects/activity-fixture/unfinished.txt')).catch(()=>null),null);assert.equal(f.submissions.length,1);
+});
+
+test('Stop during an executing local tool preserves cancellation instead of displaying a successful tool result',async t=>{
+ const code='import time\n# PRIVATE_CODE_NEVER_IN_ACTIVITY_4821\ntime.sleep(10)\n';
+ const f=await fixture(t,{plan:async({res,results})=>finish(res,results.length?{}:{content:'',calls:[tool('python_run',{code})]})}),id=await f.session(),stream=await f.start(id,{computer:true,run:true});
+ await until(()=>snapshots(stream.events).some(activity=>eventsFor(activity,'python_run').some(event=>event.status==='started')),'Executing Python tool was not published before completion');
+ await f.api('/api/sessions/'+id+'/stop',{});const final=await stream.complete;assert.equal(final.message.responseState,'stopped');assert.equal(final.message.activity.phase,'stopped');
+ const events=eventsFor(final.message.activity,'python_run');assert.equal(events.length,1);assert.equal(events[0].status,'stopped');assert.ok(!JSON.stringify(final.message.activity).includes('PRIVATE_CODE_NEVER_IN_ACTIVITY_4821'));assert.equal(f.submissions.length,1);
+});
+
+test('automatic six-role activity records each real role and one actual write in both task and chat history',async t=>{
+ const f=await fixture(t,{plan:async({res,role,results})=>finish(res,role==='coder'&&!results.length?{content:'',calls:[tool('site_write',{project:'activity-fixture',file:'team-result.txt',content:'Actual six-role fixture change.'})]}:{content:role+': actual fixture work recorded.'})}),id=await f.session(),stream=await f.start(id,{content:'Implement a complete feature in project activity-fixture, with planning, testing and code review.',systemInstructions:''}),final=await stream.complete;
+ assert.ok(final.message.team,'Substantive normal chat must use the actual six-role team');const task=(await f.api('/api/teams/'+final.message.team.id)).data.task;assert.equal(task.status,'completed',JSON.stringify({error:task.error,validation:task.validation}));assertActivity(task.activity);assert.equal(task.activity.phase,'completed');
+ const activityRoles=task.activity.events.filter(event=>event.type==='role');for(const role of roles){const matching=activityRoles.filter(event=>event.role===role);assert.equal(matching.length,1,'One activity event per actual role: '+role);assert.equal(matching[0].status,'completed');assert.ok(matching[0].durationMs>=0);}
+ const writes=eventsFor(task.activity,'site_write');assert.equal(writes.length,1);assert.equal(writes[0].status,'completed');assert.match(writes[0].path.replaceAll('\\','/'),/projects\/activity-fixture\/team-result\.txt$/);assert.equal(await readFile(path.join(f.home,'projects/activity-fixture/team-result.txt'),'utf8'),'Actual six-role fixture change.');
+ assert.deepEqual(final.message.team.activity,task.activity);assert.deepEqual((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).team.activity,task.activity);assert.ok(snapshots(stream.events).length>0,'Live chat must receive the team activity, not just its final saved snapshot');
+});

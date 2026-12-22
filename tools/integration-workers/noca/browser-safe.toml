@@ -1,0 +1,9 @@
+[browser]
+headless = true
+disable_security = false
+bypass_csp = false
+keep_alive = false
+extra_chromium_args = []
+
+[app]
+max_sessions = 1

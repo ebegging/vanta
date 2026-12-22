@@ -1,0 +1,7 @@
+.integration-engine{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.7rem 0;border-bottom:1px solid var(--border,#37343e)}
+.integration-engine .settings-note{margin:0;text-align:right;overflow-wrap:anywhere}
+.integration-job{margin-top:.75rem;padding:.75rem;border:1px solid var(--border,#37343e);border-radius:10px}
+.integration-job summary{cursor:pointer;overflow-wrap:anywhere;line-height:1.5}
+.integration-output{white-space:pre-wrap;overflow-wrap:anywhere;max-height:20rem;overflow:auto;font-size:.75rem;color:inherit}
+.integration-job button{margin-top:.5rem}
+#lmstudio-settings .thinking-setting{margin-bottom:.75rem}

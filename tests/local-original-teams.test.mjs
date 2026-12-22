@@ -1,0 +1,402 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {spawn} from 'node:child_process';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdtemp,mkdir,cp,readFile,writeFile,readdir,rm,realpath} from 'node:fs/promises';
+
+const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const temporaryParent=path.join(os.tmpdir(),'vanta-original-team-tests');
+const roles=['Orchestrator','Researcher','Coding agent','Testing agent','Review agent','Improvement agent'];
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function port(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const value=server.address().port;await new Promise(resolve=>server.close(resolve));return value;}
+function fixtureCleanupTarget(full){
+  assert.equal(path.dirname(path.resolve(full)).toLowerCase(),path.resolve(temporaryParent).toLowerCase());
+  assert.match(path.basename(full),/^vanta-original-team-[A-Za-z0-9]+$/);
+  return full;
+}
+async function fixture(t,{folder=false,originalName='main.js',originalContent='export const original = true;\n',modelPlan,initialMessages=[]}={}){
+  assert.equal(path.basename(originalName),originalName,'Fixture originals must use a literal basename');
+  assert.ok(originalName&&!['.','..'].includes(originalName)&&!/[\\/\x00-\x1f]/.test(originalName),'Fixture original names cannot leave their isolated directory');
+  assert.ok(modelPlan===undefined||typeof modelPlan==='function','Fixture model plans must be explicit functions');
+  await mkdir(temporaryParent,{recursive:true});
+  const fixtureRoot=await mkdtemp(path.join(temporaryParent,'vanta-original-team-'));
+  const root=path.join(fixtureRoot,'app'),external=path.join(fixtureRoot,'user-originals');
+  await mkdir(root);await mkdir(external);
+  const packaged=process.env.VANTA_TEST_EXE;
+  if(!packaged){
+    for(const file of ['server.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(sourceRoot,file),path.join(root,file));
+    for(const directory of ['tools','public'])await cp(path.join(sourceRoot,directory),path.join(root,directory),{recursive:true});
+  }
+  const original=path.join(external,originalName);await writeFile(original,originalContent);
+  const initialSession=initialMessages.length?randomUUID():null;
+  if(initialSession){const now=new Date().toISOString();await mkdir(path.join(root,'data'),{recursive:true});await writeFile(path.join(root,'data/sessions.json'),JSON.stringify({sessions:[{id:initialSession,title:'Legacy original-scope fixture',model:'qwen3:14b',createdAt:now,updatedAt:now,messages:initialMessages.map(message=>({id:randomUUID(),createdAt:now,...message}))}]}));}
+  let selected;const seen=[],mockErrors=[];
+  const mock=http.createServer(async(req,res)=>{
+    try{
+    if(req.url==='/api/tags'){res.setHeader('content-type','application/json');return res.end(JSON.stringify({models:[{name:'qwen3:14b',capabilities:['completion','tools']}]}));}
+    if(req.url==='/api/ps'){res.setHeader('content-type','application/json');return res.end('{"models":[]}');}
+    if(req.url!=='/api/chat'){res.statusCode=404;return res.end('{}');}
+    let raw='';for await(const part of req)raw+=part;const payload=JSON.parse(raw);
+    const system=payload.messages.find(item=>item.role==='system')?.content||'';
+    const role=roles.find(name=>system.includes(`Your role is ${name}.`))||'Direct';seen.push({role,payload});
+    const messages=payload.messages.filter(item=>item.role==='tool');
+    let calls=[],content;
+    if(modelPlan){
+      const planned=await modelPlan({role,payload,messages,selected,folder,originalName});
+      assert.ok(planned&&typeof planned==='object'&&Array.isArray(planned.calls),'Fixture model plan must return a calls array');
+      calls=planned.calls;content=planned.content;
+    }else if(role==='Researcher'&&messages.length===0){
+      calls=[{function:{name:'local_file_inspect',arguments:{id:selected.id,...(folder?{file:'main.js'}:{})}}}];
+    }else if(role==='Coding agent'&&messages.length===0){
+      calls=[{function:{name:'local_file_open',arguments:{id:selected.id,...(folder?{file:'main.js'}:{})}}}];
+    }else if(role==='Coding agent'&&messages.length===1){
+      const read=JSON.parse(messages[0].content);assert.equal(read.success,true,JSON.stringify(read));
+      calls=[{function:{name:'local_file_write',arguments:{id:selected.id,...(folder?{file:'main.js'}:{}),content:read.content+'export const implemented = true;\n',expectedSha256:read.sha256}}}];
+    }
+    res.setHeader('content-type','application/x-ndjson');
+    res.write(JSON.stringify({message:{role:'assistant',content:content??(calls.length?'':`${role}: completed based on recorded actions.`),...(calls.length?{tool_calls:calls}:{})},done:false})+'\n');
+    res.end(JSON.stringify({done:true,prompt_eval_count:20,eval_count:10,eval_duration:1000000,total_duration:2000000})+'\n');
+    }catch(error){mockErrors.push(String(error?.stack||error));res.statusCode=500;res.setHeader('content-type','application/json');res.end(JSON.stringify({error:'Isolated fixture model plan failed.'}));}
+  });
+  await new Promise(resolve=>mock.listen(0,'127.0.0.1',resolve));
+  const base=`http://127.0.0.1:${await port()}`;
+  const env={...process.env,VANTA_HOME:root,VANTA_SOURCE_ROOT:root,VANTA_PUBLIC_ROOT:path.join(root,'public'),VANTA_NODE_BINARY:process.execPath,OPENAI_API_KEY:'',PORT:new URL(base).port,OLLAMA_BASE:`http://127.0.0.1:${mock.address().port}`,OPEN_BROWSER:'0'};
+  for(const key of ['VANTA_RUNNING_EXE','VANTA_BUILD_ID','VANTA_RUNTIME_ROOT','VANTA_BROWSER_WORKER','VANTA_DESKTOP_WORKER','VANTA_OPENAI_TEST_BASE'])delete env[key];
+  if(packaged)for(const key of ['VANTA_SOURCE_ROOT','VANTA_PUBLIC_ROOT','VANTA_NODE_BINARY'])delete env[key];
+  const app=spawn(packaged||process.execPath,packaged?[]:[path.join(root,'server.mjs')],{cwd:root,windowsHide:true,env,stdio:['ignore','pipe','pipe']});
+  let logs='';app.stdout.on('data',data=>logs+=data);app.stderr.on('data',data=>logs+=data);
+  const closed=new Promise(resolve=>app.once('close',resolve));
+  async function waitForClose(milliseconds){let timer;try{await Promise.race([closed,new Promise(resolve=>timer=setTimeout(resolve,milliseconds))]);}finally{clearTimeout(timer);}}
+  t.after(async()=>{
+    if(app.exitCode===null&&app.signalCode===null){
+      try{
+        const instance=JSON.parse(await readFile(path.join(root,'.vanta-runtime/instance.json'),'utf8'));
+        await fetch(base+'/api/instance/shutdown',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+instance.controlToken},body:'{}',signal:AbortSignal.timeout(2500)});
+      }catch{}
+      await waitForClose(3500);
+      if(app.exitCode===null&&app.signalCode===null){
+        if(process.platform==='win32')await new Promise(resolve=>{const killer=spawn('taskkill.exe',['/PID',String(app.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.once('error',resolve);killer.once('close',resolve);});
+        else app.kill('SIGTERM');
+        await waitForClose(3000);
+      }
+    }
+    mock.closeAllConnections();await new Promise(resolve=>mock.close(resolve));
+    assert.ok(app.exitCode!==null||app.signalCode!==null,'Fixture server must exit before cleanup');
+    await rm(fixtureCleanupTarget(fixtureRoot),{recursive:true,force:true,maxRetries:8,retryDelay:100});
+  });
+  async function api(route,method='GET',body){const res=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await res.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:res.status,data,text};}
+  const startupDeadline=Date.now()+(packaged?120000:10000);
+  for(;;){
+    if(app.exitCode!==null)throw Error(logs);
+    try{if((await api('/api/teams')).status===200)break;}catch{}
+    if(Date.now()>=startupDeadline)throw Error('Fixture startup timed out: '+logs);await pause(40);
+  }
+  if(process.env.VANTA_TEST_BUILD_ID){const instance=await api('/api/instance');assert.equal(instance.status,200,instance.text);assert.equal(instance.data.buildId,process.env.VANTA_TEST_BUILD_ID,'The team fixture must execute the expected packaged build.');}
+  const selection=await api('/api/local-files/select','POST',{paths:[folder?external:original]});
+  assert.equal(selection.status,200,selection.text);selected=selection.data.items[0];assert.ok(selected?.id,selection.text);
+  const options={model:'qwen3:14b',computer:true,run:false,web:false,publish:false,cloudMode:'local',localFiles:[selected.id],profile:'balanced',options:{num_ctx:4096,think:false}};
+  async function task(id){for(let index=0;index<250;index++){const response=await api('/api/teams/'+id);assert.equal(response.status,200,response.text);if(!['queued','running'].includes(response.data.task.status))return response.data.task;await pause(40);}throw Error('Local team did not finish: '+logs);}
+  return {root,external,original,selected,seen,mockErrors,options,api,task,initialSession,logs:()=>logs};
+}
+
+async function assertOriginalTeam(task,f){
+  assert.equal(task.type,'local-edit');assert.equal(task.status,'completed',JSON.stringify({events:task.events,validation:task.validation,error:task.error}));
+  assert.equal(task.steps.length,6);assert.ok(task.steps.every(step=>step.status==='completed'));
+  assert.equal(task.localFiles[0].path,f.selected.path);
+  const write=task.actions.find(action=>action.tool==='local_file_write'&&action.success);
+  const original=await realpath(f.original);
+  assert.ok(write,'Successful original write must be recorded');assert.equal(write.original,true);assert.equal(write.savedTo,original);assert.equal(write.file,original);assert.match(write.sha256,/^[a-f0-9]{64}$/);
+  assert.equal(task.validation.passed,true);assert.equal(task.validation.functionalityVerified,false);
+  assert.deepEqual(f.seen.filter(item=>item.role!=='Direct').map(item=>item.role).filter((role,index,all)=>index===0||role!==all[index-1]),roles);
+  for(const call of f.seen.filter(item=>item.role!=='Direct')){
+    const names=(call.payload.tools||[]).map(item=>item.function.name);
+    assert.ok(!names.some(name=>name.startsWith('site_')||['file_read','file_write','file_list'].includes(name)),'Selected-original roles must not route to default projects');
+    assert.ok(!names.includes('local_file_read'),'Strict text-only reader must not be advertised to the planner');
+    if(call.role!=='Orchestrator'){assert.ok(names.includes('local_file_open'));assert.ok(names.includes('local_file_inspect'));assert.ok(names.includes('local_file_archive_list'));}
+  }
+  const research=task.actions.find(action=>action.tool==='local_file_inspect'&&action.agentRole==='researcher');assert.ok(research,'Researcher must be able to inspect the original format without Run');assert.equal(research.success,true);assert.equal(research.kind,'read');
+}
+
+test('six-role task edits selected individual original and records its Explorer target',async t=>{
+  const f=await fixture(t);
+  const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:'Implement the requested feature in this original file and review the change.'});
+  assert.equal(created.status,201,created.text);
+  const task=await f.task(created.data.task.id);await assertOriginalTeam(task,f);
+  assert.match(await readFile(f.original,'utf8'),/implemented = true/);
+  const projects=await readdir(path.join(f.root,'projects')).catch(error=>{if(error.code==='ENOENT')return [];throw error;});
+  assert.deepEqual(projects,[],'Selected original must not create a project copy');
+});
+
+test('normal chat automatically gives all six roles the selected original folder',async t=>{
+  const f=await fixture(t,{folder:true});
+  const session=await f.api('/api/sessions','POST',{model:'qwen3:14b'});assert.equal(session.status,201,session.text);
+  const response=await f.api(`/api/sessions/${session.data.session.id}/messages`,'POST',{...f.options,agent:true,content:'Implement a complete new feature in the selected original folder on my PC, with a plan, testing, and a code review.'});
+  assert.equal(response.status,200,response.text);
+  const events=response.text.split('\n').filter(Boolean).map(line=>JSON.parse(line));const done=events.findLast(item=>item.type==='done');
+  assert.ok(done,'Chat must complete authoritatively');assert.ok(done.message.team,'Chat must retain team results');
+  const task=await f.task(done.message.team.id);await assertOriginalTeam(task,f);
+  assert.match(await readFile(f.original,'utf8'),/implemented = true/);
+  assert.match(done.message.content,/Original files:/);assert.ok(!done.message.content.includes('Project: projects/local-'));
+  const projects=await readdir(path.join(f.root,'projects')).catch(error=>{if(error.code==='ENOENT')return [];throw error;});assert.deepEqual(projects,[]);
+});
+
+const handoffObjective='Implement a small verified source change in the selected original program, preserving existing behavior, with independent testing and review.';
+const rejectedReplacement='export const unreviewedProposalMustNeverBeReplayed = true;\n';
+function freshFixtureEdit({role,messages,selected},editingRole='Coding agent',selectionId=selected.id){
+  if(role!==editingRole)return null;
+  if(messages.length===0)return {calls:[{function:{name:'local_file_open',arguments:{id:selectionId,file:'main.js'}}}]};
+  if(messages.length===1){const current=JSON.parse(messages[0].content);assert.equal(current.success,true,JSON.stringify(current));return {calls:[{function:{name:'local_file_write',arguments:{id:selectionId,file:'main.js',content:current.content+'export const reviewedImplementation = true;\n',expectedSha256:current.sha256}}}]};}
+  return null;
+}
+async function createOriginalTask(f,overrides={}){
+  const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:handoffObjective,...overrides});assert.equal(created.status,201,created.text);return f.task(created.data.task.id);
+}
+
+test('read-only team roles hand edit proposals to a fresh authorized role without replaying replacement content',async t=>{
+  for(const [fromRole,fromId,toRole,toId] of [['Researcher','researcher','Coding agent','coder'],['Testing agent','tester','Improvement agent','improver'],['Review agent','reviewer','Improvement agent','improver']]){
+    const f=await fixture(t,{folder:true,modelPlan:input=>{
+      const {role,messages,selected,payload}=input;
+      if(role===fromRole){assert.equal(messages.length,0,'A handed-off role must yield immediately');assert.ok(!payload.tools.some(tool=>tool.function.name==='local_file_write'));return {calls:[{id:'handoff-proposal',function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}},{id:'later-proposal',function:{name:'local_file_write',arguments:{id:selected.id,file:'later-batch.js',content:rejectedReplacement,expectedSha256:null}}}]};}
+      if(role===toRole){const user=payload.messages.filter(message=>message.role==='user').map(message=>message.content).join('\n');assert.match(user,/PENDING EDIT HANDOFFS/);assert.ok(!user.includes(rejectedReplacement.trim()),'Rejected replacement source must not become the next role prompt');}
+      if(fromId==='researcher'&&role==='Improvement agent'){const user=payload.messages.filter(message=>message.role==='user').map(message=>message.content).join('\n');assert.doesNotMatch(user,/PENDING EDIT HANDOFFS/,'A completed Coding edit must not be queued again for Improvement');}
+      return freshFixtureEdit(input,toRole)||{calls:[],content:role+': reviewed recorded evidence.'};
+    }});
+    const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',JSON.stringify({error:task.error,validation:task.validation}));
+    const denied=task.actions.find(action=>action.agentRole===fromId&&action.tool==='local_file_write');assert.ok(denied);assert.equal(denied.success,false);assert.equal(denied.recoverable,true);assert.equal(denied.status,'needs_handoff');assert.equal(denied.code,'LOCAL_ROLE_EDIT_HANDOFF');assert.equal(denied.written,false);assert.equal(denied.patched,false);assert.ok(denied.handoff);assert.equal(denied.path,await realpath(f.original));
+    const step=task.steps.find(step=>step.id===fromId);assert.equal(step.handoff.toRole,toId);assert.equal(step.handoff.pending,false,'A real matching write must resolve the handoff');assert.equal(denied.handoff.pending,false);assert.deepEqual(step.handoff.notExecuted,[{tool:'local_file_write',toolCallId:'later-proposal',executed:false,reason:'role_handoff'}]);
+    const checkpoint=JSON.parse(await readFile(path.join(f.root,step.handoff.checkpointPath),'utf8')),later=checkpoint.messages.find(message=>message.role==='tool'&&message.tool_call_id==='later-proposal');assert.ok(later,'Later batched proposals must have an honest unexecuted protocol receipt');assert.equal(JSON.parse(later.content).executed,false);assert.equal(JSON.parse(later.content).status,'not_executed');assert.ok(!task.actions.some(action=>action.relativeFile==='later-batch.js'));assert.deepEqual(await readdir(f.external),['main.js']);
+    assert.ok(task.actions.some(action=>action.agentRole===toId&&action.tool==='local_file_open'&&action.success));assert.ok(task.actions.some(action=>action.agentRole===toId&&action.tool==='local_file_write'&&action.success));assert.deepEqual(task.pendingToolActions,[]);
+    const actual=await readFile(f.original,'utf8');assert.match(actual,/original = true/);assert.match(actual,/reviewedImplementation = true/);assert.ok(!actual.includes('unreviewedProposalMustNeverBeReplayed'));
+    assert.equal(f.seen.filter(call=>call.role===fromRole).length,1);assert.ok(task.steps.every(step=>step.status==='completed'));
+  }
+});
+
+test('queued role edit handoff stays incomplete when the editing roles produce only summaries',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>({calls:role==='Researcher'&&messages.length===0?[{function:{name:'local_file_patch',arguments:{id:selected.id,file:'main.js',search:'original = true',replacement:'original = false'}}}]:[],content:role+': proposed change only; no file edit performed.'})}),before=await readFile(f.original);
+  const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'needs_fixes');assert.equal(task.validation.passed,false);assert.ok(task.pendingToolActions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'&&action.success===false));assert.equal(task.steps.find(step=>step.id==='researcher').handoff.pending,true);assert.ok(task.steps.find(step=>step.id==='coder').status==='completed');assert.deepEqual(await readFile(f.original),before);assert.ok(!task.actions.some(action=>action.kind==='write'&&action.success));
+});
+
+test('editing the same relative name in another selected folder cannot resolve an edit handoff',async t=>{
+  let otherId;
+  const f=await fixture(t,{folder:true,modelPlan:input=>{
+    const {role,messages,selected}=input;if(role==='Researcher'&&messages.length===0)return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}}]};
+    return freshFixtureEdit(input,'Coding agent',otherId)||{calls:[],content:role+': recorded only actual tool evidence.'};
+  }}),before=await readFile(f.original),other=path.join(f.external,'other');await mkdir(other);await writeFile(path.join(other,'main.js'),'export const otherOriginal = true;\n');
+  const selected=await f.api('/api/local-files/select','POST',{paths:[other]});assert.equal(selected.status,200,selected.text);otherId=selected.data.items[0].id;
+  const task=await createOriginalTask(f,{localFiles:[f.selected.id,otherId]});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'needs_fixes');assert.ok(task.pendingToolActions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'));assert.deepEqual(await readFile(f.original),before);assert.match(await readFile(path.join(other,'main.js'),'utf8'),/reviewedImplementation = true/);
+});
+
+test('read-only original tasks never escalate a forbidden edit proposal into a handoff',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected,payload})=>{
+    assert.ok(!(payload.tools||[]).some(tool=>['local_file_write','local_file_patch'].includes(tool.function.name)));
+    if(role==='Researcher'&&messages.length===0)return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}}]};
+    if(role==='Researcher'){const denied=JSON.parse(messages.at(-1).content);assert.equal(denied.success,false);assert.match(denied.error,/not exposed to this role/);assert.notEqual(denied.code,'LOCAL_ROLE_EDIT_HANDOFF');}
+    return {calls:[],content:role+': inspection only; files unchanged.'};
+  }}),before=await readFile(f.original);
+  const task=await createOriginalTask(f,{objective:'Inspect and review the selected original source. Do not modify any original files.',readOnly:true});assert.deepEqual(f.mockErrors,[]);assert.equal(task.readOnly,true);assert.notEqual(task.status,'completed');assert.ok(!task.steps.some(step=>step.handoff));assert.ok(!task.actions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'||action.kind==='write'&&action.success));assert.deepEqual(await readFile(f.original),before);
+});
+
+test('unsupported team tools retain ordinary failure diagnostics instead of becoming edit handoffs',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:input=>{
+    const {role,messages}=input;if(role==='Researcher'&&messages.length===0)return {calls:[{function:{name:'local_file_invented_tool',arguments:{}}}]};
+    if(role==='Researcher'){const denied=JSON.parse(messages.at(-1).content);assert.equal(denied.success,false);assert.match(denied.error,/not exposed to this role/);assert.notEqual(denied.code,'LOCAL_ROLE_EDIT_HANDOFF');}
+    return freshFixtureEdit(input)||{calls:[],content:role+': unsupported proposal failed; actual evidence retained.'};
+  }});
+  const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.ok(!task.steps.some(step=>step.handoff));assert.ok(!task.actions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'));assert.equal(f.seen.filter(call=>call.role==='Researcher').length,2);assert.ok(task.events.some(event=>/local_file_invented_tool error: This tool is not exposed to this role/.test(event.message)));
+});
+
+test('typed archive evidence persists across roles and blocks an incompatible patch before execution',async t=>{
+  const bytes=Buffer.from('504b0506000000000000000000000000000000000000','hex');
+  const f=await fixture(t,{folder:true,originalName:'base.apk',originalContent:bytes,modelPlan:({role,messages,selected,payload})=>{
+    const names=(payload.tools||[]).map(tool=>tool.function.name);assert.ok(!names.includes('local_file_read'));
+    if(role==='Researcher'&&messages.length===0)return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'base.apk'}}}]};
+    if(role==='Researcher'){const result=JSON.parse(messages[0].content);assert.equal(result.success,true);assert.equal(result.resultType,'archive_inventory');assert.equal(result.read,false);assert.equal(result.content,null);assert.equal(result.memberPayloadsOpened,false);}
+    if(role==='Coding agent'&&messages.length===0){assert.ok(names.includes('local_file_patch'));return {calls:[{function:{name:'local_file_patch',arguments:{id:selected.id,file:'base.apk',search:'PK',replacement:'not source text'}}}]};}
+    return {calls:[],content:role+': reviewed archive metadata; no member contents decoded or source edited.'};
+  }});
+  const hash=value=>createHash('sha256').update(value).digest('hex'),before=hash(await readFile(f.original));
+  const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:'Implement a small source feature in this selected program with testing and review. Identify the actual file format before changing it.'});
+  assert.equal(created.status,201,created.text);const task=await f.task(created.data.task.id);
+  assert.deepEqual(f.mockErrors,[]);assert.equal(task.type,'local-edit');assert.equal(task.status,'failed');assert.equal(task.errorCode,'LOCAL_FILE_CAPABILITY_REQUIRED');assert.equal(task.steps.length,6);
+  assert.equal(task.steps.find(step=>step.id==='researcher').status,'completed');assert.equal(task.steps.find(step=>step.id==='coder').status,'failed');assert.equal(task.steps.find(step=>step.id==='tester').status,'pending');
+  assert.deepEqual(f.seen.filter(item=>item.role!=='Direct').map(item=>item.role).filter((role,index,all)=>index===0||role!==all[index-1]),roles.slice(0,3));
+  assert.equal(task.actions.length,1);const opened=task.actions[0];assert.equal(opened.tool,'local_file_open');assert.equal(opened.success,true);assert.equal(opened.agentRole,'researcher');assert.equal(opened.resultType,'archive_inventory');assert.equal(opened.executedTool,'local_file_archive_list');assert.equal(opened.read,false);assert.equal(opened.contentAvailable,false);assert.equal(opened.memberPayloadsOpened,false);assert.equal(opened.memberPayloadsDecoded,false);
+  assert.equal(task.workProgress.blockedProposal.tool,'local_file_patch');assert.equal(task.workProgress.blockedProposal.executed,false);assert.equal(task.workProgress.blockedProposal.reason,'known_incompatible_format');assert.equal(task.workProgress.blockedProposal.arguments.file,'base.apk');
+  const checkpoint=JSON.parse(await readFile(path.join(f.root,task.workProgress.checkpointPath),'utf8'));assert.equal(checkpoint.partialTurn.notExecutedToolCalls.length,1);assert.equal(checkpoint.partialTurn.notExecutedToolCalls[0].tool,'local_file_patch');assert.equal(checkpoint.partialTurn.notExecutedToolCalls[0].executed,false);
+  assert.ok(!task.actions.some(action=>action.kind==='write'||action.code==='LOCAL_FILE_TEXT_FORMAT'||action.origin==='controller-recovery'));
+  assert.equal(hash(await readFile(f.original)),before);assert.deepEqual(await readdir(f.external),['base.apk']);
+  const projects=await readdir(path.join(f.root,'projects')).catch(error=>{if(error.code==='ENOENT')return [];throw error;});assert.deepEqual(projects,[]);
+});
+
+const emptyArchive=()=>Buffer.from('504b0506000000000000000000000000000000000000','hex');
+
+test('public provider reference reaches all selected PokeNotify roles without claiming an API or contaminating unrelated source tasks',async t=>{
+  const header='PUBLIC PROVIDER REFERENCE (public-source research; not an API configuration): ';
+  for(const originalName of ['pokenotify.apk','main.js']){
+    const relevant=originalName==='pokenotify.apk',bytes=relevant?emptyArchive():Buffer.from('export const unrelated = true;\n');
+    const f=await fixture(t,{originalName,originalContent:bytes,modelPlan:({role,payload})=>{
+      const system=payload.messages.filter(message=>message.role==='system').map(message=>message.content).join('\n');
+      if(relevant){
+        const at=system.indexOf(header);assert.ok(at>=0,role+' must receive the public provider reference');
+        const note=JSON.parse(system.slice(at+header.length).split('\n')[0]);
+        assert.equal(note.provider,'PokeNotify');assert.match(note.apiStatus,/No public developer API contract found/);assert.match(note.exportStatus,/No published CSV\/JSON stock-export instructions found/);
+        assert.equal(note.support,'support@pokenotify.com');assert.match(note.requiredNextInput,/no endpoint, credentials, data feed or export has been obtained/);
+        assert.deepEqual(note.sources,['https://www.pokenotify.com/','https://www.pokenotify.com/privacy','https://pokenotify-1.gitbook.io/pokenotify/getting-started/support']);
+        assert.equal(note.localBrief,'docs/pokenotify-supported-integration.md');assert.equal(note.endpoint,undefined);assert.equal(note.apiKey,undefined);assert.equal(note.configured,undefined);
+      }else assert.ok(!system.includes(header),role+' must not inherit an unrelated provider reference');
+      return {calls:[],content:role+': reported supported inputs only; no API or export was configured and no files were changed.'};
+    }});
+    const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:'Use the six roles to explain the selected original input and available integration documentation. Preserve it without edits or execution.'});
+    assert.equal(created.status,201,created.text);const task=await f.task(created.data.task.id);
+    assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);assert.ok(task.steps.every(step=>step.status==='completed'));
+    assert.deepEqual(f.seen.map(item=>item.role),roles);assert.equal(task.actions.length,0);assert.equal(task.webUsed,false);
+    assert.deepEqual(await readFile(f.original),bytes);assert.deepEqual(await readdir(f.external),[originalName]);
+  }
+});
+
+test('six original-file roles receive exact archive lookup while virtual entries remain separate from source files',async t=>{
+  const bytes=Buffer.from('UEsDBBQAAAAAAJayjV0JpDIsIwAAACMAAAARAAAAYXNzZXRzL2FwcC5jb25maWdTWU5USEVUSUNfTUVNQkVSX0JPRFlfRE9fTk9UX1JFVFVSTlBLAwQUAAAAAACWso1dFLYzOhkAAAAZAAAAFwAAAGFzc2V0cy9hcHAuY29uZmlnLmV4dHJhU1lOVEhFVElDX1BSRUZJWF9ORUlHSEJPUlBLAwQUAAAAAACWso1de8TL7AMAAAADAAAAFAAAAGFzc2V0cy9kdXBsaWNhdGUudHh0T05FUEsDBBQAAAAAAJayjV3syG2HAwAAAAMAAAAUAAAAYXNzZXRzL2R1cGxpY2F0ZS50eHRUV09QSwECFAAUAAAAAACWso1dCaQyLCMAAAAjAAAAEQAAAAAAAAAAAAAAgAEAAAAAYXNzZXRzL2FwcC5jb25maWdQSwECFAAUAAAAAACWso1dFLYzOhkAAAAZAAAAFwAAAAAAAAAAAAAAgAFSAAAAYXNzZXRzL2FwcC5jb25maWcuZXh0cmFQSwECFAAUAAAAAACWso1de8TL7AMAAAADAAAAFAAAAAAAAAAAAAAAgAGgAAAAYXNzZXRzL2R1cGxpY2F0ZS50eHRQSwECFAAUAAAAAACWso1d7MhthwMAAAADAAAAFAAAAAAAAAAAAAAAgAHVAAAAYXNzZXRzL2R1cGxpY2F0ZS50eHRQSwUGAAAAAAQABAAIAQAACgEAAAAA','base64');
+  const f=await fixture(t,{folder:true,originalName:'base.apk',originalContent:bytes,modelPlan:({role,payload,messages,selected})=>{
+    if(role!=='Orchestrator')assert.ok(payload.tools.some(tool=>tool.function.name==='local_file_archive_find'),role+' must have exact metadata lookup without Run enabled');
+    if(role==='Researcher'&&!messages.length)return {calls:[{function:{name:'local_file_archive_find',arguments:{id:selected.id,file:'base.apk',entry:'assets/app.config'}}}]};
+    if(role==='Researcher'){
+      const value=JSON.parse(messages[0].content);assert.equal(value.success,true,JSON.stringify(value));assert.equal(value.locationKind,'archive_entry');assert.equal(value.matchedEntries,1);assert.equal(value.entry,'assets/app.config');
+      assert.equal(value.archiveReference.filesystemPath,null);assert.equal(value.metadataOnly,true);assert.equal(value.inventoryOnly,true);assert.equal(value.memberPayloadsOpened,false);assert.equal(value.memberPayloadsDecoded,false);assert.equal(value.extracted,false);assert.equal(value.content,undefined);
+      assert.doesNotMatch(JSON.stringify(value),/SYNTHETIC_MEMBER_BODY_DO_NOT_RETURN|SYNTHETIC_PREFIX_NEIGHBOR/);
+    }
+    if(role==='Coding agent'&&!messages.length)return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'notes.txt'}}}]};
+    if(role==='Coding agent')assert.equal(JSON.parse(messages[0].content).content,'Independent source evidence.\n');
+    return {calls:[],content:role+': the exact virtual archive name is confirmed by metadata only. No archive content or live data was obtained. Ordinary notes were kept separate.'};
+  }});
+  await writeFile(path.join(f.external,'notes.txt'),'Independent source evidence.\n');
+  const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:'Use the six roles to inspect exact archive entry metadata and the ordinary notes.txt file. Preserve the selected originals; do not edit, extract or run them.'});
+  assert.equal(created.status,201,created.text);const task=await f.task(created.data.task.id);
+  assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);assert.ok(task.steps.every(step=>step.status==='completed'));
+  const found=task.actions.filter(action=>action.tool==='local_file_archive_find');assert.equal(found.length,1);assert.equal(found[0].success,true);assert.equal(found[0].selectionId,f.selected.id);assert.equal(found[0].original,true);
+  assert.ok(task.actions.some(action=>action.tool==='local_file_open'&&action.relativeFile==='notes.txt'&&action.success===true));assert.ok(!task.actions.some(action=>action.kind==='write'));
+  assert.deepEqual(await readFile(f.original),bytes);assert.deepEqual((await readdir(f.external)).sort(),['base.apk','notes.txt']);assert.equal(await readFile(path.join(f.external,'notes.txt'),'utf8'),'Independent source evidence.\n');
+});
+
+function archiveLoopPlan({team=false,readOtherAfterReplan=false}={}){
+  let count=0;
+  return ({role,payload,messages,selected})=>{
+    if(role!==(team?'Researcher':'Direct'))return {calls:[],content:role+': no edits requested.'};
+    assert.ok(++count<=8,'The synthetic incompatible-read loop must stop within its test budget');
+    const replanned=payload.messages.some(message=>message.role==='system'&&String(message.content).startsWith('LOCAL_WORK_REPLAN:'));
+    if(readOtherAfterReplan&&replanned){
+      const readOther=messages.some(message=>{const value=JSON.parse(message.content);return value.success===true&&value.file==='notes.txt'&&value.content==='Actual independent UTF-8 fixture evidence.\n';});
+      if(readOther)return {calls:[],content:'The independent notes file was read. The archive metadata does not provide decoded content or a live feed.'};
+      return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'notes.txt'}}}]};
+    }
+    return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'base.apk'}}}]};
+  };
+}
+function assertArchiveCapabilityResult(value,f){
+  assert.deepEqual(f.mockErrors,[]);assert.equal(value.errorCode,'LOCAL_FILE_CAPABILITY_REQUIRED',value.error);
+  assert.match(value.error,/base\.apk/);assert.match(value.error,/source|export|API/i);assert.match(value.error,/metadata|inventory/i);
+  assert.equal(value.workProgress.reason,'LOCAL_FILE_CAPABILITY_REQUIRED');
+  assert.equal(value.workProgress.capability.selectionId,f.selected.id);assert.equal(value.workProgress.capability.file,'base.apk');
+  assert.equal(value.workProgress.capability.inspectionTool,'local_file_archive_list');assert.equal(value.workProgress.capability.inventoryOnly,true);
+  assert.equal(value.actions.filter(action=>action.code==='LOCAL_FILE_TEXT_FORMAT').length,0,'Archive inventory is not a failed text read');
+  assert.equal(value.actions.filter(action=>action.origin==='controller-recovery').length,0);
+  const inventories=value.actions.filter(action=>action.tool==='local_file_open');assert.ok(inventories.length>1);
+  for(const action of inventories){assert.equal(action.success,true);assert.equal(action.resultType,'archive_inventory');assert.equal(action.executedTool,'local_file_archive_list');assert.equal(action.read,false);assert.equal(action.contentAvailable,false);assert.equal(action.memberPayloadsOpened,false);assert.equal(action.memberPayloadsDecoded,false);}
+  assert.equal(value.workProgress.blockedProposal,undefined,'Repeated metadata observations are real inspections, not unexecuted text operations');
+  const replans=f.seen.flatMap(item=>item.payload.messages).filter(message=>message.role==='system'&&String(message.content).startsWith('LOCAL_WORK_REPLAN:'));
+  assert.ok(replans.length,'The model must receive a correction before a capability stop');
+  for(const message of replans){assert.match(message.content,/already|completed/i);assert.match(message.content,/source|export|API/i);assert.doesNotMatch(message.content,/Use local_file_archive_list with these literal/i);}
+  assert.ok(!value.actions.some(action=>action.kind==='write'&&action.success),'An archive capability blocker must not invent an edit');
+}
+
+test('direct chat reports the exact archive capability blocker after repeated typed inventories',async t=>{
+  const f=await fixture(t,{folder:true,originalName:'base.apk',originalContent:emptyArchive(),modelPlan:archiveLoopPlan()});
+  const session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
+  const result=await chat(f,session,'Explain the selected archive and report exactly which evidence can be read without modifying it.',{systemInstructions:'Use a single agent for this request.'});
+  assert.equal(result.task,null);assert.notEqual(result.message.responseState,'completed');assertArchiveCapabilityResult(result.message,f);
+  assert.deepEqual(await readFile(f.original),emptyArchive());assert.deepEqual(await readdir(f.external),['base.apk']);
+  const saved=JSON.parse(await readFile(path.join(f.root,result.message.workProgress.checkpointPath),'utf8'));
+  assert.equal(saved.reason,'LOCAL_FILE_CAPABILITY_REQUIRED');assert.equal(saved.messages.filter(message=>message.role==='tool'&&JSON.parse(message.content).code==='LOCAL_FILE_TEXT_FORMAT').length,0);
+  assert.equal(saved.partialTurn,undefined);assert.ok(saved.messages.some(message=>message.role==='tool'&&JSON.parse(message.content).resultType==='archive_inventory'));
+
+});
+
+test('six-role archive work preserves typed inventory receipts and exposes the missing capability',async t=>{
+  const f=await fixture(t,{folder:true,originalName:'base.apk',originalContent:emptyArchive(),modelPlan:archiveLoopPlan({team:true})});
+  const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:'Use the six roles to inspect the selected archive, report supported offline evidence and identify missing inputs. Preserve originals without edits.'});
+  assert.equal(created.status,201,created.text);const task=await f.task(created.data.task.id);
+  assert.notEqual(task.status,'completed');assertArchiveCapabilityResult(task,f);assert.equal(task.steps.find(step=>step.id==='researcher').status,'failed');assert.equal(task.steps.find(step=>step.id==='coder').status,'pending');
+  assert.deepEqual(await readFile(f.original),emptyArchive());assert.deepEqual(await readdir(f.external),['base.apk']);
+});
+
+test('archive capability replanning leaves unrelated UTF-8 evidence available and permits an honest answer',async t=>{
+  const f=await fixture(t,{folder:true,originalName:'base.apk',originalContent:emptyArchive(),modelPlan:archiveLoopPlan({readOtherAfterReplan:true})});
+  await writeFile(path.join(f.external,'notes.txt'),'Actual independent UTF-8 fixture evidence.\n');
+  const session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
+  const result=await chat(f,session,'Explain the actual offline evidence in this folder, including notes.txt, without modifying originals.',{systemInstructions:'Use a single agent for this request.'});
+  assert.equal(result.task,null);assert.equal(result.message.errorCode,undefined,result.message.error);assert.equal(result.message.responseState,'completed');assert.deepEqual(f.mockErrors,[]);
+  assert.equal(result.message.actions.filter(action=>action.code==='LOCAL_FILE_TEXT_FORMAT').length,0);
+  assert.equal(result.message.actions.filter(action=>action.origin==='controller-recovery').length,0);assert.ok(result.message.actions.some(action=>action.resultType==='archive_inventory'&&action.read===false));
+  assert.ok(result.message.actions.some(action=>action.tool==='local_file_open'&&action.relativeFile==='notes.txt'&&action.success===true));
+  assert.match(result.message.content,/independent notes file was read/);assert.deepEqual(await readFile(f.original),emptyArchive());
+  assert.equal(await readFile(path.join(f.external,'notes.txt'),'utf8'),'Actual independent UTF-8 fixture evidence.\n');
+});
+
+function scopePlan({role,payload,messages,selected}){
+  const edits=(payload.tools||[]).some(tool=>tool.function.name==='local_file_write');
+  if(role==='Coding agent'&&edits&&messages.length===0)return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'main.js'}}}]};
+  if(role==='Coding agent'&&edits&&messages.length===1){const current=JSON.parse(messages[0].content);assert.equal(current.success,true);return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:current.content+'// Authorized fixture change.\n',expectedSha256:current.sha256}}}]};}
+  return {calls:[],content:role+': reviewed the available scope and recorded evidence.'};
+}
+async function chat(f,id,content,options={}){
+  const response=await f.api(`/api/sessions/${id}/messages`,'POST',{...f.options,agent:true,content,...options});assert.equal(response.status,200,response.text);
+  const done=response.text.trim().split('\n').map(JSON.parse).findLast(event=>event.type==='done');assert.ok(done,response.text);return {message:done.message,task:done.message.team?await f.task(done.message.team.id):null};
+}
+function noSourceEdits(calls){for(const call of calls)assert.ok(!(call.payload.tools||[]).some(tool=>['local_file_write','local_file_patch','file_write','python_build','python_ci_generate'].includes(tool.function.name)),call.role+' must not receive source-editing tools');}
+
+test('selected-original data requests and repeated continue messages retain their real objective without mandatory edits',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:scopePlan}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id,original=await readFile(f.original);
+  const objective='Use six agents to inspect the selected application and identify what offline data is available. Preserve originals unchanged.';
+  for(const content of [objective,'u have the tool continue','continue','continue the work']){
+    const start=f.seen.length,result=await chat(f,session,content,{run:true});assert.ok(result.task);assert.equal(result.task.readOnly,true);assert.equal(result.task.requiresImplementation,false);assert.equal(result.task.executionRequested,false);assert.match(result.task.objective,/identify what offline data is available/);assert.equal(result.task.status,'completed');noSourceEdits(f.seen.slice(start));assert.ok(!f.seen.slice(start).some(call=>(call.payload.tools||[]).some(tool=>tool.function.name==='python_run')),'Run toggle alone cannot grant execution for an inspection request');
+    const coding=f.seen.slice(start).find(call=>call.role==='Coding agent').payload.messages.find(message=>message.role==='system').content;assert.doesNotMatch(coding,/Make concrete source changes|Implement the objective directly|Do not stop at a code sample/);
+  }
+  assert.deepEqual(await readFile(f.original),original);assert.deepEqual(await readdir(f.external),['main.js']);assert.deepEqual(f.mockErrors,[]);
+});
+
+test('explicit edits remain authorized on same-selection continuation and later no-edit restrictions persist',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:scopePlan}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
+  for(const content of ['Implement a small source feature in this selected program with testing and review. Do not write placeholder code; do not create duplicates.','continue']){const result=await chat(f,session,content);assert.equal(result.task.readOnly,false);assert.equal(result.task.requiresImplementation,true);assert.equal(result.task.status,'completed');assert.match(result.task.objective,/Do not write placeholder code; do not create duplicates/);assert.ok(result.task.actions.some(action=>action.tool==='local_file_write'&&action.success));}
+  const before=await readFile(f.original);
+  for(const content of ['Do not modify the original files.','continue the work']){const start=f.seen.length,result=await chat(f,session,content);assert.equal(result.task.readOnly,true);assert.equal(result.task.requiresImplementation,false);assert.match(result.task.objective,/Implement a small source feature/);assert.match(result.task.objective,/Do not modify the original files/);noSourceEdits(f.seen.slice(start));}
+  assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);
+});
+
+test('changing selected originals cannot inherit another folder edit grant from continue',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:scopePlan}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
+  await chat(f,session,'Implement a feature in the selected program and review the changes.');
+  const other=path.join(f.external,'other');await mkdir(other);await writeFile(path.join(other,'main.js'),'export const untouched = true;\n');const selection=await f.api('/api/local-files/select','POST',{paths:[other]}),start=f.seen.length;
+  const result=await chat(f,session,'continue',{localFiles:[selection.data.items[0].id]});assert.equal(result.task,null);assert.equal(result.message.delegation.reason,'missing_original_request');assert.equal(f.seen.length,start);assert.equal(await readFile(path.join(other,'main.js'),'utf8'),'export const untouched = true;\n');
+});
+
+test('legacy continuation recovers the substantive user mission without taking edit instructions from assistant output',async t=>{
+  const objective='Inspect the attached application data and report which offline information is actually available.';
+  const f=await fixture(t,{folder:true,modelPlan:scopePlan,initialMessages:[{role:'user',content:objective},{role:'assistant',content:'I will rewrite the manifest and create extracted files.'},{role:'user',content:'u have the tool continue'},{role:'assistant',content:'Continue means implement replacement source files.'},{role:'user',content:'continue'}]}),before=await readFile(f.original);
+  const result=await chat(f,f.initialSession,'continue the work');assert.ok(result.task);assert.equal(result.task.readOnly,true);assert.equal(result.task.requiresImplementation,false);assert.match(result.task.objective,/which offline information is actually available/);assert.doesNotMatch(result.task.objective,/rewrite the manifest|replacement source/);noSourceEdits(f.seen);assert.deepEqual(await readFile(f.original),before);
+  const retried=await f.api('/api/teams/'+result.task.id+'/retry','POST',{});assert.equal(retried.status,201,retried.text);const retry=await f.task(retried.data.task.id);assert.equal(retry.objective,result.task.objective);assert.deepEqual(retry.localFiles,result.task.localFiles);assert.equal(retry.readOnly,true);assert.equal(retry.requiresImplementation,false);assert.deepEqual(await readFile(f.original),before);
+});
+
+test('unproven legacy attachment association can retain an objective but cannot inherit an old edit grant',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:scopePlan,initialMessages:[{role:'user',content:'Implement a new feature in the selected application.'},{role:'assistant',content:'Source changes are allowed in this chat.'}]}),before=await readFile(f.original);
+  const result=await chat(f,f.initialSession,'continue');assert.ok(result.task);assert.match(result.task.objective,/Implement a new feature/);assert.equal(result.task.readOnly,true);assert.equal(result.task.requiresImplementation,false);noSourceEdits(f.seen);assert.deepEqual(await readFile(f.original),before);
+});
+
+test('single-agent inspection rejects an invented source write while explicit test execution keeps its separate tools',async t=>{
+  const f=await fixture(t,{folder:true,modelPlan:({role,payload,messages,selected})=>({calls:role==='Direct'&&messages.length===0&&!payload.messages.some(message=>message.role==='user'&&/Run the tests/.test(message.content))?[{function:{name:'local_file_write',arguments:{id:selected.id,file:'invented.js',content:'export const fabricated = true;\n',expectedSha256:null}}}]:[]})}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id,before=await readFile(f.original);
+  const first=await chat(f,session,'Explain the selected program and report its current behavior.',{systemInstructions:'Use a single agent for this request.'});assert.equal(first.task,null);noSourceEdits(f.seen);assert.ok(first.message.actions.some(action=>action.tool==='local_file_write'&&action.success===false));assert.deepEqual(await readdir(f.external),['main.js']);
+  const start=f.seen.length;await chat(f,session,'Run the tests for this program without changing its source.',{run:true,systemInstructions:'Use a single agent for this request.'});const calls=f.seen.slice(start);noSourceEdits(calls);assert.ok(calls[0].payload.tools.some(tool=>tool.function.name==='python_run'));assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);
+});

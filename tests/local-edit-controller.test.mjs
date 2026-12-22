@@ -1,0 +1,76 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import path from 'node:path';import {tmpdir} from 'node:os';import {mkdtemp,mkdir,readFile,writeFile,rm,lstat} from 'node:fs/promises';
+import {createLocalFiles} from '../tools/local-files.mjs';import {createLocalEditController} from '../tools/local-edit-controller.mjs';
+async function fixture(t){
+ const root=await mkdtemp(path.join(tmpdir(),'vanta-original-controller-')),home=path.join(root,'app'),originals=path.join(root,'originals');await mkdir(originals,{recursive:true});
+ const registry=createLocalFiles({home}),controller=createLocalEditController({localFiles:async()=>registry,validateText:async(full,content)=>{if(full.endsWith('.json'))try{JSON.parse(content);}catch(error){return error.message;}return null;}});
+ t.after(async()=>{assert.equal(path.dirname(root).toLowerCase(),path.resolve(tmpdir()).toLowerCase());assert.ok(path.basename(root).startsWith('vanta-original-controller-'));assert.equal((await lstat(root)).isSymbolicLink(),false);await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
+ const execute=(name,args,ids,extra={})=>controller.execute({function:{name,arguments:args}},{ids,...extra});
+ return {root,home,originals,registry,controller,execute};
+}
+
+test('selected originals edit their actual file, retain canonical evidence and create no project copy',async t=>{
+ const f=await fixture(t),file=path.join(f.originals,'settings.json');await writeFile(file,'{"value":1}\n');const item=(await f.registry.select([file])).items[0];
+ const current=await f.execute('local_file_read',{id:item.id},[item.id]);
+ const saved=await f.execute('local_file_write',{id:item.id,content:'{"value":2}\n',expectedSha256:current.sha256},[item.id]);
+ assert.equal(await readFile(file,'utf8'),'{"value":2}\n');assert.equal(saved.savedTo,file);assert.equal(saved.original,true);
+ const action=f.controller.action('local_file_write',{id:item.id},saved,{role:'coder'});
+ assert.equal(action.kind,'write');assert.equal(action.file,file);assert.equal(action.savedTo,file);assert.equal(action.relativeFile,'settings.json');assert.equal(action.agentRole,'coder');
+ const validation=await f.controller.validate({localFiles:[item.id],actions:[action]});assert.equal(validation.passed,true,JSON.stringify(validation));assert.equal(validation.functionalityVerified,false);assert.ok(validation.checks.some(check=>check.includes('syntax OK')));
+ assert.equal(await lstat(path.join(f.home,'projects')).catch(()=>null),null);
+});
+
+test('unselected IDs and read-only tasks cannot change originals',async t=>{
+ const f=await fixture(t),file=path.join(f.originals,'notes.txt');await writeFile(file,'Original.');const item=(await f.registry.select([file])).items[0];
+ await assert.rejects(f.execute('local_file_read',{id:item.id},[]),/not selected/);
+ const result=await f.execute('local_file_write',{id:item.id,content:'Changed.',expectedSha256:null},[item.id],{readOnly:true});assert.equal(result.success,false);assert.equal(result.written,false);assert.equal(await readFile(file,'utf8'),'Original.');
+});
+
+test('internal format preflight revalidates selected canonical identity without returning file contents',async t=>{
+ const f=await fixture(t),full=path.join(f.originals,'sample.bin');await writeFile(full,Buffer.from([0,1,2,3]));
+ const folder=(await f.registry.select([f.originals])).items[0],item=(await f.registry.select([full])).items[0];
+ const first=await f.controller.currentIdentity({id:folder.id,file:'sample.bin'},{ids:[folder.id]});
+ assert.equal(first.file,'sample.bin');assert.equal(first.metadataOnly,true);assert.equal(first.status,'version_verified');assert.equal(first.content,undefined);assert.equal(first.format,undefined);assert.equal(first.headerSampleBytes,undefined);
+ for(const alias of [undefined,'sample.bin',full]){
+  const actual=await f.controller.currentIdentity({id:item.id,...(alias===undefined?{}:{file:alias})},{ids:[item.id]});
+  assert.equal(actual.file,'sample.bin');assert.equal(actual.fileVersion,first.fileVersion);
+ }
+ await assert.rejects(f.controller.currentIdentity({id:folder.id,file:'sample.bin'},{ids:[]}),/not selected/);
+ await assert.rejects(f.controller.currentIdentity({id:folder.id,file:'../outside.bin'},{ids:[folder.id]}));
+ await writeFile(full,Buffer.from([0,1,2,3,4]));
+ const changed=await f.controller.currentIdentity({id:folder.id,file:'sample.bin'},{ids:[folder.id]});assert.notEqual(changed.fileVersion,first.fileVersion);
+ await rm(full);await assert.rejects(f.controller.currentIdentity({id:folder.id,file:'sample.bin'},{ids:[folder.id]}));
+});
+
+test('full writes return current context before overwriting an unread or externally changed original',async t=>{
+ const f=await fixture(t),file=path.join(f.originals,'notes.txt');await writeFile(file,'First.');const item=(await f.registry.select([file])).items[0];
+ const unread=await f.execute('local_file_write',{id:item.id,content:'Proposed.'},[item.id]);assert.equal(unread.status,'needs_context');assert.equal(unread.content,'First.');assert.equal(unread.written,false);
+ const current=await f.execute('local_file_read',{id:item.id},[item.id]);await writeFile(file,'Outside edit.');
+ const stale=await f.execute('local_file_write',{id:item.id,content:'Proposed.',expectedSha256:current.sha256},[item.id]);assert.equal(stale.success,false);assert.equal(stale.content,'Outside edit.');assert.equal(await readFile(file,'utf8'),'Outside edit.');
+});
+
+test('a selected folder permits an explicitly new child while a deleted individual file is never recreated',async t=>{
+ const f=await fixture(t),folder=(await f.registry.select([f.originals])).items[0];
+ const missing=await f.execute('local_file_read',{id:folder.id,file:'nested/new.txt'},[folder.id]);assert.equal(missing.exists,false);assert.equal(missing.sha256,null);assert.equal(await lstat(path.join(f.originals,'nested')).catch(()=>null),null);
+ const saved=await f.execute('local_file_write',{id:folder.id,file:'nested/new.txt',content:'Created in original folder.',expectedSha256:null},[folder.id]);assert.equal(saved.success,true);assert.equal(await readFile(path.join(f.originals,'nested/new.txt'),'utf8'),'Created in original folder.');
+ const item=(await f.registry.select([path.join(f.originals,'nested/new.txt')])).items[0];await rm(item.path);
+ await assert.rejects(f.execute('local_file_write',{id:item.id,content:'Replacement copy.',expectedSha256:null},[item.id]),/moved or deleted|changed identity/);assert.equal(await lstat(item.path).catch(()=>null),null);
+});
+
+test('patches preserve unrelated edits and reject ambiguous search or invalid proposed JSON without writing',async t=>{
+ const f=await fixture(t),file=path.join(f.originals,'settings.json');await writeFile(file,'{"value":1,"keep":"outside"}');const item=(await f.registry.select([file])).items[0];
+ const invalid=await f.execute('local_file_patch',{id:item.id,search:'1',replacement:'invalid'},[item.id]);assert.equal(invalid.status,'needs_correction');assert.equal(invalid.written,false);assert.equal(await readFile(file,'utf8'),'{"value":1,"keep":"outside"}');
+ const saved=await f.execute('local_file_patch',{id:item.id,search:'"value":1',replacement:'"value":2'},[item.id]);assert.equal(saved.patched,true);assert.equal(await readFile(file,'utf8'),'{"value":2,"keep":"outside"}');
+ const textFile=path.join(f.originals,'overlap.txt');await writeFile(textFile,'aaa');const text=(await f.registry.select([textFile])).items[0];const ambiguous=await f.execute('local_file_patch',{id:text.id,search:'aa',replacement:'b'},[text.id]);assert.equal(ambiguous.status,'needs_context');assert.equal(await readFile(textFile,'utf8'),'aaa');
+});
+
+test('final validation checks latest saved versions and does not claim later outside changes verified',async t=>{
+ const f=await fixture(t),file=path.join(f.originals,'notes.txt');await writeFile(file,'Initial');const item=(await f.registry.select([file])).items[0];
+ const first=await f.execute('local_file_read',{id:item.id},[item.id]),one=await f.execute('local_file_write',{id:item.id,content:'One',expectedSha256:first.sha256},[item.id]),two=await f.execute('local_file_write',{id:item.id,content:'Two',expectedSha256:one.sha256},[item.id]);
+ const actions=[one,two].map(result=>f.controller.action('local_file_write',{id:item.id},result));assert.equal((await f.controller.validate({localFiles:[item],actions})).passed,true);
+ await writeFile(file,'External edit after save');const report=await f.controller.validate({localFiles:[item],actions});assert.equal(report.passed,false);assert.match(report.failures.join('\n'),/changed after the recorded write/);
+});
+
+test('selection overlap respects canonical case and folder boundaries without granting a common ancestor',async t=>{
+ const f=await fixture(t),folder={id:'a',kind:'folder',path:'C:\\Work\\App'},file={id:'b',kind:'file',path:'c:\\work\\app\\src\\main.js'},other={id:'c',kind:'file',path:'C:\\Work\\Application\\main.js'};
+ assert.equal(f.controller.overlaps([folder],[file]),true);assert.equal(f.controller.overlaps([folder],[other]),false);assert.equal(f.controller.overlaps([{...file,path:file.path.toUpperCase()}],[file]),true);
+});

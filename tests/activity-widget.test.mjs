@@ -1,0 +1,80 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {tmpdir} from 'node:os';
+import {readFile,readdir,stat,mkdir} from 'node:fs/promises';
+import {createRequire} from 'node:module';
+import http from 'node:http';
+const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const source=await readFile(path.join(root,'public/activity.js'),'utf8'),context={window:{},Date,Intl,Map,Set,WeakMap,setInterval,clearInterval};
+vm.runInNewContext(source,context);const derive=context.window.VantaActivity.derive;
+const plain=value=>JSON.parse(JSON.stringify(value));
+
+test('historical actions remain recorded outcomes without fabricated phase or time',()=>{
+ const result=derive({actions:[{tool:'site_read',success:true,file:'src/main.js'}]});
+ assert.equal(result.phase,'recorded');assert.equal(result.recordedOnly,true);assert.equal(result.startedAt,null);assert.equal(result.timeline[0].at,null);assert.equal(result.counts.completed,1);assert.equal(result.counts.files,0);
+});
+
+test('local project inspection and source search have software-oriented activity labels',()=>{
+ const result=derive({actions:[{tool:'site_inspect',success:true},{tool:'site_search',success:true},{tool:'site_command_logs',success:true}]});
+ assert.deepEqual(plain(result.timeline.map(item=>item.label)),['Inspecting project','Searching project source','Reading command logs']);
+ assert.equal(result.counts.files,0);
+});
+
+test('cooldown and capture failures retain terminal failure counts without being mislabeled as context requests',()=>{
+ const result=derive({events:[{id:'cooldown',type:'tool',status:'needs_context',actionIndex:0,error:'\u001b[31mOriginal cooldown error\u001b[0m'},{id:'capture',type:'tool',status:'needs_snapshot',actionIndex:1,error:'page.screenshot timed out'}],actions:[{tool:'research_scrape',status:'rate_limited',success:false,recoverable:true},{tool:'browser_automate',status:'needs_snapshot',success:false,recoverable:true,screenshotCaptured:false}]});
+ assert.deepEqual(plain(result.timeline.map(item=>item.status)),['rate_limited','needs_snapshot']);assert.equal(result.counts.failed,2);assert.equal(result.counts.needsContext,0);assert.equal(result.counts.completed,0);assert.equal(result.timeline[0].error,'Original cooldown error');
+});
+test('authoritative operations count a stopped tool correctly even when its old action reports an abort failure',()=>{
+ const result=derive({active:false,phase:'stopped',events:[{id:'operation-1',type:'tool',status:'stopped',tool:'python_run',label:'Running Python'}],actions:[{tool:'python_run',success:false,error:'Aborted.'}]});
+ assert.equal(result.timeline.length,1);assert.equal(result.timeline[0].status,'stopped');assert.equal(result.counts.failed,0);assert.equal(result.counts.tools,1);assert.equal(result.phase,'stopped');
+});
+test('a stopped tool retains cancellation diagnostics without counting them as a failed execution',()=>{
+ const result=derive({active:false,phase:'stopped',events:[{id:'stop-result',type:'tool',status:'stopped',tool:'python_run',label:'Running Python',error:'Generation cancelled.'},{id:'real-failure',type:'tool',status:'failed',tool:'site_task',label:'Running tests',error:'The assertion failed before Stop.'}]});
+ assert.equal(result.counts.failed,1);assert.equal(result.counts.tools,2);assert.equal(result.counts.completed,0);assert.equal(result.timeline[0].status,'stopped');assert.equal(result.timeline[0].error,'Generation cancelled.');assert.equal(result.timeline[1].status,'failed');
+});
+test('saved outputs count actual changed files and artifacts but do not invent writes from reads or folders',()=>{
+ const result=derive({actions:[{tool:'site_create',success:true,kind:'write',project:'my-app',savedTo:'projects/my-app'},{tool:'local_file_read',success:true,path:'E:/Original/main.js',savedTo:'E:/Original/main.js'},{tool:'local_file_patch',success:true,kind:'write',original:true,savedTo:'E:/Original/main.js'},{tool:'local_file_write',success:true,kind:'write',original:true,savedTo:'E:/Original/main.js'},{tool:'site_write',success:false,file:'invalid.js',savedTo:'projects/my-app/invalid.js'},{tool:'site_task',success:true,artifacts:[{savedTo:'projects/my-app/dist/App.exe'}]},{tool:'file_write',success:true,noOp:true,savedTo:'E:/Unchanged.txt'}]});
+ assert.equal(result.counts.files,2);assert.equal(result.outputs.length,3);assert.equal(result.outputs.filter(item=>item.original).length,1);assert.ok(!result.outputs.some(item=>/invalid|Unchanged/.test(item.path)));
+});
+test('recoverable requests for context remain separate from actual failed commands',()=>{
+ const result=derive({actions:[{tool:'local_file_patch',success:false,recoverable:true,status:'needs_context',file:'main.js',message:'Inspect exact text.'},{tool:'site_task',success:false,error:'The test assertion failed.'}]});
+ assert.equal(result.counts.needsContext,1);assert.equal(result.counts.failed,1);assert.equal(result.counts.completed,0);assert.equal(result.timeline[0].status,'needs_context');assert.equal(result.timeline[1].status,'failed');
+});
+test('tool/model events are updated by stable operation identity rather than counted as repeated actions',()=>{
+ const result=derive({active:true,phase:'model',waiting:{status:'waiting'},events:[{id:'tool-1',type:'tool',status:'started',label:'Writing source'},{id:'tool-1',type:'tool',status:'completed',label:'Writing source'},{id:'model-2',type:'model',status:'started',label:'Requesting model response'}]});
+ assert.equal(result.timeline.length,2);assert.equal(result.counts.tools,1);assert.equal(result.counts.completed,1);assert.equal(result.phase,'model','The current phase overrides stale waiting metadata.');
+});
+test('display metadata redacts common credential shapes and never inspects reasoning or source code fields',()=>{
+ const result=derive({model:'qwen3:14b',thinking:'Do not render this reasoning.',code:'Do not render this source.',events:[{id:'error',type:'tool',status:'failed',label:'Call failed',error:'Bearer private-secret-token api_key=private123 sk-abcdefgh123456'}]});
+ const serialized=JSON.stringify(result);assert.doesNotMatch(serialized,/private-secret-token|private123|sk-abcdefgh123456|Do not render/);assert.match(serialized,/redacted/);
+});
+
+let runtime=process.env.VANTA_RUNTIME_ROOT;
+if(!runtime){const entry=(await readdir(path.join(root,'.vanta-runtime'),{withFileTypes:true}).catch(()=>[])).find(item=>item.isDirectory()&&item.name.startsWith('runtime-'));if(entry)runtime=path.join(root,'.vanta-runtime',entry.name);}
+const executable=process.env.VANTA_CHROMIUM_EXECUTABLE||(runtime&&path.join(runtime,'browser/chrome-win/headless_shell.exe'));
+const browserAvailable=Boolean(runtime&&executable&&(await stat(executable).catch(()=>null))?.isFile());
+test('inactive interrupted history keeps the last started event unknown without a working spinner or ticking duration',{skip:browserAvailable?false:'Bundled Chromium required',timeout:10000},async t=>{
+ const require=createRequire(path.join(runtime,'package.json')),{chromium}=require('playwright');const browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());const page=await browser.newPage();await page.setContent('<main id="host"></main>');await page.addStyleTag({path:path.join(root,'public/activity.css')});await page.addScriptTag({path:path.join(root,'public/activity.js')});
+ const result=await page.evaluate(()=>{const input={id:'interrupted-history',active:false,phase:'failed',startedAt:'2026-11-08T12:00:00Z',endedAt:'2026-11-08T12:01:00Z',events:[{id:'unfinished',at:'2026-11-08T12:00:15Z',type:'tool',status:'started',tool:'python_run',label:'Running project tests'}]},host=document.querySelector('#host');window.VantaActivity.update(host,input);host.querySelector('details').open=true;const row=host.querySelector('.activity-event');return {title:host.querySelector('.activity-current-copy>strong').textContent,badge:host.querySelector('.activity-badge').textContent,state:row.querySelector('.activity-event-state').textContent,details:row.querySelector('pre').textContent,duration:row.querySelector('.activity-event-duration').textContent,style:getComputedStyle(row.querySelector('.activity-event-dot')).animationName,displayStatus:row.dataset.status,recordedStatus:row.dataset.recordedStatus,actualStatus:input.events[0].status,counts:window.VantaActivity.derive(input).counts};});
+ assert.equal(result.title,'Needs attention');assert.equal(result.badge,'Needs attention');assert.equal(result.state,'No terminal result recorded');assert.match(result.details,/Last recorded state: Working/);assert.equal(result.duration,'Duration not recorded');assert.equal(result.style,'none');assert.equal(result.displayStatus,'unresolved');assert.equal(result.recordedStatus,'started');assert.equal(result.actualStatus,'started');assert.equal(result.counts.completed,0);assert.equal(result.counts.failed,0);await page.waitForTimeout(1100);assert.equal(await page.locator('.activity-event-duration').textContent(),result.duration);assert.equal(await page.locator('.activity-elapsed').textContent(),'1m 0s');
+});
+test('live widget preserves disclosure, exposes real errors, stays within mobile width and renders metadata as text', {skip:browserAvailable?false:'Bundled Chromium required',timeout:20000},async t=>{
+ const fixture=http.createServer(async(req,res)=>{
+  const files={'/activity.js':'activity.js','/activity.css':'activity.css','/styles.css':'styles.css'};
+  if(files[req.url]){res.setHeader('content-type',req.url.endsWith('.js')?'text/javascript; charset=utf-8':'text/css; charset=utf-8');return res.end(await readFile(path.join(root,'public',files[req.url])));}
+  res.setHeader('content-type','text/html; charset=utf-8');res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/activity.css"><style>body{height:auto;padding:20px}main{max-width:760px;margin:auto}</style></head><body><main id="host"></main><script src="/activity.js"></script></body></html>');
+ });await new Promise(resolve=>fixture.listen(0,'127.0.0.1',resolve));
+ const require=createRequire(path.join(runtime,'package.json')),{chromium}=require('playwright');const browser=await chromium.launch({headless:true,executablePath:executable});t.after(async()=>{await browser.close();fixture.closeAllConnections();await new Promise(resolve=>fixture.close(resolve));});
+ const page=await browser.newPage({viewport:{width:1000,height:1000},reducedMotion:'reduce'});await page.goto('http://127.0.0.1:'+fixture.address().port);
+ const began=new Date(Date.now()-145000).toISOString(),at=offset=>new Date(Date.parse(began)+offset).toISOString();
+ const data={id:'fixture',active:true,phase:'waiting',model:'qwen3.8:27b',agentRole:'coder',startedAt:began,waiting:{status:'waiting'},events:[{id:'queue',at:at(0),type:'phase',status:'completed',label:'Request queued'},{id:'role',at:at(1000),type:'role',status:'completed',role:'orchestrator',label:'Plan recorded'},{id:'read',at:at(3000),type:'tool',status:'completed',tool:'local_file_read',label:'Reading original',path:'E:\\Vanta projects\\scanner\\src\\monitor.js',durationMs:32},{id:'write',at:at(10000),type:'tool',status:'completed',tool:'local_file_patch',label:'Saving original',path:'E:\\Vanta projects\\scanner\\src\\monitor.js',durationMs:67},{id:'test',at:at(11000),type:'tool',status:'failed',tool:'python_run',label:'Running checks',durationMs:1370,error:'One assertion failed: expected the current visible title. Failed checks remain recorded.'},{id:'context',at:at(20000),type:'tool',status:'needs_context',label:'Inspecting current text',summary:'The source changed outside Vanta. Read the current original before saving.'},{id:'model',at:at(30000),type:'model',status:'waiting',label:'Waiting for model network data',role:'coder',summary:'Progress is unverified. Stop remains available.'}],actions:[{tool:'local_file_patch',success:true,kind:'write',original:true,savedTo:'E:\\Vanta projects\\scanner\\src\\monitor.js'}]};
+ await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),value),data);
+ assert.equal(await page.locator('details.vanta-activity').evaluate(node=>node.open),true);assert.match(await page.locator('#host').innerText(),/Computation progress is unverified; Stop remains available/);assert.equal(await page.locator('.activity-event[data-status=failed]').count(),1);assert.match(await page.locator('.activity-metric[data-kind=files]').innerText(),/^1\s+Files saved$/);
+ await page.locator('.activity-heading').click();await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),value),{...data,events:[...data.events,{id:'later',type:'model',status:'started',label:'<img src=x onerror=window.widgetInjected=true>'}]});assert.equal(await page.locator('details.vanta-activity').evaluate(node=>node.open),false);assert.equal(await page.evaluate(()=>window.widgetInjected),undefined);assert.equal(await page.locator('#host img').count(),0);
+ await page.locator('.activity-heading').click();assert.equal(await page.locator('.activity-event[data-status=failed]').count(),1,'Concise mode must keep the earlier failed event visible.');await page.locator('.activity-show-all').click();assert.equal(await page.locator('.activity-event').count(),8);
+ const destination=process.env.VANTA_ACTIVITY_SCREENSHOT_DIR||path.join(tmpdir(),'vanta-activity-widget-review');await mkdir(destination,{recursive:true});await page.screenshot({path:path.join(destination,'activity-desktop.png'),fullPage:true});await page.setViewportSize({width:390,height:1000});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.screenshot({path:path.join(destination,'activity-mobile.png'),fullPage:true});
+ const result=await page.evaluate(()=>{const host=document.querySelector('#host');window.VantaActivity.update(host,{id:'fixture',active:false,phase:'stopped',startedAt:new Date(Date.now()-3000).toISOString(),endedAt:new Date().toISOString(),events:[{id:'model',type:'model',status:'stopped',label:'Request stopped'}]});return {badge:host.querySelector('.activity-badge').textContent,rate:host.querySelector('.activity-speed').textContent,open:host.querySelector('details').open};});assert.equal(result.badge,'Stopped');assert.equal(result.rate,'Token rate —');assert.equal(result.open,true);
+});
