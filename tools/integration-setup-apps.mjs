@@ -70,7 +70,7 @@ export async function inspectApp(id,ctx={}){
  if(paths.executable)checks.push(spec.label+' executable exists'+(probe.version?' (version '+probe.version+')':'; version is unverified')+'.');
  if(id==='lmstudio'){
   if(!paths.lmsPath)return result(id,{status:'manual_step',installed:true,version:probe.version,paths,checks,canRepair:true,detail:'LM Studio is installed. Open it once to complete first launch and install its lms CLI, then refresh. The app was not launched automatically.'});
-  try{const cli=await run(ctx,paths.lmsPath,['--version'],{timeoutMs:20000,label:'Verify LM Studio CLI'});if(!versionFrom(cli.stdout))throw Error('The CLI returned no recognizable version.');checks.push('LM Studio CLI version check passed.');}
+  try{const cli=await run(ctx,paths.lmsPath,['--version'],{timeoutMs:20000,label:'Verify LM Studio CLI'}),identity=String(cli.stdout||'').trim();if(!versionFrom(identity)&&!/^CLI commit:\s*[a-f0-9]{7,40}$/i.test(identity))throw Error('The CLI returned no recognizable version or commit identity.');checks.push('LM Studio CLI identity check passed.');}
   catch(error){cancellation(ctx,error);return result(id,{status:'manual_step',installed:true,version:probe.version,paths,checks,canRepair:true,detail:'Complete LM Studio first launch or repair the configured CLI: '+scrubSetup(error.message)});}
  }
  if(id==='bionic'){

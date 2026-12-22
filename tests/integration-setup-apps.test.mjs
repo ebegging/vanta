@@ -38,6 +38,12 @@ test('inventory performs read-only discovery and never invokes installation or l
  assert.equal(result.status,'missing');assert.equal(result.canInstall,true);assert.equal(f.calls.length,1);assert.equal(f.calls[0].args[0],'list');assert.ok(!f.calls[0].args.includes('--accept-source-agreements'));
 });
 
+test('LM Studio CLI commit identity is accepted without inventing a version or reinstalling',async()=>{
+ const f=fixture('lmstudio',{installed:true,firstLaunch:true}),run=f.ctx.run;
+ f.ctx.run=async(command,args,options)=>command===f.lms?{code:0,stdout:'CLI commit: 8099d2a\n',stderr:''}:run(command,args,options);
+ const result=await installApp('lmstudio',f.ctx);assert.equal(result.status,'installed');assert.equal(result.version,SETUP_APPS.lmstudio.version);assert.ok(result.checks.includes('LM Studio CLI identity check passed.'));assert.equal(f.calls.some(call=>call.command==='winget.exe'),false);
+});
+
 test('healthy existing older and newer apps are reused without a reinstall or downgrade',async()=>{
  for(const version of ['0.1.0','99.0.0'])for(const id of ['ollama','lmstudio','bionic']){
   const f=fixture(id,{installed:true,firstLaunch:true,version}),result=await installApp(id,f.ctx);
