@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import net from 'node:net';
+import http from 'node:http';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {randomUUID,createHash} from 'node:crypto';
@@ -29,11 +30,53 @@ async function runtimePack(){
   throw Error('The real packaged-update tests require a Vanta runtime archive: set VANTA_RUNTIME_PACK or provide .vanta-runtime/runtime-<hash>.pack.gz.');
 }
 async function freePort(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
+function createFixtureTransport(base){
+  // Fixtures deliberately restart on the same origin. Own their connections so no
+  // global fetch pool can retain sockets from a previous server or idle interval.
+  // No request is retried: a reset, including after a mutation, remains a failure.
+  const agent=new http.Agent({keepAlive:false});let closed=false;
+  return {
+    close(){closed=true;agent.destroy();},
+    request(route,method='GET',body,headers={}){
+      if(closed)return Promise.reject(Object.assign(Error('Fixture transport is closed.'),{code:'FIXTURE_TRANSPORT_CLOSED'}));
+      return new Promise((resolve,reject)=>{
+        const payload=body===undefined?undefined:JSON.stringify(body);
+        const request=http.request(new URL(route,base),{method,agent,headers:{'Content-Type':'application/json',...(payload===undefined?{}:{'Content-Length':Buffer.byteLength(payload)}),...headers},signal:AbortSignal.timeout(120000)},response=>{
+          const chunks=[];response.on('data',chunk=>chunks.push(chunk));response.once('error',reject);
+          response.once('end',()=>resolve({status:response.statusCode,text:Buffer.concat(chunks).toString('utf8')}));
+        });
+        request.once('error',reject);request.end(payload);
+      });
+    }
+  };
+}
+
+test('fixture transport uses fresh owned connections and closes its server generation',async t=>{
+  const sockets=new Set(),server=http.createServer((req,res)=>{sockets.add(req.socket);res.end('ok');});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port,base='http://127.0.0.1:'+port,first=createFixtureTransport(base);let second;
+  t.after(async()=>{first.close();second?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  assert.equal((await first.request('/first')).status,200);assert.equal((await first.request('/second','POST',{value:'fixture'})).status,200);
+  assert.equal(sockets.size,2,'Sequential requests must not reuse an idle socket.');first.close();
+  await assert.rejects(first.request('/closed'),{code:'FIXTURE_TRANSPORT_CLOSED'});
+  await new Promise(resolve=>server.close(resolve));await new Promise(resolve=>server.listen(port,'127.0.0.1',resolve));
+  second=createFixtureTransport(base);assert.equal((await second.request('/next-generation')).status,200);assert.equal(sockets.size,3);
+});
+
+test('fixture transport reports resets without retrying GET or POST requests',async t=>{
+  const calls=[],server=http.createServer((req,res)=>{calls.push(req.method+' '+req.url);req.resume();req.once('end',()=>{if(req.url==='/partial'){res.writeHead(200,{'Content-Length':100});res.write('incomplete');setImmediate(()=>req.socket.destroy());}else req.socket.destroy();});});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const transport=createFixtureTransport('http://127.0.0.1:'+server.address().port);
+  t.after(async()=>{transport.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  await assert.rejects(transport.request('/reset'),{code:'ECONNRESET'});
+  await assert.rejects(transport.request('/reset','POST',{mutation:'received once'}),{code:'ECONNRESET'});
+  await assert.rejects(transport.request('/partial'),{code:'ECONNRESET'});
+  await assert.rejects(transport.request('/partial','POST',{mutation:'received once'}),{code:'ECONNRESET'});
+  assert.deepEqual(calls,['GET /reset','POST /reset','GET /partial','POST /partial'],'Neither a read nor a mutation may be silently retried; truncated responses must fail.');
+});
 async function fixture(t,{packaged=false,builderFailure=false,legacyApplied=false,missingManifest=false,failedCore=false,installFixture=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-update-pipeline-')),editable=path.join(dir,'home'),source=path.join(editable,'.vanta-runtime','source-fixture'),trusted=path.join(editable,'.vanta-runtime','run-fixture');
-  let app,exited,logs='',buildId='0123456789abcdef0123',generation=0,phase='fixture startup';
+  let app,exited,transport,logs='',buildId='0123456789abcdef0123',generation=0,phase='fixture startup';
   const requests=[];
-  async function stop(){if(app?.exitCode===null){if(app.connected)app.send({type:'vanta-shutdown'});else app.kill();await Promise.race([exited,wait(5000)]);if(app.exitCode===null){app.kill();await Promise.race([exited,wait(5000)]);}}}
+  async function stop(){transport?.close();if(app?.exitCode===null){if(app.connected)app.send({type:'vanta-shutdown'});else app.kill();await Promise.race([exited,wait(5000)]);if(app.exitCode===null){app.kill();await Promise.race([exited,wait(5000)]);}}}
   t.after(async()=>{await stop();assert.equal(path.dirname(path.resolve(dir)),path.resolve(tmpdir()));assert.match(path.basename(dir),/^vanta-update-pipeline-/);await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:150});});
   await mkdir(path.join(editable,'data'),{recursive:true});
   for(const file of ['server.mjs','package.json'])await cp(path.join(sourceRoot,file),path.join(editable,file));
@@ -73,11 +116,11 @@ async function fixture(t,{packaged=false,builderFailure=false,legacyApplied=fals
   const port=await freePort(),base=`http://127.0.0.1:${port}`;
   async function api(route,method='GET',body,headers={}){
     const request={method,route,phase,generation,at:new Date().toISOString()};requests.push(request);if(requests.length>12)requests.shift();
-    try{const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(120000)});request.status=response.status;const text=await response.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text};}
-    catch(error){request.error=error.message;const cause=error.cause;throw new Error(`Fixture API ${method} ${route} failed during ${phase} (generation ${generation}, pid ${app?.pid}, exit ${app?.exitCode}, signal ${app?.signalCode}): ${error.message}; cause ${cause?.code||cause?.name||'none'}: ${cause?.message||''}\nRequests: ${JSON.stringify(requests)}\nServer output:\n${logs.slice(-12000)}`,{cause:error});}
+    try{const response=await transport.request(route,method,body,headers);request.status=response.status;const text=response.text;let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text};}
+    catch(error){request.error=error.message;const cause=error.cause||error;throw new Error(`Fixture API ${method} ${route} failed during ${phase} (generation ${generation}, pid ${app?.pid}, exit ${app?.exitCode}, signal ${app?.signalCode}): ${error.message}; cause ${cause?.code||cause?.name||'none'}: ${cause?.message||''}\nRequests: ${JSON.stringify(requests)}\nServer output:\n${logs.slice(-12000)}`,{cause:error});}
   }
   async function start(){
-    generation++;
+    generation++;transport=createFixtureTransport(base);
     const env={...process.env};for(const key of Object.keys(env))if(key.startsWith('VANTA_'))delete env[key];
     Object.assign(env,{VANTA_HOME:editable,VANTA_SOURCE_ROOT:source,VANTA_PUBLIC_ROOT:path.join(trusted,'public'),VANTA_NODE_BINARY:nodeBinary,VANTA_BUILD_ID:buildId,VANTA_RUNNING_EXE:packaged?path.join(editable,'Vanta Unified.exe'):'',VANTA_TRUSTED_BUILD_ROOT:trusted,VANTA_RUNTIME_PACK:pack,VANTA_RUNTIME_SHA256:packHash,PORT:String(port),OPEN_BROWSER:'0',OPENAI_API_KEY:'',OLLAMA_BASE:'http://127.0.0.1:1'});
     app=spawn(process.execPath,[path.join(trusted,'server.mjs')],{cwd:editable,windowsHide:true,env,stdio:['ignore','pipe','pipe','ipc']});
