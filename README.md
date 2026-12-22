@@ -149,6 +149,8 @@ Web search, page reading and static site capture share a DNS-pinned HTTP client.
 
 ## Optional CAPTCHA research
 
+See [Testing the CAPTCHA research lab](docs/CAPTCHA-TESTING.md) for the manual workflow, pass criteria, and isolated regression checks.
+
 Open **Settings → CAPTCHA research → Open research lab**. The uploaded project is integrated as an optional research tool with its original Python sources, provenance and restricted license retained in `third-party/ai-captcha-research/`. The EXE uses bundled Playwright rather than requiring a separate Python/Firefox installation. The original license permits research, education or authorized security testing and prohibits commercial use.
 
 Choose local Ollama vision, OpenAI or Google Gemini. OpenAI reuses the existing encrypted fallback key and requires cloud fallback enabled. Google keys are encrypted with Windows DPAPI. Local mode has no automatic cloud fallback. Only challenge screenshots or the audio sample selected in the lab are sent to the selected provider. Original code is retained for reference; its accessibility-role prompts and false-success check are not used.

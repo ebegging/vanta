@@ -6,10 +6,10 @@ import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
-import {mkdtemp,cp,mkdir,readFile,writeFile,rm,readdir,lstat} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,rm,readdir,lstat} from 'node:fs/promises';
+import {collectSelfUpdateSources} from '../tools/self-update-sources.mjs';
 
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const files=['server.mjs','tools/captcha-research.mjs','tools/browser-worker.mjs','public/index.html','public/app.js','public/teams.js','public/styles.css','public/favicon.svg','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'];
 const LOCAL_MODEL='qwen3.8:27b',OPENAI_MODEL='gpt-6.1-sol';
 const PNG='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+q8AAAAASUVORK5CYII=';
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -43,7 +43,9 @@ for await(const line of lines){
 // Provider requests stay on loopback and the worker is a deterministic child.
 async function fixture({mode='verified',localError=false,localText='{"text":"abc"}',modelDelay=false,envKey=true,googleEnv=false,vision=true,cloudError=false,finalSaveDelay=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-captcha-test-'));
-  for(const file of files){const target=path.join(dir,file);await mkdir(path.dirname(target),{recursive:true});await cp(path.join(sourceRoot,file),target);}
+  // Use the bundle's source policy so new server imports are included while
+  // user data, credentials, projects, runtimes and caches remain excluded.
+  await collectSelfUpdateSources(sourceRoot,{copyTo:dir});
   if(finalSaveDelay){
     // Delay only the isolated copy's terminal JSON write. This recreates slow
     // persistence deterministically without adding a production test switch.
@@ -92,7 +94,9 @@ async function fixture({mode='verified',localError=false,localText='{"text":"abc
   });
   await Promise.all([local,cloud].map(server=>new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))));
   const port=await freePort(),base=`http://127.0.0.1:${port}`;let app,logs='';
-  const env={...process.env,OPENAI_API_KEY:envKey?'vanta-test-key':'',GOOGLE_API_KEY:googleEnv?'vanta-gemini-test-key':'',GEMINI_API_KEY:'',VANTA_HOME:dir,VANTA_SOURCE_ROOT:dir,VANTA_PUBLIC_ROOT:path.join(dir,'public'),VANTA_NODE_BINARY:process.execPath,PORT:String(port),OPEN_BROWSER:'0',OLLAMA_BASE:`http://127.0.0.1:${local.address().port}`,VANTA_OPENAI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1`,VANTA_GEMINI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1beta`,VANTA_CAPTCHA_FIXTURE_MODE:mode};
+  const env={...process.env};
+  for(const key of Object.keys(env))if(key.startsWith('VANTA_')||/API_KEY|TOKEN|PASSWORD|SECRET/.test(key))delete env[key];
+  Object.assign(env,{OPENAI_API_KEY:envKey?'vanta-test-key':'',GOOGLE_API_KEY:googleEnv?'vanta-gemini-test-key':'',GEMINI_API_KEY:'',VANTA_HOME:dir,VANTA_SOURCE_ROOT:dir,VANTA_PUBLIC_ROOT:path.join(dir,'public'),VANTA_NODE_BINARY:process.execPath,PORT:String(port),OPEN_BROWSER:'0',OLLAMA_BASE:`http://127.0.0.1:${local.address().port}`,VANTA_OPENAI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1`,VANTA_GEMINI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1beta`,VANTA_CAPTCHA_FIXTURE_MODE:mode});
   async function api(route,method='GET',body,headers={}){const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});const raw=await response.arrayBuffer(),bytes=Buffer.from(raw),text=bytes.toString('utf8');let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text,bytes,headers:response.headers};}
   async function start(){app=spawn(process.execPath,[path.join(dir,'server.mjs')],{cwd:dir,env,windowsHide:true,stdio:['ignore','pipe','pipe']});app.stdout.on('data',chunk=>logs+=chunk);app.stderr.on('data',chunk=>logs+=chunk);await until(async()=>{if(app.exitCode!==null)throw Error(logs);try{return (await api('/api/instance')).status===200;}catch{return false;}},'Fixture did not start: '+logs);}
   async function stop(){
