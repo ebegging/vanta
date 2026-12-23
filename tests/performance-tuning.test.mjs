@@ -144,9 +144,20 @@ test('automatic tuning preserves the single local inference slot',async t=>{
 });
 
 test('Auto context retains actual tool screenshot evidence and stops before overflowing its image budget',{skip:process.platform!=='win32'?'Synthetic Windows worker contract required':false},async t=>{
- const f=await fixture(t,{plan:({toolResults})=>toolResults.length<6?tool('desktop_snapshot'):null});
+ // Tool schemas and system guidance also consume context, so the number of
+ // screenshots that fit is not a fixed six. Drive beyond the image ceiling
+ // and verify the actual boundary and retained evidence instead.
+ const requestedSnapshots=20,f=await fixture(t,{plan:({toolResults})=>toolResults.length<requestedSnapshots?tool('desktop_snapshot'):null});
  const result=await f.chat('Inspect the synthetic test screenshots and summarize what is visible.',{agent:true,computer:true,systemInstructions:'Use a single agent for this request.',expectCompleted:false});
- assert.equal(result.done.complete,false);assert.equal(result.done.message.errorCode,'MODEL_CONTEXT_BUDGET');assert.equal(result.done.message.actions.filter(action=>action.tool==='desktop_snapshot'&&action.success).length,6);assert.equal(f.calls.length,6);
- const contexts=f.calls.map(c=>c.options.num_ctx);assert.ok(contexts.every(context=>context<=32768));assert.ok(f.calls.at(-1).messages.reduce((n,m)=>n+(m.images?.length||0),0)>=5,'Fitting requests must really carry the prior image arrays.');
- const checkpoint=JSON.parse(await readFile(path.join(f.root,result.done.message.workProgress.checkpointPath),'utf8'));assert.equal(checkpoint.messages.reduce((count,message)=>count+(message.images?.length||0),0),6,'No screenshot evidence may disappear when the next inference is stopped.');
+ assert.equal(result.done.complete,false);assert.equal(result.done.message.errorCode,'MODEL_CONTEXT_BUDGET');
+ const snapshots=result.done.message.actions.filter(action=>action.tool==='desktop_snapshot'&&action.success);assert.ok(snapshots.length>1&&snapshots.length<requestedSnapshots,'The test must reach the context boundary after accumulating real synthetic screenshots.');assert.equal(f.calls.length,snapshots.length,'Do not dispatch another model request after its protected image evidence exceeds the budget.');
+ const checkpoint=JSON.parse(await readFile(path.join(f.root,result.done.message.workProgress.checkpointPath),'utf8')),images=messages=>messages.flatMap(message=>message.images||[]),savedImages=images(checkpoint.messages);
+ const expectedImage='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfK8AAAAASUVORK5CYII=';
+ assert.deepEqual(savedImages,Array(snapshots.length).fill(expectedImage),'Every completed screenshot must retain the exact synthetic worker PNG, not a placeholder, path or summary.');
+ const estimatedInput=request=>Math.ceil((request.messages.reduce((sum,message)=>sum+JSON.stringify({...message,images:undefined}).length,0)+JSON.stringify(request.tools||[]).length+JSON.stringify(request.format||'').length)/3)+images(request.messages).length*2048;
+ for(const [index,call] of f.calls.entries()){
+  assert.ok(TIERS.includes(call.options.num_ctx)&&call.options.num_ctx<=32768);assert.deepEqual(images(call.messages),savedImages.slice(0,index),'Each fitting request must carry all prior screenshot image arrays.');
+  assert.ok(estimatedInput(call)+4096<=call.options.num_ctx,'Dispatched input and reserved generation must fit the allocated context.');
+ }
+ assert.ok(estimatedInput(checkpoint)+4096>32768,'The saved request must actually exceed the automatic ceiling, not stop at an arbitrary screenshot count.');
 });

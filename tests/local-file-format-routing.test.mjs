@@ -79,6 +79,40 @@ test('folder-aware opening preserves actual listing failure, cancellation and se
  assert.equal(f.readCalls(),0);assert.equal(f.mutationCalls(),0);
 });
 
+test('inspection accepts exact original folders and returns a truthful navigable inventory',async t=>{
+ const f=await fixture(t,{pythonCommand:()=>assert.fail('Inspecting a directory must not launch an archive helper')}),folder=(await f.registry.select([f.originals])).items[0];
+ await mkdir(path.join(f.originals,'src'));await mkdir(path.join(f.originals,'empty.apk'));await writeFile(path.join(f.originals,'src','main.js'),'export const actual = 3;\n');await writeFile(path.join(f.originals,'.env'),'FIXTURE_SECRET=unchanged');
+ const definition=LOCAL_MODEL_EDIT_TOOLS.find(tool=>tool.function.name==='local_file_inspect');assert.match(definition.function.description,/file or folder/);assert.match(definition.function.description,/content=null/);
+ for(const file of ['', '.', path.basename(f.originals)]){
+  const result=await f.execute('local_file_inspect',{id:folder.id,file},[folder.id],{readOnly:true,run:false});
+  assert.equal(result.success,true,JSON.stringify(result));assert.equal(result.resultType,'directory_inventory');assert.equal(result.executedTool,'local_file_list');assert.equal(result.actualKind,'folder');assert.equal(result.path,f.originals);assert.equal(result.file,'');assert.equal(result.read,false);assert.equal(result.content,null);assert.equal(result.contentAvailable,false);assert.equal(result.metadataOnly,true);assert.equal(result.inventoryOnly,true);assert.equal(result.written,false);assert.equal(result.patched,false);assert.equal(result.code,undefined);assert.equal(result.sha256,undefined);
+  assert.deepEqual(result.entries,[{name:'empty.apk',path:'empty.apk',kind:'folder'},{name:'src',path:'src',kind:'folder'}]);
+  const receipt=f.controller.action('local_file_inspect',{id:folder.id,file},result);assert.equal(receipt.success,true);assert.equal(receipt.resultType,'directory_inventory');assert.equal(receipt.executedTool,'local_file_list');assert.equal(receipt.read,false);assert.equal(receipt.contentAvailable,false);assert.equal(receipt.content,undefined);assert.deepEqual(receipt.entries,result.entries);assert.match(receipt.message,/No file contents were read/);
+ }
+ const nested=await f.execute('local_file_inspect',{id:folder.id,file:'src/'},[folder.id]);assert.equal(nested.path,path.join(f.originals,'src'));assert.deepEqual(nested.entries,[{name:'main.js',path:'src/main.js',kind:'file'}]);
+ const empty=await f.execute('local_file_inspect',{id:folder.id,file:'empty.apk'},[folder.id]);assert.equal(empty.resultType,'directory_inventory');assert.deepEqual(empty.entries,[]);assert.equal(f.readCalls(),0);assert.equal(f.mutationCalls(),0);
+ const child=await f.execute('local_file_open',{id:folder.id,file:nested.entries[0].path},[folder.id]);assert.equal(child.content,'export const actual = 3;\n');assert.equal(child.resultType,'text');assert.equal(await readFile(path.join(f.originals,'.env'),'utf8'),'FIXTURE_SECRET=unchanged');
+});
+
+test('folder inspection preserves list failures, cancellation and original-selection boundaries',async t=>{
+ const f=await fixture(t),folder=(await f.registry.select([f.originals])).items[0],originalFiles=f.registry.files;
+ f.registry.files=async()=>({success:false,status:'needs_context',code:'FIXTURE_LIST_UNAVAILABLE',message:'Listing unavailable',path:f.originals,relative:'',selectionId:folder.id,entries:[]});
+ const failed=await f.execute('local_file_inspect',{id:folder.id},[folder.id]);assert.equal(failed.success,false);assert.equal(failed.code,'FIXTURE_LIST_UNAVAILABLE');assert.equal(failed.read,false);assert.equal(failed.content,null);assert.equal(failed.contentAvailable,false);assert.equal(f.controller.action('local_file_inspect',{id:folder.id},failed).success,false);
+ f.registry.files=originalFiles;const before=new AbortController();before.abort();await assert.rejects(f.execute('local_file_inspect',{id:folder.id},[folder.id],{signal:before.signal}),{name:'AbortError'});
+ const during=new AbortController();f.registry.files=async(...args)=>{const result=await originalFiles(...args);during.abort();return result;};await assert.rejects(f.execute('local_file_inspect',{id:folder.id},[folder.id],{signal:during.signal}),{name:'AbortError'});f.registry.files=originalFiles;
+ await assert.rejects(f.execute('local_file_inspect',{id:folder.id},[]),error=>error.status===403);
+ for(const file of ['../outside',f.originals])await assert.rejects(f.execute('local_file_inspect',{id:folder.id,file},[folder.id]),/relative path|selected original/);
+ const outside=path.join(f.root,'outside');await mkdir(outside);await symlink(outside,path.join(f.originals,'outside-link'),process.platform==='win32'?'junction':'dir');await assert.rejects(f.execute('local_file_inspect',{id:folder.id,file:'outside-link'},[folder.id]),/link leaves|selected original/);
+ assert.equal(f.readCalls(),0);assert.equal(f.mutationCalls(),0);
+});
+
+test('folder inspection rejects a same-kind replacement during inventory collection',async t=>{
+ const f=await fixture(t),folder=(await f.registry.select([f.originals])).items[0],target=path.join(f.originals,'src');await mkdir(target);await writeFile(path.join(target,'old.txt'),'Original content');
+ const originalFiles=f.registry.files;f.registry.files=async(...args)=>{await rename(target,path.join(f.originals,'moved-src'));await mkdir(target);await writeFile(path.join(target,'new.txt'),'External replacement');return await originalFiles(...args);};
+ await assert.rejects(f.execute('local_file_inspect',{id:folder.id,file:'src'},[folder.id]),error=>error.code==='LOCAL_INSPECTION_CHANGED'&&error.status===409);
+ assert.equal(await readFile(path.join(f.originals,'moved-src','old.txt'),'utf8'),'Original content');assert.equal(await readFile(path.join(target,'new.txt'),'utf8'),'External replacement');assert.equal(f.readCalls(),0);assert.equal(f.mutationCalls(),0);
+});
+
 test('read tools correct a wrong selected-file ID only to the exact unique attached folder target',async t=>{
  const f=await fixture(t),marker=path.join(f.originals,'notes.txt'),src=path.join(f.originals,'src');await writeFile(marker,'Original selected file.');await mkdir(src);await writeFile(path.join(src,'main.js'),'export const answer = 42;\n');
  const [file,folder]=(await f.registry.select([marker,f.originals])).items,ids=[file.id,folder.id];
@@ -300,7 +334,7 @@ test('missing guessed files return exact nearest inventory without substituting 
 test('file and folder tool mismatches identify the real kind and provide an exact valid next tool',async t=>{
  const f=await fixture(t);await writeFile(path.join(f.originals,'source.txt'),'original');await mkdir(path.join(f.originals,'nested'));const folder=(await f.registry.select([f.originals])).items[0];
  const listed=await f.execute('local_file_list',{id:folder.id,file:'source.txt'},[folder.id]);assert.equal(listed.success,false);assert.equal(listed.code,'LOCAL_FILE_KIND_MISMATCH');assert.equal(listed.actualKind,'file');assert.equal(listed.expectedKind,'folder');assert.deepEqual(listed.nextTool,{name:'local_file_inspect',arguments:{id:folder.id,file:'source.txt'}});assert.equal((await f.execute(listed.nextTool.name,listed.nextTool.arguments,[folder.id])).textCompatible,true);
- for(const tool of ['local_file_inspect','local_file_archive_list','local_file_read','local_file_write','local_file_patch']){
+ for(const tool of ['local_file_archive_list','local_file_read','local_file_write','local_file_patch']){
   const result=await f.execute(tool,{id:folder.id,file:'nested',content:'wrong',expectedSha256:null,search:'x',replacement:'y'},[folder.id]);assert.equal(result.success,false);assert.equal(result.code,'LOCAL_FILE_KIND_MISMATCH');assert.equal(result.actualKind,'folder');assert.equal(result.expectedKind,'file');assert.equal(result.written,false);assert.deepEqual(result.nextTool,{name:'local_file_list',arguments:{id:folder.id,file:'nested'}});assert.deepEqual((await f.execute(result.nextTool.name,result.nextTool.arguments,[folder.id])).entries,[]);
  }
  assert.equal(await readFile(path.join(f.originals,'source.txt'),'utf8'),'original');assert.equal(f.readCalls(),0);assert.equal(f.mutationCalls(),0);

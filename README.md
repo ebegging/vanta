@@ -127,6 +127,10 @@ Ollama remains a separate local service at `127.0.0.1:11434`. Your installed mod
 
 Automatic context starts at 4K for plain chat and 16K for tool-enabled requests, growing for the actual messages, tool definitions and images. It respects the model's reported text-context limit, including smaller and nonstandard limits. Context metadata is cached by model and digest; unavailable metadata is shown as unknown rather than verified. Memory-fit estimates are estimates, and a request estimated to exceed the model limit is recorded as such. Cloud models and the dedicated Strata runtime keep their provider-managed resources.
 
+When a long local task exceeds its input budget, Vanta saves the full request in a private checkpoint before compacting successful inspection results. Already archived results can also shed repeated explanatory text and duplicate arguments while retaining their original checkpoint references, hashes, metadata, and paired tool calls. Goals, failed actions, and completed changes remain in context. An archived receipt is not source content or proof of task completion. If the remaining evidence still cannot fit, Vanta reports that limit instead of sending an oversized request or silently losing required context.
+
+Selected-original inspection also accepts folders: `local_file_inspect` and `local_file_open` return an identity-checked inventory of immediate children with exact relative paths. Inventory results explicitly contain no file contents and do not claim any edits. Vanta can then open a returned child path; strict text writes and archive operations still require an appropriate file.
+
 ### Measured model performance
 
 Automatic mode uses a model-specific measurement from `data/model-tuning.json` only when both the hardware fingerprint and current model digest match. For unmeasured local models, Vanta leaves CPU threads, GPU placement and prompt batch to Ollama's runtime defaults. It does not reuse another model's CPU tuning or run benchmarks on each switch. The dashboard distinguishes measured settings, estimates and provider-managed resources. Manual mode remains available for explicit overrides.

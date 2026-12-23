@@ -106,6 +106,33 @@ function recoveryRequest(owner){
   value.messages.push({role:'assistant',tool_calls:[{id:'read-once',function:{name:'site_read',arguments:{project:'fixture',file:'source.txt'}}}]},{role:'tool',tool_name:'site_read',tool_call_id:'read-once',content:JSON.stringify({project:'fixture',file:'source.txt',content:'Unique archived source. '.repeat(3500)})});
   return value;
 }
+test('later context recovery shrinks existing archive receipts and resumes without losing their original evidence references',async()=>{
+  const owner={},f=fixture({respond:()=>finalParts()}),value=request('Continue editing the selected original project; preserve completed writes.',automatic({autoContextLimit:8192,contextLimit:8192}));
+  value._preferenceTarget=owner;
+  value.messages.unshift({role:'system',content:'Keep original files and use exact inspected paths.'});
+  const originalReceipts=[];
+  for(let index=0;index<14;index++){
+    const file='nested-project/'+('long-folder-'.repeat(9))+'/file-'+index+'.js',args={id:'fixture-selection',file};
+    const pair=[{role:'assistant',tool_calls:[{id:'read-'+index,function:{name:'local_file_read',arguments:args}}]},{role:'tool',tool_name:'local_file_read',tool_call_id:'read-'+index,content:JSON.stringify({success:true,file,path:'/fixture/'+file,selectionId:args.id,complete:true,content:'Saved source evidence. '.repeat(250)})}];
+    const first=compactLocalWorkMessages(pair,{maxChars:2100,archiveReference:'data/model-checkpoints/first-'+index+'.json',retainLatestReads:0});
+    assert.equal(first.resolved,true);assert.equal(first.diagnostics.archivedReads,1);
+    originalReceipts.push(JSON.parse(first.messages[1].content));value.messages.push(...first.messages);
+  }
+  const mutation=[{role:'assistant',tool_calls:[{id:'written',function:{name:'local_file_write',arguments:{id:'fixture-selection',file:'done.js',content:'Completed edit.'}}}]},{role:'tool',tool_name:'local_file_write',tool_call_id:'written',content:JSON.stringify({success:true,written:true,path:'/fixture/done.js',sha256:'b'.repeat(64)})}];
+  value.messages.push(...mutation);
+  assert.throws(()=>f.prepareLocalPerformance(value,{}),error=>error.code==='MODEL_CONTEXT_BUDGET');
+  const result=await f.chatTurn(value,new AbortController().signal);
+  assert.equal(result.completed,true);assert.equal(f.observed.checkpoints.length,1);assert.equal(f.observed.requests.length,1);
+  const sent=f.observed.snapshots[0].messages;
+  for(let index=0;index<14;index++){
+    const receipt=JSON.parse(sent.find(message=>message.tool_call_id==='read-'+index).content),original=originalReceipts[index];
+    for(const key of ['archiveReference','resultSha256','argumentsSha256'])assert.equal(receipt[key],original[key]);
+    assert.equal(receipt.archivedLocalInspection,true);assert.equal(receipt.content,undefined);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.find(message=>message.tool_call_id==='written'))),mutation[1]);
+  assert.ok(sent.some(message=>message.role==='user'&&message.content===value.messages.find(message=>message.role==='user').content));
+  assert.ok(sent.some(message=>message.role==='system'&&message.content==='Keep original files and use exact inspected paths.'));
+});
 const prefix='Already generated answer text. '.repeat(500),provisional={id:'never-executed',function:{name:'site_write',arguments:{project:'fixture',file:'must-not-exist.txt',content:'Never execute this provisional call.'}}};
 const lengthParts=(content=prefix)=>[{message:{content,thinking:'Preserved initial reasoning.',tool_calls:[provisional]},done:false},{done:true,done_reason:'length',prompt_eval_count:100,eval_count:10,eval_duration:1000000000,total_duration:1000000000}];
 const finalParts=()=>[{message:{content:'The remaining answer.',thinking:'Final reasoning.'},done:true,prompt_eval_count:20,eval_count:4,eval_duration:500000000,total_duration:500000000}];

@@ -543,6 +543,62 @@ test('archiving may explicitly include the latest read but cannot discard protec
   const cannotFit=compactLocalWorkMessages(protectedData,{maxChars:3000,archiveReference:'archive.json',retainLatestReads:0});assert.equal(cannotFit.resolved,false);assert.equal(cannotFit.reason,'protected_context_exceeds_budget');assert.equal(cannotFit.messages,protectedData);
 });
 
+test('recompacting archived inspections preserves original pointers, arguments, targets and protected evidence across passes',()=>{
+  const source=[...goals,...Array.from({length:4},(_,index)=>readBlock(`read-${index}`,`src/source-${index}.js`,`unique source ${index} `.repeat(1500))).flat()];
+  const first=compactLocalWorkMessages(source,{maxChars:8000,archiveReference:'local-checkpoint/original.json',retainLatestReads:0});
+  assert.equal(first.resolved,true);assert.equal(first.diagnostics.archivedReads,4);
+  const protectedEvidence=[...block('write','site_patch',{file:'src/change.js',search:'old',replace:'new'},{success:true,written:true}),...block('failed','site_read',{file:'missing.js'},{success:false,error:'Exact failure evidence'}),{role:'assistant',content:'The mutation still requires verification.'},{role:'user',content:'Preserve the existing entry points.'}];
+  const messages=[...first.messages,...protectedEvidence],before=compactLocalWorkMessages(messages).diagnostics.charactersBefore,maxChars=before-100;
+  const second=compactLocalWorkMessages(messages,{maxChars,archiveReference:'local-checkpoint/receipt-only.json',retainLatestReads:0});
+  assert.equal(second.resolved,true);assert.ok(second.diagnostics.compactedArchiveReceipts>0);assert.equal(second.diagnostics.archivedReads,0);assert.ok(second.diagnostics.charactersAfter<=maxChars);
+  const originalReceipts=new Map(toolResults(first.messages).map(message=>[message.tool_call_id,JSON.parse(message.content)]));
+  for(const message of toolResults(second.messages)){
+    const prior=originalReceipts.get(message.tool_call_id);if(!prior)continue;const receipt=JSON.parse(message.content);
+    for(const key of ['archiveReference','originalMessageIndex','resultSha256','argumentsSha256','originalCharacters','tool','metadata'])assert.deepEqual(receipt[key],prior[key]);
+    assert.equal(hash(source[receipt.originalMessageIndex].content),receipt.resultSha256);
+    assert.deepEqual(second.messages.find(item=>item.tool_calls?.some(call=>call.id===message.tool_call_id)),first.messages.find(item=>item.tool_calls?.some(call=>call.id===message.tool_call_id)));
+    assert.match(receipt.message,/not (?:contain or verify|verified here)/);
+  }
+  assert.deepEqual(second.messages.slice(0,goals.length),goals);assert.deepEqual(second.messages.slice(-protectedEvidence.length),protectedEvidence);assertPairs(second.messages);
+  const third=compactLocalWorkMessages(second.messages,{maxChars,archiveReference:'local-checkpoint/third.json',retainLatestReads:0});
+  assert.equal(third.resolved,true);assert.equal(third.changed,false);assert.equal(third.diagnostics.compactedArchiveReceipts,0);assert.deepEqual(third.messages,second.messages);
+});
+
+test('legacy archived receipts shrink without inventing an original index or repointing their hash',()=>{
+  const first=compactLocalWorkMessages([...goals,...readBlock('old','src/old.js','original '.repeat(1500))],{maxChars:3000,archiveReference:'local-checkpoint/legacy.json',retainLatestReads:0});
+  const messages=structuredClone(first.messages),message=toolResults(messages)[0],legacy=JSON.parse(message.content);delete legacy.originalMessageIndex;message.content=JSON.stringify(legacy);
+  const compact=compactLocalWorkMessages(messages,{maxChars:compactLocalWorkMessages(messages).diagnostics.charactersBefore-100,archiveReference:'local-checkpoint/new.json'});
+  assert.equal(compact.resolved,true);assert.equal(compact.diagnostics.compactedArchiveReceipts,1);
+  const receipt=JSON.parse(toolResults(compact.messages)[0].content);assert.equal(Object.hasOwn(receipt,'originalMessageIndex'),false);assert.equal(receipt.archiveReference,legacy.archiveReference);assert.equal(receipt.resultSha256,legacy.resultSha256);assert.equal(receipt.argumentsSha256,legacy.argumentsSha256);assert.deepEqual(receipt.metadata,legacy.metadata);assert.equal(receipt.arguments,undefined);assertPairs(compact.messages);
+});
+
+test('an expanded identical-result alias archives the original result index rather than its wrapper index',()=>{
+  const messages=[...goals,...readBlock('original','src/a.js','source evidence '.repeat(1500))],original=messages[3].content;
+  messages.push(...block('alias','site_read',{project:'fixture',file:'src/a.js'},{unchanged:true,identicalResultReference:{tool:'site_read',messageIndex:3,toolCallId:'original',sha256:hash(original)}}));
+  const compact=compactLocalWorkMessages(messages,{maxChars:3000,archiveReference:'local-checkpoint/source.json',retainLatestReads:0});
+  assert.equal(compact.resolved,true);assert.equal(compact.diagnostics.referencesExpanded,1);assert.equal(compact.diagnostics.archivedReads,1);
+  const receipt=JSON.parse(toolResults(compact.messages)[0].content);assert.equal(receipt.originalMessageIndex,3);assert.equal(receipt.resultSha256,hash(messages[receipt.originalMessageIndex].content));assert.equal(receipt.archiveReference,'local-checkpoint/source.json');assert.equal(toolResults(compact.messages)[0].tool_call_id,'alias');assertPairs(compact.messages);
+});
+
+test('archive recompaction cannot hide failure fields, mutation evidence, images or untrusted target hashes',()=>{
+  const first=compactLocalWorkMessages([...goals,...readBlock('read','src/a.js','source '.repeat(1500))],{maxChars:3000,archiveReference:'local-checkpoint/original.json',retainLatestReads:0});
+  const variants=[
+    (receipt)=>{receipt.argumentsSha256='0'.repeat(64);},
+    (receipt)=>{receipt.resultSha256='invalid';},
+    (receipt)=>{receipt.arguments.file='src/different.js';},
+    (receipt)=>{receipt.originalMessageIndex=-1;},
+    (receipt)=>{receipt.error='Failure evidence must remain visible';receipt.success=false;},
+    (receipt)=>{receipt.additionalEvidence='Unique provenance';},
+    (receipt,message,call)=>{receipt.tool='site_write';message.tool_name='site_write';call.function.name='site_write';},
+    (receipt,message)=>{message.images=['protected image'];}
+  ];
+  for(const mutate of variants){
+    const messages=structuredClone(first.messages),message=toolResults(messages)[0],receipt=JSON.parse(message.content),call=messages.find(item=>item.tool_calls)?.tool_calls[0];mutate(receipt,message,call);message.content=JSON.stringify(receipt);
+    const maxChars=compactLocalWorkMessages(messages).diagnostics.charactersBefore-1,compact=compactLocalWorkMessages(messages,{maxChars,archiveReference:'local-checkpoint/new.json',retainLatestReads:0});
+    assert.equal(compact.resolved,false);assert.equal(compact.changed,false);assert.equal(compact.diagnostics.compactedArchiveReceipts,0);assert.equal(compact.messages,messages);
+  }
+});
+
 test('compaction diagnostics reveal counts and sizes, never source, query, file paths or archive location',()=>{
   const messages=[...goals,...readBlock('a','private-name.js','private source '.repeat(2000))];
   const compact=compactLocalWorkMessages(messages,{maxChars:3000,archiveReference:'private-archive.json',retainLatestReads:0});assert.equal(compact.resolved,true);assert.doesNotMatch(JSON.stringify(compact.diagnostics),/private|source|archive.json/);assert.ok(JSON.stringify(compact.diagnostics).length<600);
