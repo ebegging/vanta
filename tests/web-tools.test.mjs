@@ -102,8 +102,8 @@ test('real HTTP errors, oversized pages, and cancellation remain visible instead
 
 test('normal chat runs both web tools through the fixed lookup and saves successful web use with source evidence',async t=>{
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-web-chat-'));
-  const files=['server.mjs','public/index.html','public/app.js','public/styles.css','public/teams.js','public/favicon.svg','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'];
-  for(const file of files){const target=path.join(dir,file);await mkdir(path.dirname(target),{recursive:true});await cp(path.join(root,file),target);}
+  const files=['server.mjs','package.json','tools','public'];
+  for(const file of files){const target=path.join(dir,file);await mkdir(path.dirname(target),{recursive:true});await cp(path.join(root,file),target,{recursive:true});}
   const web=http.createServer((req,res)=>{
     if(req.headers.host==='www.bing.com'){res.setHeader('Content-Type','application/xml');return res.end('<rss><channel><item><title>Current fixture documentation</title><link>https://page.example.com/article</link><description>Actual returned search evidence</description></item></channel></rss>');}
     res.setHeader('Content-Type','text/html');res.end('<title>Real tool page fixture</title><main>Actual returned page evidence</main>');

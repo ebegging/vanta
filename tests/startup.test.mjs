@@ -13,7 +13,7 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function freePort(){const socket=net.createServer();await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));return port;}
 async function fixture(t){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-startup-')),children=[];
-  for(const file of ['server.mjs','public/index.html','public/app.js','public/styles.css','public/teams.js','public/favicon.svg','tools/browser-worker.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs']){const dest=path.join(dir,file);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,file),dest);}
+  for(const file of ['server.mjs','package.json','tools','public']){const dest=path.join(dir,file);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,file),dest,{recursive:true});}
   const instanceFile=path.join(dir,'.vanta-runtime','instance.json');
   async function stop(child,signal='SIGTERM'){if(child.process.exitCode!==null||child.process.signalCode!==null)return;if(signal==='SIGTERM'&&child.process.connected)child.process.send({type:'vanta-shutdown'});else child.process.kill(signal);await Promise.race([child.exited,wait(3000)]);}
   t.after(async()=>{await Promise.all(children.map(child=>stop(child)));await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});

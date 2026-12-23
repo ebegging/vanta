@@ -105,11 +105,17 @@ try{
   await writeInstanceRecord();
 }catch(error){console.error('Vanta could not start:',error.message);server.close(()=>{});instanceLock?.close(()=>{});cleanupInstanceRecord();process.exit(1);}
 const ollamaBase = process.env.OLLAMA_BASE || 'http://127.0.0.1:11434';
+const {createModelDefault,isLocalDefaultCandidate}=await import('./tools/model-default.mjs');
+const modelDefault=await createModelDefault({home:root,listModels:()=>ollamaGet('/api/tags'),showModel:async model=>{
+  const response=await fetch(`${ollamaBase}/api/show`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model}),signal:AbortSignal.timeout(3500)});
+  if(!response.ok)throw Error(`Ollama returned ${response.status}`);
+  return response.json();
+},onWarning:message=>console.error(message)});
 const ATOMIC_DEEPSEEK_MODEL = 'hf.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF:IQ1_M';
 const preferredModels = ['vanta-open:14b', 'huihui_ai/qwen3.5-abliterated:9b', 'huihui_ai/qwen3-abliterated:14b', 'huihui_ai/Qwen3.8-abliterated:27b-q4_K_M', 'vanta-action:14b', 'qwen3:14b', 'qwen3.8:27b', 'gemma4:12b-it-q4_K_M', 'qwen3:8b', 'qwen3.5:4b', 'qwen2.5:72b', 'llama3.3:70b', ATOMIC_DEEPSEEK_MODEL, 'deepseek-v4.1-flash:1017-cloud'];
 function isOllamaCloudModel(model){return /(?:^|[-:])cloud$/i.test(String(model||''));}
 function isAtomicDeepSeekModel(model){return String(model||'').toLowerCase()===ATOMIC_DEEPSEEK_MODEL.toLowerCase();}
-function supportsThinkingOption(model){return /^(qwen3|gemma4|deepseek|vanta-open|vanta-action|huihui_ai\/qwen3)/i.test(model)||isAtomicDeepSeekModel(model);}
+function supportsThinkingOption(model){return /^(qwen[34]|gemma4|deepseek|vanta-open|vanta-action|huihui_ai\/qwen3)/i.test(model)||isAtomicDeepSeekModel(model);}
 const RESPONSE_STYLE = 'Answer the user’s actual question directly. Omit generic legal or ethical preambles and closings unless requested or necessary to explain a concrete, relevant constraint. State specific limitations briefly in context; avoid stock caveats and do not repeat boilerplate from earlier replies.';
 const WEB_EVIDENCE_RULE = 'A failed or blocked web request provides no live page evidence. Report the actual tool error; do not diagnose a machine configuration problem without supporting inspection. Fixture tests establish behavior for those fixtures only, not compatibility with a live website. Verify the actual returned page, exact product/variant and required markup before claiming live parsing works or marking a URL verified. An access-challenge page, even with HTTP 200, is not product or stock evidence.';
 const TEST_REPAIR_GUIDANCE = 'Treat failing tests as evidence: inspect the cause and fix the implementation. Do not weaken, delete, or skip assertions merely to make a run pass. Change a test only when its expected behavior is demonstrably wrong or requirements have changed, and explain that correction. Report actual test failures and exit codes.';
@@ -3755,9 +3761,14 @@ async function bodyJson(req,limitBytes=1024*1024) {
 }
 
 function defaultModel(models) {
-  const local=models.filter(model=>!isOllamaCloudModel(model.name)&&model.provider!=='strata');
-  return preferredModels.map(name => local.find(model => model.name.toLowerCase() === name.toLowerCase())?.name).find(Boolean)
+  const local=models.filter(isLocalDefaultCandidate);
+  return modelDefault.select(models) || preferredModels.map(name => local.find(model => model.name.toLowerCase() === name.toLowerCase())?.name).find(Boolean)
     || local[0]?.name || 'qwen3:14b';
+}
+
+async function modelDefaultState() {
+  const inventory=await ollamaGet('/api/tags').then(value=>({online:true,models:value.models||[]})).catch(()=>({online:false,models:[]}));
+  return {configuredDefaultModel:modelDefault.configuredModel,preferredModel:defaultModel(inventory.models),online:inventory.online};
 }
 
 async function ollamaGet(endpoint) {
@@ -3803,6 +3814,7 @@ async function status(res) {
       online: tagsResult.status === 'fulfilled',
       models,
       loaded,
+      configuredDefaultModel: modelDefault.configuredModel,
       preferredModel: defaultModel(models)
     },
     gpu: gpu.status === 'fulfilled' ? gpu.value : null,
@@ -5575,6 +5587,7 @@ TEAM_SOURCE_FILES.push('tools/local-file-inspector.mjs','tools/local-archive-inv
 TEAM_SOURCE_FILES.push('tools/project-types.mjs');
 TEAM_SOURCE_FILES.push('tools/noca-client.mjs','tools/noca-tools.mjs','public/noca.js');
 TEAM_SOURCE_FILES.push('tools/local-provider.mjs','tools/local-integrations.mjs','tools/coding-harness.mjs','tools/coding-artifacts.mjs','tools/knowledge-services.mjs','tools/lmstudio-runtime.mjs','tools/bionic-agent.mjs','tools/ollama-compatible-bridge.mjs','public/integrations.js','public/integrations.css');
+TEAM_SOURCE_FILES.push('tools/model-default.mjs');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -7002,6 +7015,8 @@ server.on('request',async (req, res) => {
       res.writeHead(200,{'Content-Type':computerShotMatch[2].toLowerCase()==='jpg'?'image/jpeg':'image/png','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Length':bytes.length});res.end(bytes);return;
     }
     if (req.method === 'GET' && pathname === '/api/status') return await status(res);
+    if (req.method === 'GET' && pathname === '/api/models/default') return json(res,200,await modelDefaultState());
+    if (req.method === 'POST' && pathname === '/api/models/default') {const body=await bodyJson(req);await modelDefault.set(body?.model,body&&Object.hasOwn(body,'expectedCurrentModel')?{expectedCurrentModel:body.expectedCurrentModel}:{});return json(res,200,await modelDefaultState());}
     if (req.method === 'GET' && pathname === '/api/speculative') {await getSpeculativeConfig();await updateSpeculativeReady();return json(res,200,configuredSpeculativeState());}
     if (req.method === 'POST' && pathname === '/api/speculative/config') {if(speculative.enabled)return fail(res,409,'Stop the speculative backend before editing its configuration.');return json(res,200,await writeSpeculativeConfig(await bodyJson(req)));}
     if (req.method === 'POST' && pathname === '/api/speculative/start') return json(res,202,await startSpeculative());

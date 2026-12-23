@@ -48,7 +48,7 @@ window.VantaSelfUpdate = (() => {
     runtimeDot: $('#runtime-dot'), runtimeCaption: $('#runtime-caption'), systemState: $('#system-state'),
     gpuName: $('#gpu-name'), gpuVramText: $('#gpu-vram-text'), gpuVramBar: $('#gpu-vram-bar'),
     gpuUtil: $('#gpu-util'), gpuTemp: $('#gpu-temp'), gpuLiveLabel: $('#gpu-live-label'),
-    modelName: $('#model-display-name'), modelDescription: $('#model-description'),
+    modelName: $('#model-display-name'), modelDescription: $('#model-description'), defaultModel: $('#default-model'), defaultModelStatus: $('#default-model-status'),
     modelSize: $('#model-size'), modelQuant: $('#model-quant'), modelLoaded: $('#model-loaded-state'), modelAllocation: $('#model-allocation'),
     temperature: $('#temperature'), temperatureValue: $('#temperature-value'),
     context: $('#context-size'), contextValue: $('#context-value'), thinkingMode: $('#thinking-mode'),
@@ -82,7 +82,7 @@ window.VantaSelfUpdate = (() => {
   };
   const settings = readSettings();
   const state = {
-    status: null, sessions: [], current: null, currentId: null, selectedModel: settings.model || '',
+    status: null, sessions: [], current: null, currentId: null, selectedModel: settings.model || '', defaultModelPending: true,
     streaming: false, streamController: null, streamMessage: null, stopRequested: false, responseTimer: null, renderScheduled: false,
     cloud: null, cloudBusy: false, cloudDirty: false, cloudMode: 'local',
     hosting: null, hostingBusy: false, hostingDirty: false, hostingLoading: false, hostingReadVersion: 0, hostingDiagnosticBusy:false,hostingDiagnosticVersion:0,hostingDiagnosticController:null,
@@ -149,6 +149,8 @@ window.VantaSelfUpdate = (() => {
 
   function modelDisplayLabel(model) {
     const name = typeof model === 'string' ? model : model?.name || model?.model || '';
+    if (!isOllamaCloudModel(model) && name.toLowerCase() === 'qwen4:35b-a3b-q4_k_m') return 'Qwen4 35B-A3B · Q4_K_M · Local';
+    if (!isOllamaCloudModel(model) && name.toLowerCase() === 'qwen3.8-flash-next:125b-a6b-q4_k_m') return 'Qwen3.8 Flash-Next 125B-A6B · Q4_K_M · Local';
     if (name === 'huihui_ai/qwen3.5-abliterated:9b') return 'Qwen3.5 9B · Abliterated · Local';
     if (name === 'huihui_ai/qwen3-abliterated:14b') return 'Qwen3 14B · Abliterated · Local';
     if (name.toLowerCase() === 'huihui_ai/qwen3.8-abliterated:27b-q4_k_m') return 'Qwen3.8 27B · Abliterated · Local';
@@ -199,6 +201,7 @@ window.VantaSelfUpdate = (() => {
         systemInstructions: typeof saved.systemInstructions === 'string' ? saved.systemInstructions.slice(0,6000) : '',
         publish: migrateCapabilities || saved.publish !== false,
         model: typeof saved.model === 'string' ? saved.model : '',
+        defaultModel: validPerformanceModel(saved.defaultModel) && !/:(?:[^:]*-)?cloud$|^lmstudio::/i.test(saved.defaultModel) ? saved.defaultModel : '',
         ...(automatic?{...AUTOMATIC_PERFORMANCE,num_ctx:automaticContext}:{}),
       };
   }
@@ -1134,11 +1137,27 @@ window.VantaSelfUpdate = (() => {
   document.addEventListener('vanta-integrations-updated',()=>refreshStatus());
   function isOnline() { return isLMStudioModel()?state.status?.localProviders?.lmstudio?.online===true:Boolean(state.status?.ollama?.online); }
 
+  function localDefaultModels(models) {
+    return models.filter(model => {
+      if (!model?.name || model.provider && model.provider !== 'ollama' || isOllamaCloudModel(model) || isStrataModel(model) || isLMStudioModel(model)) return false;
+      if (Array.isArray(model.capabilities) && model.capabilities.length) return model.capabilities.includes('completion');
+      const families=[model.details?.family,...(Array.isArray(model.details?.families)?model.details.families:[])].filter(value => typeof value === 'string');
+      return !/(?:embed|bert|nomic-bert)/i.test([model.name,...families].join(' '));
+    });
+  }
+  function installationDefaultModel() { const model=state.status?.ollama?.configuredDefaultModel;return validPerformanceModel(model)?model:''; }
+  function defaultModelPreference() { return settings.defaultModel || installationDefaultModel(); }
+  function configuredDefaultModel(models,preference=defaultModelPreference()) { return localDefaultModels(models).find(model => model.name?.toLowerCase() === preference.toLowerCase())?.name || ''; }
+  function chooseNewChatModel(models) {
+    if (!defaultModelPreference()) return chooseModel(models);
+    const local = localDefaultModels(models),configured = configuredDefaultModel(models);
+    return configured || local.find(model => model.name?.toLowerCase() === String(state.selectedModel).toLowerCase())?.name || chooseModel(local);
+  }
   function chooseModel(models) {
     const names = models.map(model => model.name).filter(Boolean);
     const selected = names.find(name => name.toLowerCase() === String(state.selectedModel).toLowerCase());
     if (selected) return selected;
-    const localNames = models.filter(model => !isOllamaCloudModel(model) && !isStrataModel(model) && !isLMStudioModel(model)).map(model => model.name).filter(Boolean);
+    const localNames = localDefaultModels(models).map(model => model.name).filter(Boolean);
     const preferred = PREFERRED_MODELS.map(name => localNames.find(local => local.toLowerCase() === name.toLowerCase())).find(Boolean);
     // Remote and large dedicated runtimes start with an explicit selection.
     return preferred || localNames[0] || '';
@@ -1149,7 +1168,8 @@ window.VantaSelfUpdate = (() => {
     catch { state.status = { ollama: { online: false, models: [], loaded: [] }, gpu: null }; }
     const models = Array.isArray(state.status?.ollama?.models) ? state.status.ollama.models : [];
     const previous = state.selectedModel;
-    selectModelPerformance(chooseModel(models));
+    selectModelPerformance(state.defaultModelPending ? chooseNewChatModel(models) : chooseModel(models));
+    if (state.status?.ollama?.online) state.defaultModelPending = false;
     if (previous !== state.selectedModel) saveSettings();
     renderStatus();
     renderModelSelector(models);
@@ -1228,6 +1248,27 @@ window.VantaSelfUpdate = (() => {
       }
     }
     els.modelSelect.value = state.selectedModel || '';
+    renderDefaultModelSelector(models);
+  }
+
+  function renderDefaultModelSelector(models) {
+    if (!els.defaultModel) return;
+    const local = localDefaultModels(models),configured = configuredDefaultModel(models,settings.defaultModel),installation = installationDefaultModel(),effective = configuredDefaultModel(models);
+    const choices = [{value:'',label:installation?'Use installation default':'Use last selected model'},...local.map(model => ({value:model.name,label:modelDisplayLabel(model)}))];
+    if (settings.defaultModel && !configured) choices.push({value:settings.defaultModel,label:settings.defaultModel+' · unavailable',disabled:true});
+    const signature = JSON.stringify(choices);
+    if (els.defaultModel.dataset.options !== signature) {
+      els.defaultModel.replaceChildren(...choices.map(choice => {const option=new Option(choice.label,choice.value);option.disabled=choice.disabled===true;return option;}));
+      els.defaultModel.dataset.options = signature;
+    }
+    els.defaultModel.value = configured || settings.defaultModel;
+    els.defaultModelStatus.textContent = settings.defaultModel && !configured
+      ? 'Saved default is unavailable as a local Ollama model. It is kept for later; new chats use another installed local model when available. Existing chats keep their selected model.'
+      : settings.defaultModel
+        ? 'Used when starting Vanta or a new chat. Existing chats keep their own model. Changing this setting does not switch the active chat.'
+        : installation
+          ? `Installation default: ${modelDisplayLabel(effective || installation)}. ${effective?'Used at startup and for new chats.':'Currently unavailable as a local Ollama model; new chats use another installed local model when available.'} Existing chats keep their own model. Choose a model here to override this default in this browser.`
+          : 'New chats keep the last selection. Choose an installed local Ollama model here to give new chats a separate default.';
   }
 
   function renderModelCard() {
@@ -1249,6 +1290,7 @@ window.VantaSelfUpdate = (() => {
       if (model.name === 'huihui_ai/qwen3.5-abliterated:9b') els.modelDescription.textContent = 'Local abliterated Qwen3.5 9B with vision, tools and thinking. This smaller model leaves more GPU memory available for context on the RTX 5080.';
       if (model.name === 'huihui_ai/qwen3-abliterated:14b' || model.name === 'vanta-open:14b') els.modelDescription.textContent = 'Local abliterated Qwen3 14B with tools and thinking. Uses about 9 GB for quantized weights, plus memory for context and inference.';
       if (['qwen3.8:27b','huihui_ai/qwen3.8-abliterated:27b-q4_k_m'].includes(model.name.toLowerCase())) els.modelDescription.textContent = `${model.name.toLowerCase().includes('abliterated')?'Local abliterated':'Local'} Qwen3.8 27B with vision, tools and thinking. Its weights and inference buffers may use both GPU and system RAM. Auto context fits the task; the allocation below reports the loaded runtime.`;
+      if (!cloud && ['qwen4:35b-a3b-q4_k_m','qwen3.8-flash-next:125b-a6b-q4_k_m'].includes(model.name.toLowerCase())) els.modelDescription.textContent = 'Local mixture-of-experts model with vision, tools and thinking. Total weights, context and inference buffers determine memory use; active parameters alone do not describe memory requirements. The allocation below reports the loaded runtime.';
       if (strata) els.modelDescription.textContent = strataReady ? 'AtomicChat Uncensored GSQ-RCO IQ1_M is running in local Strata. Inference uses this PC, system RAM and disk streaming; one request runs at a time. No cloud account is required.' : setup.detail;
       els.modelSize.textContent = strata && setup.progress && !strataReady ? setup.progress : cloud ? 'Remote' : model.size ? formatGb(model.size / 1048576) : '—';
       els.modelQuant.textContent = cloud ? 'Cloud managed' : details.quantization_level || '—';
@@ -1422,6 +1464,7 @@ window.VantaSelfUpdate = (() => {
       if(state.localFilesBusy||state.submitting){showToast('Finish the current file selection or message before switching chats.');return;}
       state.current = data.session;
       state.currentId = id;
+      state.defaultModelPending = false;
       state.localFiles=normalizeLocalFiles(localFilesBySession.get(id)||data.session.localFiles);renderLocalFiles();closeLocalFilesMenu();
       for(const key of chatTeamRefreshes.keys())if(key.startsWith(`${id}:`))chatTeamRefreshes.delete(key);
       try { localStorage.setItem(LAST_SESSION_KEY, id); } catch { /* storage unavailable */ }
@@ -1439,6 +1482,8 @@ window.VantaSelfUpdate = (() => {
     if(state.submitting){showToast('Wait for the current message to finish sending.');return;}
     if (state.streaming) { showToast('Stop the current response before starting a new chat.'); return; }
     state.cloudMode = 'local'; renderCloudControls();
+    state.defaultModelPending = state.status?.ollama?.online !== true;
+    if (defaultModelPreference()) { selectModelPerformance(chooseNewChatModel(state.status?.ollama?.models || [])); renderModelSelector(state.status?.ollama?.models || []); renderModelCard(); renderComputerCapabilities(); }
     settings.agent = true;
     if(settings.automaticPerformance)Object.assign(settings,automaticPerformanceSettings());
     updateSettingsUI(); saveSettings();
@@ -2814,7 +2859,12 @@ window.VantaSelfUpdate = (() => {
     els.preferenceExportInfo.addEventListener('click',()=>downloadPreferences(true));
     els.newChat.addEventListener('click', newChat);
     els.search.addEventListener('input', () => { state.search = els.search.value; renderSessions(); });
-    els.modelSelect.addEventListener('change', () => { selectModelPerformance(els.modelSelect.value); saveSettings(); renderModelCard(); renderCloudControls(); renderComputerCapabilities(); });
+    els.modelSelect.addEventListener('change', () => { state.defaultModelPending=false;selectModelPerformance(els.modelSelect.value); saveSettings(); renderModelCard(); renderCloudControls(); renderComputerCapabilities(); });
+    els.defaultModel?.addEventListener('change', () => {
+      const requested=els.defaultModel.value,available=localDefaultModels(state.status?.ollama?.models || []).find(model => model.name === requested);
+      if (requested && !available) { renderDefaultModelSelector(state.status?.ollama?.models || []); showToast('Choose an installed local Ollama model as the default.'); return; }
+      settings.defaultModel=available?.name || '';saveSettings();renderDefaultModelSelector(state.status?.ollama?.models || []);showToast('Default saved for startup and new chats. The active chat model is unchanged.');
+    });
     els.automaticPerformance?.addEventListener('change',()=>setAutomaticPerformance(els.automaticPerformance.checked));
     els.cloudForm.addEventListener('submit', event => { event.preventDefault(); saveCloudSettings(); });
     els.cloudClearKey.addEventListener('click', () => saveCloudSettings(true));

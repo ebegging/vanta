@@ -23,7 +23,7 @@ const runtime=await bundledRuntime();
 async function freePort(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
 async function fixture(t,jobsKey){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-npm-runner-'));
-  for(const file of ['server.mjs','public/index.html','public/app.js','public/styles.css','public/teams.js','public/favicon.svg','tools/browser-worker.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs']){const dest=path.join(dir,file);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,file),dest);}
+  for(const file of ['server.mjs','package.json','tools','public']){const dest=path.join(dir,file);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,file),dest,{recursive:true});}
   let planned=[];const requests=[];
   const mock=http.createServer(async(req,res)=>{
     if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:'qwen3:14b'}]}));

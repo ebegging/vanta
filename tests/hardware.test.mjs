@@ -8,8 +8,8 @@ import {tmpdir} from 'node:os';
 import {spawn} from 'node:child_process';
 import {mkdtemp,cp,mkdir,rm,readFile} from 'node:fs/promises';
 
-const sourceRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const files = ['server.mjs','public/index.html','public/app.js','public/styles.css','public/favicon.svg','public/teams.js','tools/browser-worker.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'];
+const sourceRoot = process.env.VANTA_CANDIDATE_ROOT || path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const files =['server.mjs','package.json','tools','public'];
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function freePort(){
   const s=net.createServer();
@@ -18,9 +18,9 @@ async function freePort(){
   await new Promise(resolve=>s.close(resolve));
   return n;
 }
-async function testFixture({sleepMs=130,inferenceSlots='',teamParallel=''}={}){
+async function testFixture(t,{sleepMs=130,inferenceSlots='',teamParallel=''}={}){
   const folder=await mkdtemp(path.join(tmpdir(),'vanta-hardware-test-'));
-  for(const f of files){const dest=path.join(folder,f);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,f),dest);}
+  for(const f of files){const dest=path.join(folder,f);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,f),dest,{recursive:true});}
   const captured=[];
   let active=0,maxActive=0;
   const mock=http.createServer(async (req,res)=>{
@@ -38,12 +38,13 @@ async function testFixture({sleepMs=130,inferenceSlots='',teamParallel=''}={}){
   });
   await new Promise(resolve=>mock.listen(0,'127.0.0.1',resolve));
   const port=await freePort();
-  const app=spawn(process.execPath,['server.mjs','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'],{cwd:folder,env:{...process.env,PORT:String(port),OLLAMA_BASE:`http://127.0.0.1:${mock.address().port}`,OPEN_BROWSER:'0',VANTA_INFERENCE_SLOTS:String(inferenceSlots),VANTA_TEAM_PARALLEL:String(teamParallel)},stdio:['ignore','pipe','pipe']});
+  const app=spawn(process.execPath,['server.mjs','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'],{cwd:folder,env:{...process.env,VANTA_HOME:folder,VANTA_SOURCE_ROOT:folder,VANTA_PUBLIC_ROOT:path.join(folder,'public'),VANTA_NODE_BINARY:process.execPath,PORT:String(port),OLLAMA_BASE:`http://127.0.0.1:${mock.address().port}`,OPEN_BROWSER:'0',VANTA_INFERENCE_SLOTS:String(inferenceSlots),VANTA_TEAM_PARALLEL:String(teamParallel)},stdio:['ignore','pipe','pipe']});
   let log='';for(const stream of [app.stderr,app.stdout])stream.on('data',chunk=>log+=String(chunk));
   const base=`http://127.0.0.1:${port}`;
   async function call(p,method='GET',body){const r=await fetch(base+p,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(12000)});const text=await r.text();let parsed;try{parsed=JSON.parse(text);}catch{parsed=text;}return {status:r.status,body:parsed};}
+  t.after(cleanup);
   for(let i=0;i<100;i++){try{if((await call('/api/teams')).status===200)break;}catch{}await delay(50);if(i===99)throw new Error('App not started:\n'+log);}
-  async function cleanup(){app.kill('SIGTERM');await new Promise(resolve=>{if(app.exitCode!==null)return resolve();app.once('exit',resolve);setTimeout(resolve,2500);});await new Promise(resolve=>mock.close(resolve));await rm(folder,{recursive:true,force:true});}
+  async function cleanup(){app.kill('SIGTERM');await new Promise(resolve=>{if(app.exitCode!==null)return resolve();app.once('exit',resolve);setTimeout(resolve,2500);});mock.closeAllConnections();await new Promise(resolve=>mock.close(resolve));await rm(folder,{recursive:true,force:true});}
   return {base,call,folder,captured,getMax:()=>maxActive,cleanup,logs:()=>log};
 }
 async function sendMessage(f,model='qwen3:14b',extra={}){
@@ -62,7 +63,7 @@ async function waitForTasks(f,ids){
 }
 
 test('detected hardware and balanced 4K defaults retain opt-in 8K, large-model and offload profiles',async t=>{
-  const f=await testFixture();t.after(f.cleanup);
+  const f=await testFixture(t);
   const status=await f.call('/api/status');assert.equal(status.status,200);
   assert.equal(status.body.ollama.preferredModel,'qwen3:14b','Routine local work should prefer the requested 14B model while retaining the installed 27B option.');
   assert.equal(status.body.performance.defaultProfile,'rtx-4k');
@@ -107,7 +108,7 @@ test('detected hardware and balanced 4K defaults retain opt-in 8K, large-model a
 });
 
 test('global inference scheduler enables four requests and queues the fifth',async t=>{
-  const f=await testFixture({sleepMs:350,inferenceSlots:4,teamParallel:4});t.after(f.cleanup);
+  const f=await testFixture(t,{sleepMs:350,inferenceSlots:4,teamParallel:4});
   await Promise.all(Array.from({length:6},()=>sendMessage(f)));
   assert.equal(f.getMax(),4,'The local Vanta scheduler should forward four concurrent requests, never five');
   const status=await f.call('/api/status');assert.equal(status.body.performance.inference.active,0);
@@ -115,7 +116,7 @@ test('global inference scheduler enables four requests and queues the fifth',asy
 });
 
 test('four independent team jobs run concurrently, each retaining six ordered roles',async t=>{
-  const f=await testFixture({sleepMs:120,inferenceSlots:4,teamParallel:4});t.after(f.cleanup);
+  const f=await testFixture(t,{sleepMs:120,inferenceSlots:4,teamParallel:4});
   const ids=[];
   for(let i=0;i<5;i++){
     const created=await f.call('/api/teams','POST',{objective:`Build project number ${i} and run all six roles.`,project:`project-${i}`,type:'project',model:'qwen3:14b',profile:i===0?'ram-70b':'rtx-32k'});

@@ -20,9 +20,9 @@ async function freePort() {
 }
 async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'vanta-workspace-paths-'));
-  for (const file of ['server.mjs', 'public/index.html', 'public/app.js', 'public/styles.css', 'public/favicon.svg', 'public/teams.js', 'tools/browser-worker.mjs', 'package.json','tools/project-types.mjs','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs']) {
+  for(const file of ['server.mjs','package.json','tools','public']) {
     await mkdir(path.dirname(path.join(root, file)), { recursive: true });
-    await cp(path.join(sourceRoot, file), path.join(root, file));
+    await cp(path.join(sourceRoot, file), path.join(root, file), { recursive: true });
   }
   let planned = [];
   const requests = [];

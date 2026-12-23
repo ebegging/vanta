@@ -10,14 +10,14 @@ import {spawn} from 'node:child_process';
 import {mkdtemp,cp,mkdir,readFile,writeFile,appendFile,rm} from 'node:fs/promises';
 
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const sourceFiles=['server.mjs','public/index.html','public/app.js','public/styles.css','public/teams.js','public/favicon.svg','tools/browser-worker.mjs','tools/captcha-demo-worker.mjs','tools/captcha-research.mjs','public/research.js','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'];
+const sourceFiles=['server.mjs','package.json','tools','public'];
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function freePort(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
 async function requestBody(req){let text='';for await(const chunk of req)text+=chunk;return JSON.parse(text||'{}');}
 
-async function fixture({seedSessions=[],seedTasks=[],cloud=false}={}){
+async function fixture(t,{seedSessions=[],seedTasks=[],cloud=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-preferences-test-'));
-  for(const file of sourceFiles){const target=path.join(dir,file);await mkdir(path.dirname(target),{recursive:true});await cp(path.join(sourceRoot,file),target);}
+  for(const file of sourceFiles){const target=path.join(dir,file);await mkdir(path.dirname(target),{recursive:true});await cp(path.join(sourceRoot,file),target,{recursive:true});}
   await mkdir(path.join(dir,'data'),{recursive:true});
   if(seedSessions.length)await writeFile(path.join(dir,'data','sessions.json'),JSON.stringify({sessions:seedSessions}));
   if(seedTasks.length)await writeFile(path.join(dir,'data','agent-teams.json'),JSON.stringify({tasks:seedTasks}));
@@ -54,6 +54,7 @@ async function fixture({seedSessions=[],seedTasks=[],cloud=false}={}){
     return {status:response.status,data,text,headers:response.headers};
   }
   async function ready(){for(let attempt=0;attempt<120;attempt++){try{if((await api('/api/status')).status===200)return;}catch{}if(child.exitCode!==null)throw Error('Fixture exited: '+logs);await wait(40);}throw Error('Fixture did not become ready: '+logs);}
+  t.after(cleanup);
   start();await ready();
   async function cleanup(){await stop();mock.closeAllConnections();await new Promise(resolve=>mock.close(resolve));if(cloudMock){cloudMock.closeAllConnections();await new Promise(resolve=>cloudMock.close(resolve));}await rm(dir,{recursive:true,force:true});}
   async function chat(prompt='Explain this local fixture.',options={}){
@@ -76,7 +77,7 @@ function seededTask(){
 }
 
 test('feedback serializes exact server context and arbitrary note characters as one JSONL entry',async t=>{
-  const f=await fixture();t.after(f.cleanup);
+  const f=await fixture(t);
   const prompt='Explain "hello" with a newline\nand Unicode 🦙; retain context.';
   const target=await f.chat(prompt);
   const note='Code missing imports\nQuoted "note" and \\path\\file; Unicode café 🦙.';
@@ -96,7 +97,7 @@ test('feedback serializes exact server context and arbitrary note characters as 
 });
 
 test('cloud feedback captures the actual Responses payload and model without transport credentials',async t=>{
-  const f=await fixture({cloud:true});t.after(f.cleanup);
+  const f=await fixture(t,{cloud:true});
   const enabled=await f.api('/api/cloud','POST',{enabled:true});assert.equal(enabled.status,200,enabled.text);
   const target=await f.chat('Use cloud model for this: explain a small example.',{cloudMode:'sol'});
   assert.equal(f.captured.length,0);assert.equal(f.cloudCaptured.length,1);
@@ -109,7 +110,7 @@ test('cloud feedback captures the actual Responses payload and model without tra
 });
 
 test('up, down and edited preferences preserve the original response and distinguish complete pairs',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();
+  const f=await fixture(t);const target=await f.chat();
   const up=await f.feedback(target,'up');assert.equal(up.status,201,up.text);
   const down=await f.feedback(target,'down',{note:'Too verbose'});assert.equal(down.status,201,down.text);
   const chosen='Corrected answer with imports.\nimport json';
@@ -127,7 +128,7 @@ test('up, down and edited preferences preserve the original response and disting
 });
 
 test('feedback retries are idempotent and concurrent submissions remain complete JSONL records',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();
+  const f=await fixture(t);const target=await f.chat();
   const submissionId=randomUUID();
   const duplicates=await Promise.all(Array.from({length:6},()=>f.feedback(target,'down',{submissionId,note:'Too verbose'})));
   assert.ok(duplicates.every(reply=>[200,201].includes(reply.status)),JSON.stringify(duplicates.map(reply=>reply.data)));
@@ -142,7 +143,7 @@ test('feedback retries are idempotent and concurrent submissions remain complete
 });
 
 test('feedback rejects invalid sources, user messages and invalid edits without logging fabricated data',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();
+  const f=await fixture(t);const target=await f.chat();
   const unknown=await f.api('/api/feedback','POST',{source:'chat',sessionId:randomUUID(),messageId:randomUUID(),rating:'down',submissionId:randomUUID()});assert.equal(unknown.status,404,unknown.text);
   const user=await f.feedback({...target,message:target.session.messages[0]},'down');assert.equal(user.status,400,user.text);
   const unknownSource=await f.feedback(target,'up',{source:'browser'});assert.equal(unknownSource.status,400,unknownSource.text);
@@ -153,7 +154,7 @@ test('feedback rejects invalid sources, user messages and invalid edits without 
 });
 
 test('all completed team role outputs and the final summary accept server-derived feedback',async t=>{
-  const task=seededTask();const f=await fixture({seedTasks:[task]});t.after(f.cleanup);
+  const task=seededTask();const f=await fixture(t,{seedTasks:[task]});
   const expected={orchestrator:'Orchestrator',researcher:'ResearchAgent',coder:'CodingAgent',tester:'TestingAgent',reviewer:'ReviewAgent',improver:'ImprovementAgent',summary:'TeamSummary'};
   for(const [role,label] of Object.entries(expected)){
     const result=await f.api('/api/feedback','POST',{source:'team',taskId:task.id,agentRole:role,rating:'edit',chosen:'Human fix for '+role,note:'Code missing imports',submissionId:randomUUID(),model:'forged',prompt:'forged'});
@@ -170,7 +171,7 @@ test('all completed team role outputs and the final summary accept server-derive
 
 test('unfinished team role reports and pending summaries cannot enter the dataset',async t=>{
   const task=seededTask();task.status='failed';task.steps.find(step=>step.id==='coder').status='running';task.result='';
-  const f=await fixture({seedTasks:[task]});t.after(f.cleanup);
+  const f=await fixture(t,{seedTasks:[task]});
   const running=await f.api('/api/feedback','POST',{source:'team',taskId:task.id,agentRole:'coder',rating:'down',submissionId:randomUUID()});assert.equal(running.status,409,running.text);
   const missingRole=await f.api('/api/feedback','POST',{source:'team',taskId:task.id,agentRole:'imaginary',rating:'down',submissionId:randomUUID()});assert.ok([400,404].includes(missingRole.status),missingRole.text);
   const missingSummary=await f.api('/api/feedback','POST',{source:'team',taskId:task.id,agentRole:'summary',rating:'down',submissionId:randomUUID()});assert.ok([400,409].includes(missingSummary.status),missingSummary.text);
@@ -178,7 +179,7 @@ test('unfinished team role reports and pending summaries cannot enter the datase
 });
 
 test('preference settings persist while memory injection is off by default and only active when enabled',async t=>{
-  const f=await fixture();t.after(f.cleanup);
+  const f=await fixture(t);
   const initial=await f.api('/api/preferences');assert.equal(initial.status,200,initial.text);assert.equal(initial.data.memoryInjection,false);
   const target=await f.chat('Explain the example with task type chat.');
   await f.feedback(target,'down',{note:'Too verbose'});
@@ -198,7 +199,7 @@ test('preference settings persist while memory injection is off by default and o
 });
 
 test('memory excludes other task types and never promotes arbitrary notes to system instructions',async t=>{
-  const team=seededTask();const f=await fixture({seedTasks:[team]});t.after(f.cleanup);
+  const team=seededTask();const f=await fixture(t,{seedTasks:[team]});
   await f.api('/api/feedback','POST',{source:'team',taskId:team.id,agentRole:'coder',rating:'down',note:'Code missing imports',submissionId:randomUUID()});
   await f.api('/api/preferences/settings','POST',{memoryInjection:true});
   await f.chat('Explain a short sentence.');
@@ -212,7 +213,7 @@ test('memory excludes other task types and never promotes arbitrary notes to sys
 });
 
 test('a newer positive rating supersedes a past negative constraint while retaining both audit records',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();
+  const f=await fixture(t);const target=await f.chat();
   await f.feedback(target,'down',{note:'Too verbose'});
   await f.feedback(target,'up');
   await f.api('/api/preferences/settings','POST',{memoryInjection:true});
@@ -226,7 +227,7 @@ test('a newer positive rating supersedes a past negative constraint while retain
 });
 
 test('memory examples are bounded even when a recorded human correction is very long',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();
+  const f=await fixture(t);const target=await f.chat();
   const longCorrection='Complete implementation. '+ 'X'.repeat(90000);
   const feedback=await f.feedback(target,'edit',{chosen:longCorrection,note:'Do not leave placeholder comments in JS files'});assert.equal(feedback.status,201,feedback.text);
   await f.api('/api/preferences/settings','POST',{memoryInjection:true});
@@ -238,7 +239,7 @@ test('memory examples are bounded even when a recorded human correction is very 
 });
 
 test('new team role feedback records its captured model prompt and reaches the orchestrator for matching tasks',async t=>{
-  const f=await fixture();t.after(f.cleanup);
+  const f=await fixture(t);
   const first=await f.api('/api/teams','POST',{type:'project',project:'team-context-a',objective:'Inspect a local demonstration project.',model:'qwen3:14b',run:false,web:false,cloudMode:'local'});assert.equal(first.status,201,first.text);
   const task=await f.waitTask(first.data.task.id);assert.equal(task.status,'completed',JSON.stringify(task.validation));
   const coderRequest=f.captured.find(request=>request.messages[0]?.content.includes('Your role is Coding agent.'));
@@ -254,7 +255,7 @@ test('new team role feedback records its captured model prompt and reaches the o
 });
 
 test('raw and DPO exports retain valid JSONL and exclude incomplete or identical preference pairs',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();
+  const f=await fixture(t);const target=await f.chat();
   await f.feedback(target,'up');await f.feedback(target,'down',{note:'Too verbose'});
   const chosen='The complete human correction.';await f.feedback(target,'edit',{chosen,note:'Code missing imports'});
   const raw=await f.api('/api/preferences/export?format=raw');assert.equal(raw.status,200,raw.text);
@@ -271,7 +272,7 @@ test('raw and DPO exports retain valid JSONL and exclude incomplete or identical
 });
 
 test('empty-pair exports and malformed JSONL are reported without inventing training examples',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();await f.feedback(target,'down');
+  const f=await fixture(t);const target=await f.chat();await f.feedback(target,'down');
   const noPairs=await f.api('/api/preferences/export?format=dpo');assert.equal(noPairs.status,200,noPairs.text);assert.equal(noPairs.text.trim(),'');
   await appendFile(path.join(f.dir,'data','rlhf_dataset.jsonl'),'{broken json\n');
   await f.restart();
@@ -280,7 +281,7 @@ test('empty-pair exports and malformed JSONL are reported without inventing trai
 });
 
 test('preference submission, settings, and export routes retain local-origin enforcement',async t=>{
-  const f=await fixture();t.after(f.cleanup);const target=await f.chat();const headers={Origin:'https://untrusted.invalid'};
+  const f=await fixture(t);const target=await f.chat();const headers={Origin:'https://untrusted.invalid'};
   const submitted=await f.api('/api/feedback','POST',{source:'chat',sessionId:target.sessionId,messageId:target.message.id,rating:'up',submissionId:randomUUID()},headers);assert.equal(submitted.status,403,submitted.text);
   const settings=await f.api('/api/preferences/settings','POST',{memoryInjection:true},headers);assert.equal(settings.status,403,settings.text);
   const exported=await f.api('/api/preferences/export?format=raw','GET',undefined,headers);assert.equal(exported.status,403,exported.text);

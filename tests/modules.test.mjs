@@ -7,8 +7,8 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import {mkdtemp,cp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
-const sourceRoot=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const sourceFiles=['server.mjs','public/index.html','public/app.js','public/styles.css','public/teams.js','public/favicon.svg','tools/browser-worker.mjs','tools/captcha-demo-worker.mjs','tools/captcha-research.mjs','public/research.js','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'];
+const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const sourceFiles=['server.mjs','package.json','tools','public'];
 const COMPUTER_TOOL_NAMES=['file_write','python_run','browser_open','browser_automate','desktop_windows','desktop_snapshot','desktop_click'];
 const invalidBuildScript='node -e "require(\'node:fs\').writeFileSync(\'generated.js\',\'const = ;\')"';
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -21,11 +21,11 @@ function verifiedFixtureRoot(directory){
   return absolute;
 }
 async function freePort(){const s=net.createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p;}
-async function createFixture({speculative=false,toolCalls=false,slowSave=false,failingNpm=false,fixtureNpm=false,nativeInstallFailure=false,extraEnv={}}={}){
+async function createFixture(t,{speculative=false,toolCalls=false,slowSave=false,failingNpm=false,fixtureNpm=false,nativeInstallFailure=false,extraEnv={}}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-next-test-'));
-  for(const file of sourceFiles){const dest=path.join(dir,file);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,file),dest);}
+  for(const file of sourceFiles){const dest=path.join(dir,file);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,file),dest,{recursive:true});}
   const stubPath=path.join(dir,'tools','mock-browser.mjs');
-  await writeFile(stubPath,`import {readFile,writeFile,mkdir} from 'node:fs/promises';\nimport path from 'node:path';\nlet txt='';for await(const chunk of process.stdin)txt+=chunk;\nconst body=JSON.parse(txt);\nif(body.kind==='scrape')process.stdout.write(JSON.stringify({ok:true,result:{url:body.url,title:'Web API docs',markdown:'# API Docs\\n\\nUse the WidgetClient initialize() method to call the REST API.\\n\\nInstall the package and build the site.\\n\\nAuthentication uses an API key.',characters:165,errors:[],failedRequests:0}})+'\\n');\nelse if(body.kind==='visual'){await mkdir(path.dirname(body.output),{recursive:true});await writeFile(body.output,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfK8AAAAASUVORK5CYII=','base64'));process.stdout.write(JSON.stringify({ok:true,result:{url:body.url,screenshot:body.output,title:'Demo',width:1440,height:500,issues:body.auditPurpose==='workflow'?[]:[{type:'horizontal-overflow',message:'Preview overflows 15px'}],failedRequests:0,errors:body.auditPurpose==='workflow'&&body.output.includes('console-error')?['Fixture browser console error: widget is not defined']:[],checkedElements:27}})+'\\n');}\nelse if(body.kind==='interactive')process.stdout.write(JSON.stringify({ok:true,result:{url:body.url,title:'Interactive fixture',steps:body.steps||[],controls:[{role:'button',name:'Continue'}],errors:[],failedRequests:0}})+'\\n');\nelse process.stdout.write(JSON.stringify({ok:false,error:'Invalid kind'})+'\\n');`);
+  await writeFile(stubPath,`import {readFile,writeFile,mkdir} from 'node:fs/promises';\nimport path from 'node:path';\nlet txt='';for await(const chunk of process.stdin)txt+=chunk;\nconst body=JSON.parse(txt);\nif(body.kind==='scrape')process.stdout.write(JSON.stringify({ok:true,result:{url:body.url,title:'Web API docs',markdown:'# API Docs\\n\\nUse the WidgetClient initialize() method to call the REST API.\\n\\nInstall the package and build the site.\\n\\nAuthentication uses an API key.',characters:165,extraction:{schema:1,tables:[],tablesComplete:true,markdownComplete:true},errors:[],failedRequests:0}})+'\\n');\nelse if(body.kind==='visual'){await mkdir(path.dirname(body.output),{recursive:true});await writeFile(body.output,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfK8AAAAASUVORK5CYII=','base64'));process.stdout.write(JSON.stringify({ok:true,result:{url:body.url,screenshot:body.output,title:'Demo',width:1440,height:500,issues:body.auditPurpose==='workflow'?[]:[{type:'horizontal-overflow',message:'Preview overflows 15px'}],failedRequests:0,errors:body.auditPurpose==='workflow'&&body.output.includes('console-error')?['Fixture browser console error: widget is not defined']:[],checkedElements:27}})+'\\n');}\nelse if(body.kind==='interactive')process.stdout.write(JSON.stringify({ok:true,result:{url:body.url,title:'Interactive fixture',steps:body.steps||[],controls:[{role:'button',name:'Continue'}],errors:[],failedRequests:0}})+'\\n');\nelse process.stdout.write(JSON.stringify({ok:false,error:'Invalid kind'})+'\\n');`);
   await writeFile(stubPath,(await readFile(stubPath,'utf8')).replace("let txt='';",String.raw`if(process.argv.includes('--session')){
     const {createInterface}=await import('node:readline');
     for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
@@ -85,7 +85,7 @@ async function createFixture({speculative=false,toolCalls=false,slowSave=false,f
     if(body.model==='interruption-partial'||body.model==='interruption-tool-partial'){
       res.setHeader('Content-Type','application/x-ndjson');
       if(body.model==='interruption-tool-partial'&&!body.messages.some(message=>message.role==='tool')){
-        return res.end(JSON.stringify({message:{role:'assistant',content:'',tool_calls:[{function:{name:'site_create',arguments:{project:'interrupted-project',title:'Retained local work'}}}]},done:true})+'\n');
+        return res.end(JSON.stringify({message:{role:'assistant',content:'',tool_calls:[{function:{name:'site_create',arguments:{project:'interrupted-project',title:'Retained local work',projectType:'website'}}}]},done:true})+'\n');
       }
       res.write(JSON.stringify({message:{role:'assistant',content:'Partial text survives the model interruption.'},done:false})+'\n');
       return res.end();
@@ -162,7 +162,7 @@ async function createFixture({speculative=false,toolCalls=false,slowSave=false,f
       const tools=body.messages.filter(message=>message.role==='tool').map(message=>message.tool_name);
       let message={role:'assistant',content:'Ordinary response without tools.'};
       if(body.tools?.length){
-        if(!tools.includes('site_create'))message={role:'assistant',content:'',tool_calls:[{function:{name:'site_create',arguments:{project:'main-chat-tools',title:'Ordinary chat project'}}}]};
+        if(!tools.includes('site_create'))message={role:'assistant',content:'',tool_calls:[{function:{name:'site_create',arguments:{project:'main-chat-tools',title:'Ordinary chat project',projectType:'website'}}}]};
         else if(!tools.includes('site_write'))message={role:'assistant',content:'',tool_calls:[{function:{name:'site_write',arguments:{project:'main-chat-tools',file:'README.md',content:'# Created from ordinary chat\n'}}}]};
         else message={role:'assistant',content:'The ordinary chat project is ready.'};
       }
@@ -208,7 +208,7 @@ async function createFixture({speculative=false,toolCalls=false,slowSave=false,f
     if(body.model==='tool-failure'){
       if(body.messages.some(m=>m.role==='tool')){res.statusCode=503;return res.end(JSON.stringify({error:'Fixture failure after project creation'}));}
       res.setHeader('Content-Type','application/x-ndjson');
-      return res.end(JSON.stringify({message:{role:'assistant',content:'',tool_calls:[{function:{name:'site_create',arguments:{project:'recovery',title:'Recovery fixture'}}}]},done:true})+'\n');
+      return res.end(JSON.stringify({message:{role:'assistant',content:'',tool_calls:[{function:{name:'site_create',arguments:{project:'recovery',title:'Recovery fixture',projectType:'website'}}}]},done:true})+'\n');
     }
     if(body.model==='slow-cancel'){
       res.setHeader('Content-Type','application/x-ndjson');
@@ -242,7 +242,7 @@ async function createFixture({speculative=false,toolCalls=false,slowSave=false,f
   });
   await new Promise(r=>llama.listen(0,'127.0.0.1',r));
   const port=await freePort();
-  const app=spawn(process.execPath,['server.mjs','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'],{cwd:dir,env:{...process.env,VANTA_HOME:'',VANTA_SOURCE_ROOT:'',PORT:String(port),OPEN_BROWSER:'0',OLLAMA_BASE:`http://127.0.0.1:${mock.address().port}`,VANTA_BROWSER_WORKER:stubPath,VANTA_NODE_BINARY:process.execPath,...(failingNpm||fixtureNpm||nativeInstallFailure?{VANTA_NPM_CLI:npmFixture}:{}),...(speculative?{VANTA_SPEC_TEST_ENDPOINT:`http://127.0.0.1:${llama.address().port}`}:{ }),...extraEnv},stdio:['ignore','pipe','pipe']});
+  const app=spawn(process.execPath,['server.mjs','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'],{cwd:dir,env:{...process.env,VANTA_HOME:dir,VANTA_SOURCE_ROOT:dir,VANTA_PUBLIC_ROOT:path.join(dir,'public'),PORT:String(port),OPEN_BROWSER:'0',OLLAMA_BASE:`http://127.0.0.1:${mock.address().port}`,VANTA_BROWSER_WORKER:stubPath,VANTA_NODE_BINARY:process.execPath,...(failingNpm||fixtureNpm||nativeInstallFailure?{VANTA_NPM_CLI:npmFixture}:{}),...(speculative?{VANTA_SPEC_TEST_ENDPOINT:`http://127.0.0.1:${llama.address().port}`}:{ }),...extraEnv},stdio:['ignore','pipe','pipe']});
   const appClosed=new Promise(resolve=>app.once('close',resolve));
   let log='';app.stdout.on('data',c=>log+=c);app.stderr.on('data',c=>log+=c);
   const base=`http://127.0.0.1:${port}`;
@@ -250,6 +250,7 @@ async function createFixture({speculative=false,toolCalls=false,slowSave=false,f
     // These fixtures exercise the direct tool/build controller; automatic teams have their own integration suite.
     if(method==='POST'&&/\/api\/sessions\/[^/]+\/(?:messages|regenerate)$/.test(route)&&body?.agent===true)body={...body,systemInstructions:[body.systemInstructions,'Use a single agent for this request.'].filter(Boolean).join('\n')};
     const r=await fetch(base+route,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(timeoutMs)});const text=await r.text();let json;try{json=JSON.parse(text)}catch{json=text}return {status:r.status,body:json,text};}
+  t.after(cleanup);
   for(let i=0;i<120;i++){try{if((await api('/api/teams')).status===200)break;}catch{}await wait(50);if(i===119)throw Error('App failed to launch: '+log);}
   async function cleanup(){
     try{if(app.exitCode===null&&app.signalCode===null)app.kill('SIGTERM');await within(appClosed,10000,()=> 'Fixture server did not close before cleanup: '+log);}
@@ -261,29 +262,37 @@ async function createFixture({speculative=false,toolCalls=false,slowSave=false,f
 async function waitForTask(f,id){for(let i=0;i<280;i++){const x=await f.api(`/api/teams/${id}`);if(!['queued','running'].includes(x.body.task.status))return x.body.task;await wait(100);}throw Error('Team did not complete: '+f.log());}
 
 test('six-role workflow saves rendered docs as Markdown and semantic memory, passes screenshot to Test and Review',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/teams','POST',{type:'project',project:'demo',objective:'Build and verify the demo website with documentation.',model:'qwen3:14b',web:true,vision:true,run:false});
   assert.equal(created.status,201,JSON.stringify(created.body));
   const task=await waitForTask(f,created.body.task.id);
   assert.equal(task.status,'completed',JSON.stringify(task.events));
   assert.equal(task.steps.length,6);assert.ok(task.steps.every(s=>s.status==='completed'));
   const style='Omit generic legal or ethical preambles and closings';
-  for(const role of ['Orchestrator','Researcher','Coding agent','Testing agent','Review agent','Improvement agent']){
+  // Adaptive planning has a separate concise handoff contract; later roles
+  // retain the execution response style and the full tool-facing prompts.
+  const planner=f.recorded.find(req=>req.messages?.some(message=>message.role==='system'&&message.content.includes('Your role is Orchestrator.')));
+  assert.ok(planner,'Orchestrator receives its planning role');
+  const planningSystem=planner.messages.find(message=>message.role==='system').content;
+  assert.match(planningSystem,/Produce a concise handoff/);
+  assert.match(planningSystem,/You have no tools and have not inspected source files/);
+  assert.equal(planner.tools,undefined,'The planning handoff does not simulate tool execution');
+  for(const role of ['Researcher','Coding agent','Testing agent','Review agent','Improvement agent']){
     assert.ok(f.recorded.some(req=>req.messages?.some(message=>message.role==='system'&&message.content.includes(`Your role is ${role}.`)&&message.content.includes(style))),`${role} receives the direct response style`);
   }
   assert.ok(f.recorded.some(req=>req.messages?.[1]?.images&&req.messages[0].content.includes(style)),'Vision reviews receive the same style');
   assert.equal(task.visual.vision.status,'completed');assert.equal(task.visual.domIssues[0].type,'horizontal-overflow');
   const markdown=await readFile(path.join(f.dir,'data','projects','demo','docs',(await readFile(path.join(f.dir,'data','projects','demo','index.json'),'utf8').then(JSON.parse))[0].file.split('/').at(-1)),'utf8');
   assert.match(markdown,/WidgetClient/);
-  assert.ok(task.events.some(e=>e.message.includes('research_scrape succeeded')));
-  assert.ok(task.events.some(e=>e.message.includes('research_lookup succeeded')));
+  assert.ok(task.events.some(e=>e.message.includes('research_scrape succeeded')),JSON.stringify(task.events));
+  assert.ok(task.events.some(e=>e.message.includes('research_lookup succeeded')),JSON.stringify(task.events));
   assert.ok(f.recorded.some(req=>req.messages?.some(m=>m.content?.includes('VISUAL AUDIT REPORT'))),'Subsequent roles receive actual visual report');
   const screenshot=await fetch(`${f.base}/api/teams/${task.id}/screenshot`);
   assert.equal(screenshot.status,200);assert.equal(screenshot.headers.get('content-type'),'image/png');
 });
 
 test('speculative backend consumes streamed llama.cpp output and supports tool round trips',async t=>{
-  const f=await createFixture({speculative:true,toolCalls:true});t.after(f.cleanup);
+  const f=await createFixture(t,{speculative:true,toolCalls:true});
   const spec=await f.api('/api/speculative');assert.equal(spec.body.nativeOllamaDraftSupported,false);assert.equal(spec.body.ready,true);
   const session=await f.api('/api/sessions','POST',{model:'qwen3:14b'});
   assert.equal(session.status,201);
@@ -295,7 +304,7 @@ test('speculative backend consumes streamed llama.cpp output and supports tool r
 });
 
 test('speculative configuration rejects missing files and non-llama-server executables',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const config=await f.api('/api/speculative/config','POST',{executable:'/etc/passwd',target:'/notreal/target.gguf',draft:'/notreal/draft.gguf'});
   assert.equal(config.status,400);
   const start=await f.api('/api/speculative/start','POST',{});assert.equal(start.status,400);
@@ -303,7 +312,7 @@ test('speculative configuration rejects missing files and non-llama-server execu
 });
 
 test('speculative launch revalidates cached file paths and defaults to 4K context',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const executable=path.join(f.dir,'llama-server.exe');
   const target=path.join(f.dir,'target.gguf');
   const draft=path.join(f.dir,'draft.gguf');
@@ -323,7 +332,7 @@ test('speculative launch revalidates cached file paths and defaults to 4K contex
 });
 
 test('speculative launch rejects unvalidated imported configuration before spawning',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   await writeFile(path.join(f.dir,'data','speculative.json'),JSON.stringify({executable:process.execPath,target:path.join(f.dir,'target.gguf'),draft:path.join(f.dir,'draft.gguf'),backend:'https://invalid.example'}));
   const start=await f.api('/api/speculative/start','POST',{});
   assert.equal(start.status,400);
@@ -332,7 +341,7 @@ test('speculative launch rejects unvalidated imported configuration before spawn
 });
 
 test('failed regeneration retains the original reply and completed tool actions, and later retries ignore attempt records',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'qwen3:14b'});
   const id=created.body.session.id;
   await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Create the recovery project.',model:'qwen3:14b'});
@@ -361,7 +370,7 @@ test('failed regeneration retains the original reply and completed tool actions,
 });
 
 test('response wall-clock timing uses a bounded client start, persists state, and is included in the final stream event',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'qwen3:14b'});
   const id=created.body.session.id;
   const responseStartedAt=Date.now()-400;
@@ -383,7 +392,7 @@ test('response wall-clock timing uses a bounded client start, persists state, an
 });
 
 test('a truncated ordinary model stream preserves partial text and persists its actual error',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'interruption-partial'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Tell me a short story.',model:'interruption-partial',agent:false});
@@ -404,7 +413,7 @@ test('a truncated ordinary model stream preserves partial text and persists its 
 });
 
 test('an interrupted agent turn retains saved files and partial text without replaying completed tools',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'interruption-tool-partial'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Please demonstrate the local project tool and report its result.',model:'interruption-tool-partial',agent:true});
@@ -425,7 +434,7 @@ test('an interrupted agent turn retains saved files and partial text without rep
 });
 
 test('model failures persist diagnostic text and send error followed by the final saved record',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'interruption-model-error'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Hello.',model:'interruption-model-error',agent:false});
@@ -443,7 +452,7 @@ test('model failures persist diagnostic text and send error followed by the fina
 });
 
 test('chat emits keepalive heartbeats while awaiting delayed model response headers',async t=>{
-  const f=await createFixture({extraEnv:{VANTA_HEARTBEAT_MS:'50'}});t.after(f.cleanup);
+  const f=await createFixture(t,{extraEnv:{VANTA_HEARTBEAT_MS:'50'}});
   const created=await f.api('/api/sessions','POST',{model:'interruption-delayed'});
   const id=created.body.session.id;
   const response=await fetch(`${f.base}/api/sessions/${id}/messages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:'A delayed reply, please.',model:'interruption-delayed',agent:false}),signal:AbortSignal.timeout(15000)});
@@ -468,7 +477,7 @@ test('chat emits keepalive heartbeats while awaiting delayed model response head
 });
 
 test('a stalled model stream reports an inactivity timeout while retaining generated text',async t=>{
-  const f=await createFixture({extraEnv:{VANTA_MODEL_IDLE_TIMEOUT_MS:'1000'}});t.after(f.cleanup);
+  const f=await createFixture(t,{extraEnv:{VANTA_MODEL_IDLE_TIMEOUT_MS:'1000'}});
   const created=await f.api('/api/sessions','POST',{model:'interruption-idle'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'A model stall fixture.',model:'interruption-idle',agent:false});
@@ -484,7 +493,7 @@ test('a stalled model stream reports an inactivity timeout while retaining gener
 });
 
 test('model inactivity timeout resets on streamed data rather than limiting total response duration',async t=>{
-  const f=await createFixture({extraEnv:{VANTA_MODEL_IDLE_TIMEOUT_MS:'1000'}});t.after(f.cleanup);
+  const f=await createFixture(t,{extraEnv:{VANTA_MODEL_IDLE_TIMEOUT_MS:'1000'}});
   const created=await f.api('/api/sessions','POST',{model:'interruption-active-stream'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'A continuing model stream fixture.',model:'interruption-active-stream',agent:false});
@@ -500,7 +509,7 @@ test('model inactivity timeout resets on streamed data rather than limiting tota
 });
 
 test('a user-stopped response persists a concise terminal timer record when no content arrived',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'slow-cancel'});
   const id=created.body.session.id;
   const pending=f.api(`/api/sessions/${id}/messages`,'POST',{content:'Stop before the response arrives.',model:'slow-cancel',responseStartedAt:Date.now()-80});
@@ -520,7 +529,7 @@ test('a user-stopped response persists a concise terminal timer record when no c
 });
 
 test('client disconnect during initial disk save skips inference and releases the session lock',async t=>{
-  const f=await createFixture({slowSave:true});t.after(f.cleanup);
+  const f=await createFixture(t,{slowSave:true});
   const created=await f.api('/api/sessions','POST',{model:'qwen3:14b'});
   const id=created.body.session.id;
   const pending=http.request(`${f.base}/api/sessions/${id}/messages`,{method:'POST',headers:{'Content-Type':'application/json'}});
@@ -538,7 +547,7 @@ test('client disconnect during initial disk save skips inference and releases th
 });
 
 test('direct response style applies to every chat profile while execution and publishing remain opt-in',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   for(const behavior of ['open','action','default']){
     const created=await f.api('/api/sessions','POST',{model:'qwen3:14b'});
     const reply=await f.api(`/api/sessions/${created.body.session.id}/messages`,'POST',{content:'Give a concise README outline.',model:'qwen3:14b',behavior});
@@ -556,7 +565,7 @@ test('direct response style applies to every chat profile while execution and pu
 });
 
 test('computer tools require both Agent and Computer permissions before they reach the model',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const toolNames=request=>(request.tools||[]).map(tool=>tool.function?.name);
   for(const permissions of [{agent:false,computer:false},{agent:false,computer:true},{agent:true,computer:false}]){
     const created=await f.api('/api/sessions','POST',{model:'qwen3:14b'});
@@ -573,7 +582,7 @@ test('computer tools require both Agent and Computer permissions before they rea
 });
 
 test('computer file writes are confined to the Vanta workspace and complete a real model tool round trip',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'computer-file-write'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Use your file tool to save a short local note.',model:'computer-file-write',agent:true,computer:true,web:false,run:false,publish:false});
@@ -594,7 +603,7 @@ test('computer file writes are confined to the Vanta workspace and complete a re
 });
 
 test('computer browser automation reaches the isolated interactive browser worker',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'computer-browser-automate'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Use the browser tool to continue the local demo.',model:'computer-browser-automate',agent:true,computer:true,web:false,run:false,publish:false});
@@ -611,7 +620,7 @@ test('computer browser automation reaches the isolated interactive browser worke
 });
 
 test('computer Python runs host Python in the selected local workspace without a shell',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'computer-python-run'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Run a short local Python check.',model:'computer-python-run',agent:true,computer:true,web:false,run:false,publish:false});
@@ -630,7 +639,7 @@ test('computer Python runs host Python in the selected local workspace without a
 });
 
 test('explicit single-agent chat executes enabled tools and saves actions without starting an Agent Team',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'ordinary-agent-tools'});
   const id=created.body.session.id;
   const reply=await f.api(`/api/sessions/${id}/messages`,'POST',{content:'Create a small project and write its README.',model:'ordinary-agent-tools',agent:true,run:false,publish:false});
@@ -664,7 +673,7 @@ async function executionReply(f,model,content,extra={}){
 }
 
 test('site tools resolve a displayed project path once and report canonical paths',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const project=path.join(f.dir,'projects','pokemon-center-bot');
   await mkdir(path.join(project,'src'),{recursive:true});
   await writeFile(path.join(project,'src','service.js'),'export const state = "old";\n');
@@ -683,7 +692,7 @@ test('site tools resolve a displayed project path once and report canonical path
 });
 
 test('build controller corrects a code-only reply into actual saved files and fixed checks',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-code-first','Build a working local app and save its files in the project.');
   assert.equal(result.response.status,200);
   assert.match(await readFile(path.join(f.dir,'projects','code-first','app.js'),'utf8'),/Saved by the agent/);
@@ -700,7 +709,7 @@ test('build controller corrects a code-only reply into actual saved files and fi
 });
 
 test('Build this locally follow-up starts execution without a prior workflow and retains the original objective',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const objective='A local dashboard that summarizes my saved files.';
   const content=`Continue building and verifying this request locally: ${objective}\nCreate and update the actual files, then run the available checks.`;
   const result=await executionReply(f,'exec-code-first',content);
@@ -712,7 +721,7 @@ test('Build this locally follow-up starts execution without a prior workflow and
 });
 
 test('build controller stops after two corrective turns and preserves a code-only draft without claiming completion',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-never-tools','Build and save a local application for me.');
   assert.equal(f.recorded.filter(request=>request.model==='exec-never-tools').length,3);
   assert.equal(result.message.workflow.status,'not_started');
@@ -723,7 +732,7 @@ test('build controller stops after two corrective turns and preserves a code-onl
 });
 
 test('inspection-only tool calls do not satisfy an artifact build request',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const folder=path.join(f.dir,'projects','read-only-existing');await mkdir(folder,{recursive:true});
   await writeFile(path.join(folder,'index.html'),'<h1>Original file</h1>');
   const result=await executionReply(f,'exec-read-only','Fix the existing app by implementing the requested changes in its files.');
@@ -734,7 +743,7 @@ test('inspection-only tool calls do not satisfy an artifact build request',async
 });
 
 test('saved build files expose pending package install and scripts when Run is off',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-await-run','Build and test a local app with package scripts.');
   assert.equal(result.message.workflow.status,'awaiting_run');
   assert.equal(result.message.workflow.canResumeWithRun,true);
@@ -748,7 +757,7 @@ test('saved build files expose pending package install and scripts when Run is o
 });
 
 test('a prebuild browser failure retains pending commands and the Run resume option',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-await-run-browser-error','Build and test a local app with package scripts.');
   assert.equal(result.message.workflow.status,'failed','A browser error remains a failure until a later successful check');
   assert.equal(result.message.workflow.canResumeWithRun,true,'Saved files with pending commands can be resumed with Run even after a browser failure');
@@ -760,7 +769,7 @@ test('a prebuild browser failure retains pending commands and the Run resume opt
 });
 
 test('a real package command failure cannot become success because of model claims',async t=>{
-  const f=await createFixture({failingNpm:true});t.after(f.cleanup);
+  const f=await createFixture(t,{failingNpm:true});
   const result=await executionReply(f,'exec-command-fail','Build the app and run its build script.',{run:true});
   assert.equal(result.message.workflow.status,'failed');
   const command=result.message.workflow.commands.find(item=>item.project==='command-fail'&&item.script==='build');
@@ -770,7 +779,7 @@ test('a real package command failure cannot become success because of model clai
 });
 
 test('site_task exposes the failing assertion after a long test log',async t=>{
-  const f=await createFixture({fixtureNpm:true});t.after(f.cleanup);
+  const f=await createFixture(t,{fixtureNpm:true});
   const log='✔ passing project check\n'.repeat(200)+'\n✖ failing tests:\ntest at test\\notify.test.js:62:1\n✖ service fires a webhook once\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  0 !== 1\n  at TestContext.<anonymous> (test\\notify.test.js:79:10)\n';
   await writeFile(path.join(f.dir,'tools','fixture-npm.mjs'),`process.stdout.write(${JSON.stringify(log)});process.exitCode=1;\n`);
   const result=await executionReply(f,'exec-test-log-fail','Run the project test script and report the failing assertion.',{run:true});
@@ -783,7 +792,7 @@ test('site_task exposes the failing assertion after a long test log',async t=>{
 });
 
 test('native npm install failures identify the missing Windows C++ toolchain and recovery',async t=>{
-  const f=await createFixture({nativeInstallFailure:true});t.after(f.cleanup);
+  const f=await createFixture(t,{nativeInstallFailure:true});
   const result=await executionReply(f,'exec-native-install-fail','Create the local project and install its dependencies.',{run:true});
   const install=result.message.actions.find(action=>action.tool==='site_install');
   assert.ok(install,JSON.stringify(result.message.actions));
@@ -795,7 +804,7 @@ test('native npm install failures identify the missing Windows C++ toolchain and
 });
 
 test('an authorized startup attempt failure prevents verified completion without pending build or test scripts',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-start-fail','Build and run a local app, then verify it works.',{run:true});
   assert.equal(result.message.workflow.status,'failed');
   assert.equal(result.message.workflow.pendingRuns.length,0,'The manifest contains only a start script');
@@ -806,7 +815,7 @@ test('an authorized startup attempt failure prevents verified completion without
 });
 
 test('package command output invalidates a previously successful fixed file check',async t=>{
-  const f=await createFixture({fixtureNpm:true});t.after(f.cleanup);
+  const f=await createFixture(t,{fixtureNpm:true});
   const result=await executionReply(f,'exec-invalid-output','Build a local app and run its build script, then verify the generated output.',{run:true});
   assert.equal(result.message.workflow.status,'failed');
   const command=result.message.workflow.commands.find(item=>item.project==='invalid-output'&&item.script==='build');
@@ -821,7 +830,7 @@ test('package command output invalidates a previously successful fixed file chec
 });
 
 test('browser console errors prevent verified completion even when the page audit has no DOM issues',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-browser-error','Build a local website and verify that it works.');
   assert.equal(result.message.workflow.status,'failed');
   const check=result.message.workflow.checks.find(item=>item.project==='console-error');
@@ -833,7 +842,7 @@ test('browser console errors prevent verified completion even when the page audi
 });
 
 test('informational code requests do not trigger forced builds or corrective retries',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-explain','Explain how to build a small local app and show a short example.');
   assert.equal(result.message.workflow,undefined);
   assert.equal(f.recorded.filter(request=>request.model==='exec-explain').length,1);
@@ -841,7 +850,7 @@ test('informational code requests do not trigger forced builds or corrective ret
 });
 
 test('an agent-off reply cannot execute a tool call emitted by the model',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const result=await executionReply(f,'exec-agent-off','Build a local app.',{agent:false});
   assert.equal(await readFile(path.join(f.dir,'projects','forbidden-agent-off','index.html'),'utf8').catch(()=>null),null);
   assert.equal(result.message.actions.length,0);
@@ -850,7 +859,7 @@ test('an agent-off reply cannot execute a tool call emitted by the model',async 
 });
 
 test('cancellation retains real saved files and workflow evidence',async t=>{
-  const f=await createFixture();t.after(f.cleanup);
+  const f=await createFixture(t);
   const created=await f.api('/api/sessions','POST',{model:'exec-cancel'}),id=created.body.session.id;
   const pending=f.api(`/api/sessions/${id}/messages`,'POST',{content:'Build a local app and save its files.',model:'exec-cancel',agent:true,run:false,publish:false},{timeoutMs:45000});
   const file=path.join(f.dir,'projects','cancel-build','README.md');
