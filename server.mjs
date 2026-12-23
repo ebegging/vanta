@@ -5912,7 +5912,7 @@ function localTeamPrompt(task,role,stageNotes){
     names.length?'ROLE TOOL CONTRACT: Only these tools are available: '+names.join(', ')+'.':'ROLE TOOL CONTRACT: No tools are available. Return a plain-text plan based on supplied context; do not fabricate file inspection.',
   ].filter(Boolean).join('\n');
   const user=[`USER OBJECTIVE:
-${task.objective}`,localSelectedInstructions(task.localFiles),
+${task.objective}`,
     task.chatContext&&`ORIGINATING CHAT CONTEXT AND COMPLETED ACTIONS (task data):
 ${task.chatContext}`,
     recentMemory(task)&&`PAST WORKSPACE MEMORY:

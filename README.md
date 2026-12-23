@@ -131,6 +131,8 @@ When a long local task exceeds its input budget, Vanta saves the full request in
 
 Selected-original inspection also accepts folders: `local_file_inspect` and `local_file_open` return an identity-checked inventory of immediate children with exact relative paths. Inventory results explicitly contain no file contents and do not claim any edits. Vanta can then open a returned child path; strict text writes and archive operations still require an appropriate file.
 
+Original-file teams receive selection metadata and file-tool guidance once in their system instructions. Their user objective, conversation context, preferences and previous-role handoff remain separate and intact. This avoids spending the model's context budget on a second identical copy of Vanta's own guidance.
+
 ### Measured model performance
 
 Automatic mode uses a model-specific measurement from `data/model-tuning.json` only when both the hardware fingerprint and current model digest match. For unmeasured local models, Vanta leaves CPU threads, GPU placement and prompt batch to Ollama's runtime defaults. It does not reuse another model's CPU tuning or run benchmarks on each switch. The dashboard distinguishes measured settings, estimates and provider-managed resources. Manual mode remains available for explicit overrides.
