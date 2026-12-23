@@ -17,10 +17,45 @@ function fixture({speculative=false,respond,checkpointError}={}){
   context.localWorkSupport=async()=>({compactLocalWorkMessages});
   context.saveModelCheckpoint=async(request,reason,signal,partialTurn)=>{signal?.throwIfAborted();if(checkpointError)throw checkpointError;observed.checkpoints.push(JSON.parse(JSON.stringify({reason,messages:request.messages,partialTurn})));return {checkpointPath:'data/model-checkpoints/fixture.json',checkpointSha256:'a'.repeat(64),checkpointBytes:123};};
   function directReporter(assistant){Object.assign(context,{assistant,beforeTurn:{content:assistant.content,thinking:assistant.thinking},res:{},streamEvent:(_res,event)=>observed.events.push(event)});return vm.runInContext(section('const reportRecovery=','\n\n    if (!webEnabled && !agentEnabled)')+'reportRecovery',context);}
-  return {observed,directReporter,...vm.runInContext('({selectAdaptiveContext,automaticContextCeiling,prepareLocalPerformance,requestPerformancePolicy,continueLocalOutput,localChatTurn,chatTurn})',context)};
+  vm.runInContext(section('function modelContextLimitFromMetadata(','async function ensurePerformanceModelMetadata('),context);
+  return {observed,directReporter,...vm.runInContext('({selectAdaptiveContext,automaticContextCeiling,prepareLocalPerformance,requestPerformancePolicy,retryPerformanceOptions,modelContextLimitFromMetadata,continueLocalOutput,localChatTurn,chatTurn})',context)};
 }
 const automatic=(overrides={})=>({mode:'auto',provider:'ollama',autoContext:true,autoContextLimit:32768,contextLimit:32768,modelContextLimit:262144,contextLimitKnown:true,...overrides});
 const request=(content='A short local request.',policy=automatic())=>({model:'fixture-local',messages:[{role:'user',content}],options:{temperature:0.25},_performancePolicy:policy});
+
+test('maximum context uses the exact validated model window without adaptive or tier clamps',()=>{
+ const f=fixture();
+ for(const limit of [6144,262144,393216]){
+  const owner={},policy=automatic({contextMode:'max',contextPreference:'max',modelContextLimit:limit,contextLimit:limit}),value=request('Keep the exact model window.',policy),prepared=f.prepareLocalPerformance(value,owner);
+  assert.equal(prepared.options.num_ctx,limit);assert.equal(owner.inferencePerformance.contextDecision,'model-maximum');assert.equal(owner.inferencePerformance.contextMode,'max');assert.equal(owner.inferencePerformance.contextFallback,null);assert.equal(f.requestPerformancePolicy(policy).contextPreference,'max');
+ }
+ const policy=automatic({contextMode:'max',contextLimit:262144}),large=f.prepareLocalPerformance(request('x'.repeat(110000),policy),{});assert.equal(large.options.num_ctx,262144);
+});
+
+test('unknown maximum uses explicitly reported adaptive fallback without inventing model metadata',()=>{
+ const f=fixture(),owner={},prepared=f.prepareLocalPerformance(request('Short request.',automatic({contextMode:'max',contextPreference:'max',modelContextLimit:null,contextLimitKnown:false,contextLimit:16384,autoContextLimit:16384})),owner);
+ assert.equal(prepared.options.num_ctx,4096);assert.equal(owner.inferencePerformance.contextMode,'max');assert.equal(owner.inferencePerformance.contextFallback,'model-context-unavailable');assert.equal(owner.inferencePerformance.contextDecision,'maximum-unavailable-adaptive-fallback');assert.equal(owner.inferencePerformance.modelContextLimit,null);assert.equal(owner.inferencePerformance.contextLimitKnown,false);
+});
+
+test('model context metadata rejects ambiguous, invalid and vision-only limits',()=>{
+ const parse=fixture().modelContextLimitFromMetadata,wrap=model_info=>({model_info});
+ assert.equal(parse(wrap({'general.architecture':'language','language.context_length':262144,'other.context_length':8192,'clip.context_length':1024})),262144);
+ assert.equal(parse(wrap({'language.context_length':393216,'clip.context_length':1024})),393216);
+ for(const info of [{},{'clip.context_length':65536},{'first.context_length':262144,'second.context_length':8192},{'general.architecture':'language','language.context_length':0,'other.context_length':262144},{'general.architecture':'clip','clip.context_length':262144},{'language.context_length':'262144'},{'language.context_length':512.5},{'language.context_length':Infinity},{'language.context_length':Number.MAX_SAFE_INTEGER}])assert.equal(parse(wrap(info)),null);
+});
+
+test('team retry retains symbolic context choices and explicit numeric preferences through partial overrides',()=>{
+ const retry=fixture().retryPerformanceOptions;
+ for(const preference of ['max','auto',262144]){const performance={contextPreference:preference,autoContext:typeof preference!=='number',options:{num_ctx:4096,num_thread:12}},result=retry(performance,{temperature:0.2});assert.equal(result.num_ctx,preference);assert.equal(result.num_thread,12);assert.equal(result.temperature,0.2);assert.equal(performance.options.num_ctx,4096);}
+ assert.equal(retry({autoContext:true,options:{num_ctx:4096}},{}).num_ctx,'auto');assert.equal(retry({autoContext:false,options:{num_ctx:65536}},{}).num_ctx,65536);
+ const alias=retry({contextPreference:'max',options:{num_ctx:4096}},{context:'auto'});assert.equal(alias.num_ctx,undefined);assert.equal(alias.context,'auto');assert.equal(retry({contextPreference:'max'},{num_ctx:8192}).num_ctx,8192);
+});
+
+test('maximum context survives output continuation while ordinary output stays uncapped',async()=>{
+ const f=fixture({respond:index=>index===1?[{message:{content:'First segment. '},done:true,done_reason:'length',eval_count:2}]:[{message:{content:'Finished.'},done:true,eval_count:2}]}),owner={},value=request('Continue the requested response.',automatic({contextMode:'max',contextPreference:'max',contextLimit:262144}));value._preferenceTarget=owner;
+ const result=await f.chatTurn(value,new AbortController().signal);assert.equal(result.content,'First segment. Finished.');assert.equal(f.observed.snapshots.length,2);for(const sent of f.observed.snapshots){assert.equal(sent.options.num_ctx,262144);assert.equal(sent.options.num_predict,-1);assert.ok(Object.keys(sent).every(key=>!key.startsWith('_')));}
+ const planned=planningRequest({},deliberatePlanningPolicy());planned._performancePolicy=automatic({contextMode:'max',contextPreference:'max',contextLimit:262144});planned.options.num_predict=4096;assert.equal(f.prepareLocalPerformance(planned,{}).options.num_predict,4096);
+});
 
 test('automatic allocation follows conservative hardware capacity instead of the advertised model window',()=>{
   const {automaticContextCeiling:ceiling}=fixture(),GiB=1073741824;

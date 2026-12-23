@@ -68,7 +68,8 @@ window.VantaSelfUpdate = (() => {
   const LOCAL_FILES_DRAFTS_KEY = 'vanta.localFiles.drafts.v1';
   const NEW_LOCAL_FILES_KEY = 'new';
   const AUTOMATIC_PERFORMANCE_VERSION = 1;
-  const AUTOMATIC_PERFORMANCE = Object.freeze({profile:'rtx-4k',num_ctx:'auto',num_thread:'auto',num_gpu:'auto',keep_alive:'1h'});
+  const CONTEXT_DEFAULTS_VERSION = 1;
+  const AUTOMATIC_PERFORMANCE = Object.freeze({profile:'rtx-4k',num_ctx:'max',num_thread:'auto',num_gpu:'auto',keep_alive:'1h'});
   const ATOMIC_DEEPSEEK_MODEL = 'hf.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF:IQ1_M';
   const PREFERRED_MODELS = ['vanta-open:14b', 'huihui_ai/qwen3.5-abliterated:9b', 'huihui_ai/qwen3-abliterated:14b', 'huihui_ai/Qwen3.8-abliterated:27b-q4_K_M', 'vanta-action:14b', 'qwen3:14b', 'qwen3.8:27b', 'gemma4:12b-it-q4_K_M', 'qwen3:8b', 'qwen3.5:4b', 'qwen2.5:72b', 'llama3.3:70b', ATOMIC_DEEPSEEK_MODEL, 'deepseek-v4.1-flash:1017-cloud'];
   const HARDWARE_PROFILES = {
@@ -174,11 +175,16 @@ window.VantaSelfUpdate = (() => {
     for(const [name,value] of Object.entries(saved.manualPerformanceByModel||{}).slice(0,100))if(validPerformanceModel(name)&&value&&typeof value==='object')manualByModel[name]=normalizeManualPerformance(value);
     if(validPerformanceModel(saved.model)&&!Object.hasOwn(manualByModel,saved.model))manualByModel[saved.model]=manual;
     const automatic=saved.automaticPerformanceVersion===AUTOMATIC_PERFORMANCE_VERSION?saved.automaticPerformance!==false:true;
+    // Migrate the former automatic default once; explicit context choices remain independent of CPU/GPU tuning.
+    const savedContext=normalizeContext(saved.num_ctx,null);
+    const migrateContext=saved.contextDefaultsVersion!==CONTEXT_DEFAULTS_VERSION;
+    const automaticContext=migrateContext&&automatic&&(savedContext===null||savedContext==='auto')?'max':normalizeContext(saved.automaticContext,automatic?savedContext??'max':'max');
     return {
         capabilityDefaultsVersion: CAPABILITY_DEFAULTS_VERSION,
         automaticPerformanceVersion:AUTOMATIC_PERFORMANCE_VERSION,automaticPerformance:automatic,manualPerformanceByModel:manualByModel,
+        contextDefaultsVersion:CONTEXT_DEFAULTS_VERSION,automaticContext,
         temperature: Number.isFinite(Number(saved.temperature)) ? Math.min(2, Math.max(0, Number(saved.temperature))) : 0.7,
-        num_ctx: saved.num_ctx==='auto'?'auto':[2048,4096,8192,16384,32768,65536,131072].includes(Number(saved.num_ctx)) ? Number(saved.num_ctx) : 'auto',
+        num_ctx: normalizeContext(saved.num_ctx),
         profile: HARDWARE_PROFILES[saved.profile] ? saved.profile : 'rtx-4k',
         num_thread: ['auto','1','2','4','8','12','16','24','32'].includes(String(saved.num_thread)) ? (saved.num_thread === 'auto' ? 'auto' : Number(saved.num_thread)) : 'auto',
         num_gpu: ['auto','0','16','32','48'].includes(String(saved.num_gpu)) ? String(saved.num_gpu) : 'auto',
@@ -193,25 +199,27 @@ window.VantaSelfUpdate = (() => {
         systemInstructions: typeof saved.systemInstructions === 'string' ? saved.systemInstructions.slice(0,6000) : '',
         publish: migrateCapabilities || saved.publish !== false,
         model: typeof saved.model === 'string' ? saved.model : '',
-        ...(automatic?AUTOMATIC_PERFORMANCE:{}),
+        ...(automatic?{...AUTOMATIC_PERFORMANCE,num_ctx:automaticContext}:{}),
       };
   }
 
   function validPerformanceModel(name){return typeof name==='string'&&/^[A-Za-z0-9_.:/-]{1,200}$/.test(name)&&!['__proto__','constructor','prototype'].includes(name);}
-  function normalizeManualPerformance(value={}){return {profile:HARDWARE_PROFILES[value.profile]?value.profile:'rtx-4k',num_ctx:value.num_ctx==='auto'?'auto':[2048,4096,8192,16384,32768,65536,131072].includes(Number(value.num_ctx))?Number(value.num_ctx):4096,num_thread:['auto','1','2','4','8','12','16','24','32'].includes(String(value.num_thread))?(value.num_thread==='auto'?'auto':Number(value.num_thread)):'auto',num_gpu:['auto','0','16','32','48'].includes(String(value.num_gpu))?String(value.num_gpu):'auto',keep_alive:['30m','1h','4h','-1'].includes(value.keep_alive)?value.keep_alive:'1h'};}
+  function normalizeContext(value,fallback='max'){return ['max','auto'].includes(value)?value:[2048,4096,8192,16384,32768,65536,131072].includes(Number(value))?Number(value):fallback;}
+  function normalizeManualPerformance(value={}){return {profile:HARDWARE_PROFILES[value.profile]?value.profile:'rtx-4k',num_ctx:normalizeContext(value.num_ctx),num_thread:['auto','1','2','4','8','12','16','24','32'].includes(String(value.num_thread))?(value.num_thread==='auto'?'auto':Number(value.num_thread)):'auto',num_gpu:['auto','0','16','32','48'].includes(String(value.num_gpu))?String(value.num_gpu):'auto',keep_alive:['30m','1h','4h','-1'].includes(value.keep_alive)?value.keep_alive:'1h'};}
   function rememberManualPerformance(model=state.selectedModel){if(validPerformanceModel(model))settings.manualPerformanceByModel[model]=normalizeManualPerformance(settings);}
-  function effectivePerformance(){return {...(settings.automaticPerformance?AUTOMATIC_PERFORMANCE:normalizeManualPerformance(settings)),performance_mode:settings.automaticPerformance?'auto':'manual'};}
+  function automaticPerformanceSettings(){return {...AUTOMATIC_PERFORMANCE,num_ctx:normalizeContext(settings.automaticContext)};}
+  function effectivePerformance(){return {...(settings.automaticPerformance?automaticPerformanceSettings():normalizeManualPerformance(settings)),performance_mode:settings.automaticPerformance?'auto':'manual'};}
   function selectModelPerformance(model){
     const previous=state.selectedModel;
     if(previous!==model&&!settings.automaticPerformance)rememberManualPerformance(previous);
     state.selectedModel=model;
-    Object.assign(settings,settings.automaticPerformance?AUTOMATIC_PERFORMANCE:settings.manualPerformanceByModel[model]||normalizeManualPerformance());
+    Object.assign(settings,settings.automaticPerformance?automaticPerformanceSettings():settings.manualPerformanceByModel[model]||normalizeManualPerformance());
     updateSettingsUI();
   }
   function setAutomaticPerformance(enabled){
     if(enabled&&!settings.automaticPerformance)rememberManualPerformance();
     settings.automaticPerformance=enabled;
-    Object.assign(settings,enabled?AUTOMATIC_PERFORMANCE:settings.manualPerformanceByModel[state.selectedModel]||normalizeManualPerformance());
+    Object.assign(settings,enabled?automaticPerformanceSettings():settings.manualPerformanceByModel[state.selectedModel]||normalizeManualPerformance());
     updateSettingsUI();renderPerformanceHint();saveSettings();
     document.dispatchEvent(new CustomEvent('vanta-performance-updated'));
   }
@@ -1270,6 +1278,11 @@ window.VantaSelfUpdate = (() => {
     const automaticModels=perf?.automatic?.models,hasAutomaticModels=automaticModels&&typeof automaticModels==='object'&&!Array.isArray(automaticModels);
     const automatic=Object.entries(hasAutomaticModels?automaticModels:{}).find(([name])=>name.toLowerCase()===String(state.selectedModel).toLowerCase())?.[1];
     const provider=['sol','astra'].includes(state.cloudMode)?'openai':automatic?.provider||(isOllamaCloudModel()?'ollama-cloud':isStrataModel()?'strata':isLMStudioModel()?'lmstudio':'ollama');
+    const modelLimit=Number(automatic?.modelContextLimit),modelLimitKnown=automatic?.contextLimitKnown===true&&Number.isSafeInteger(modelLimit)&&modelLimit>0;
+    if(settings.num_ctx==='max'&&els.contextValue)els.contextValue.textContent=provider==='ollama'&&modelLimitKnown?`Maximum · ${modelLimit.toLocaleString()} tokens`:'Maximum · model limit';
+    const contextHint=()=>settings.num_ctx==='max'
+      ?(modelLimitKnown?`Maximum context requests this model's reported limit: ${modelLimit.toLocaleString()} tokens.`:'Maximum context selected; the model limit is not reported yet. Vanta uses a fallback context until the runtime reports that limit.')+' Larger context can use more RAM/VRAM and slow generation.'
+      :settings.num_ctx==='auto'?'Auto context fits the actual request, including tools and images.':`Requested context: ${settings.num_ctx.toLocaleString()} tokens.`;
     if(settings.automaticPerformance){
       const measured=!hasAutomaticModels&&tuning?.available===true&&tuning?.hardwareMatched===true?Object.entries(tuning.models||{}).find(([name])=>name.toLowerCase()===String(state.selectedModel).toLowerCase())?.[1]:null;
       const threads=Number(automatic?.num_thread??measured?.num_thread),valid=Number.isSafeInteger(threads)&&threads>=1&&threads<=32,source=automatic?.source||(measured?'measured':'estimated');
@@ -1283,8 +1296,8 @@ window.VantaSelfUpdate = (() => {
       const pieces=['Automatic settings follow the selected model on every switch.'];
       pieces.push(valid?`${source==='measured'?'Measured':'Estimated'} CPU setting: ${threads} threads.`:'The local runtime selects CPU threads for this model; no matching benchmark is assumed.');
       const batch=Number(automatic?.num_batch??measured?.num_batch);if(Number.isSafeInteger(batch)&&batch>0)pieces.push(`Prompt batch setting: ${batch}.`);
-      pieces.push('GPU placement is automatic. Context fits the actual request, including tools and images.');
-      const limit=Number(automatic?.contextLimit);if(automatic?.contextLimitKnown!==false&&Number.isSafeInteger(limit)&&limit>0)pieces.push(`Automatic context cap: ${limit.toLocaleString()} tokens.`);
+      pieces.push('GPU placement is automatic. '+contextHint());
+      const limit=Number(automatic?.autoContextLimit);if(settings.num_ctx==='auto'&&Number.isSafeInteger(limit)&&limit>0)pieces.push(`Auto fit context cap: ${limit.toLocaleString()} tokens.`);
       if(typeof automatic?.summary==='string'&&automatic.summary.trim())pieces.push(automatic.summary.slice(0,500));
       els.performanceHint.textContent=pieces.join(' ');return;
     }
@@ -1304,7 +1317,7 @@ window.VantaSelfUpdate = (() => {
       pieces.push(settings.num_thread==='auto'?`Auto CPU uses ${Number.isSafeInteger(fallback)&&fallback>0?`the detected ${fallback}-thread setting`:'the detected default'}.`:`Manual CPU setting: ${settings.num_thread} threads.`);
     }else pieces.push('Automatic CPU settings use the detected default until a matching hardware measurement is available.');
     const plain=Number(tuning?.context?.default)||4096,agent=Number(tuning?.context?.agentMin)||16384;
-    pieces.push(settings.num_ctx==='auto'?`Auto context fits the request: starts at ${plain.toLocaleString()} tokens for plain chat and at least ${agent.toLocaleString()} with tools.`:`Context is manually set to ${settings.num_ctx.toLocaleString()} tokens.`);
+    pieces.push(settings.num_ctx==='auto'?`Auto context fits the request: starts at ${plain.toLocaleString()} tokens for plain chat and at least ${agent.toLocaleString()} with tools.`:contextHint());
     els.performanceHint.textContent=pieces.join(' ');
   }
 
@@ -1427,7 +1440,7 @@ window.VantaSelfUpdate = (() => {
     if (state.streaming) { showToast('Stop the current response before starting a new chat.'); return; }
     state.cloudMode = 'local'; renderCloudControls();
     settings.agent = true;
-    if(settings.automaticPerformance)Object.assign(settings,AUTOMATIC_PERFORMANCE);
+    if(settings.automaticPerformance)Object.assign(settings,automaticPerformanceSettings());
     updateSettingsUI(); saveSettings();
     state.current = null; state.currentId = null; state.openMenu = null;
     localFilesBySession.delete(NEW_LOCAL_FILES_KEY);localFileDrafts.delete(NEW_LOCAL_FILES_KEY);saveLocalFileDrafts();
@@ -2640,14 +2653,15 @@ window.VantaSelfUpdate = (() => {
     els.temperatureValue.textContent = Number(settings.temperature).toFixed(1);
     els.temperature.style.background = `linear-gradient(90deg,#a995ed ${settings.temperature / 2 * 100}%,#383942 ${settings.temperature / 2 * 100}%)`;
     els.context.value = String(settings.num_ctx);
-    els.contextValue.textContent = settings.num_ctx==='auto'?'Auto · fit this task':`${settings.num_ctx.toLocaleString()} tokens`;
+    els.contextValue.textContent = settings.num_ctx==='max'?'Maximum · model limit':settings.num_ctx==='auto'?'Auto · fit this task':`${settings.num_ctx.toLocaleString()} tokens`;
     els.hardwareProfile.value = settings.profile;
     els.cpuThreads.value = String(settings.num_thread);
     els.gpuLayers.value = settings.num_gpu;
     els.keepAlive.value = settings.keep_alive;
     if(els.automaticPerformance)els.automaticPerformance.checked=settings.automaticPerformance;
     const automaticProfile=els.hardwareProfile?.querySelector('option[value="rtx-4k"]');if(automaticProfile)automaticProfile.textContent=settings.automaticPerformance?'Automatic · selected model':'RTX balanced · 4K (default)';
-    for(const control of [els.context,els.hardwareProfile,els.cpuThreads,els.gpuLayers,els.keepAlive])if(control)control.disabled=settings.automaticPerformance;
+    els.context.disabled=false;
+    for(const control of [els.hardwareProfile,els.cpuThreads,els.gpuLayers,els.keepAlive])if(control)control.disabled=settings.automaticPerformance;
     if(els.automaticPerformanceState)els.automaticPerformanceState.textContent=settings.automaticPerformance?'Automatic':'Manual';
     els.thinkingMode.checked = settings.think;
     els.webToggle.setAttribute('aria-pressed', String(settings.web));
@@ -2825,7 +2839,7 @@ window.VantaSelfUpdate = (() => {
     els.send.addEventListener('click', submitMessage);
     els.stop.addEventListener('click', stopGeneration);
     els.temperature.addEventListener('input', () => { settings.temperature = Number(els.temperature.value); updateSettingsUI(); saveSettings(); });
-    els.context.addEventListener('change', () => { settings.num_ctx = els.context.value==='auto'?'auto':Number(els.context.value); updateSettingsUI(); renderPerformanceHint(); saveSettings(); });
+    els.context.addEventListener('change', () => { settings.num_ctx=normalizeContext(els.context.value);if(settings.automaticPerformance)settings.automaticContext=settings.num_ctx;updateSettingsUI();renderPerformanceHint();saveSettings();document.dispatchEvent(new CustomEvent('vanta-performance-updated')); });
     els.hardwareProfile.addEventListener('change', () => {
       settings.profile = els.hardwareProfile.value;
       Object.assign(settings,HARDWARE_PROFILES[settings.profile]);
@@ -2844,7 +2858,6 @@ window.VantaSelfUpdate = (() => {
       if (!settings.agent) {
         if (settings.publish) request('/api/public/stop-all', {method:'POST',body:'{}'}).catch(error => showToast(`Could not stop shares: ${error.message}`));
       }
-      if (settings.agent && settings.num_ctx < 8192) settings.num_ctx = 8192;
       updateSettingsUI(); saveSettings();
       showToast(settings.agent ? 'Agent tools enabled · may create/edit files inside projects/.' : 'Agent tools off for this conversation. New chats start enabled. Existing previews remain running.');
     });

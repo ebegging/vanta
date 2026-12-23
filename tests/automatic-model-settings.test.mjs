@@ -30,6 +30,7 @@ const shows={
 async function freePort(){const s=net.createServer();await new Promise((resolve,reject)=>s.once('error',reject).listen(0,'127.0.0.1',resolve));const port=s.address().port;await new Promise(resolve=>s.close(resolve));return port;}
 async function until(check,message){for(let i=0;i<300;i++){if(await check())return;await wait(50);}throw Error(message);}
 async function fixture(t,{delayMs=0,failRoleOnce=null}={}){
+ const advertisedModels=structuredClone(models),metadata=structuredClone(shows);
  const home=await mkdtemp(path.join(os.tmpdir(),'vanta-auto-model-settings-'));
  for(const file of ['server.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(source,file),path.join(home,file));
  for(const folder of ['public','tools'])await cp(path.join(source,folder),path.join(home,folder),{recursive:true});
@@ -37,11 +38,11 @@ async function fixture(t,{delayMs=0,failRoleOnce=null}={}){
  const calls=[],requests=[],showCalls=[];let active=0,maximum=0;
  const mock=http.createServer(async(req,res)=>{
   res.setHeader('content-type','application/json');requests.push({method:req.method,url:req.url});
-  if(req.url==='/api/tags')return res.end(JSON.stringify({models}));
+  if(req.url==='/api/tags')return res.end(JSON.stringify({models:advertisedModels}));
   if(req.url==='/api/ps')return res.end('{"models":[]}');
   if(req.url==='/api/version')return res.end('{"version":"0.40.15"}');
   let text='';for await(const part of req)text+=part;const body=text?JSON.parse(text):{};
-  if(req.url==='/api/show'){const model=body.model||body.name;showCalls.push(model);if(shows[model])return res.end(JSON.stringify(shows[model]));res.statusCode=404;return res.end('{"error":"Unknown fixture model metadata"}');}
+  if(req.url==='/api/show'){const model=body.model||body.name;showCalls.push(model);if(metadata[model])return res.end(JSON.stringify(metadata[model]));res.statusCode=404;return res.end('{"error":"Unknown fixture model metadata"}');}
   if(req.url!=='/api/chat'){res.statusCode=404;return res.end('{"error":"No fixture endpoint"}');}
   calls.push(body);active++;maximum=Math.max(maximum,active);
   try{if(delayMs)await wait(delayMs);res.setHeader('content-type','application/x-ndjson');const role=body.messages.find(message=>message.role==='system')?.content.match(/Your role is ([^.]+)\./)?.[1];if(failRoleOnce&&role===failRoleOnce){failRoleOnce=null;res.end(JSON.stringify({error:'Deliberate isolated Review inference failure for retry verification.'})+'\n');return;}res.end(JSON.stringify({message:{role:'assistant',content:'Isolated model settings check complete.'},done:true,prompt_eval_count:32,eval_count:8,eval_duration:1000000,total_duration:2000000})+'\n');}finally{active--;}
@@ -60,19 +61,38 @@ async function fixture(t,{delayMs=0,failRoleOnce=null}={}){
   const response=await api('/api/sessions/'+id+'/messages','POST',body);assert.equal(response.status,200,response.text);const events=parseEvents(response.text),done=events.findLast(e=>e.type==='done');assert.ok(done,response.text);if(expectCompleted)assert.equal(done.message.responseState,'completed',response.text);return {id,done,events};
  }
  async function calibrate({match=true,digest=DIGEST}={}){const status=await api('/api/status');assert.equal(status.status,200,status.text);await writeFile(path.join(home,'data/model-tuning.json'),JSON.stringify({schema:1,hardwareFingerprint:match?status.data.performance.hardwareFingerprint:'0'.repeat(64),models:{[QWEN]:{num_thread:8,num_batch:512,modelDigest:digest,measuredAt:'2026-11-07T00:00:00Z'}}}));return (await api('/api/status')).data;}
- return {home,api,chat,calibrate,calls,requests,showCalls,max:()=>maximum,logs:()=>log};
+ return {home,api,chat,calibrate,calls,requests,showCalls,models:advertisedModels,metadata,max:()=>maximum,logs:()=>log};
 }
 
-test('automatic mode overrides stale global hardware values for the selected model without changing thinking or temperature',async t=>{
+test('automatic hardware preserves explicit numeric context, thinking and temperature while selecting CPU and GPU settings',async t=>{
  const f=await fixture(t);await f.calibrate();
  const result=await f.chat({options:{num_ctx:131072,num_thread:32,num_gpu:0,num_batch:2048,temperature:0.35,think:true},keep_alive:-1});
- const sent=f.calls.at(-1);assert.equal(sent.model,QWEN);assert.equal(sent.options.num_thread,8);assert.equal(sent.options.num_batch,512);assert.equal(sent.options.num_ctx,4096);assert.equal('num_gpu' in sent.options,false);assert.equal(sent.think,true);assert.equal(sent.options.temperature,0.35);assert.equal(sent.keep_alive,'1h');
- assert.equal(result.done.message.inferencePerformance.contextMode,'auto');assert.ok(Object.keys(sent).every(k=>!k.startsWith('_')));assert.equal('performance_mode' in sent,false);
+ const sent=f.calls.at(-1);assert.equal(sent.model,QWEN);assert.equal(sent.options.num_thread,8);assert.equal(sent.options.num_batch,512);assert.equal(sent.options.num_ctx,131072);assert.equal('num_gpu' in sent.options,false);assert.equal(sent.think,true);assert.equal(sent.options.temperature,0.35);assert.equal(sent.keep_alive,'1h');
+ assert.equal(result.done.message.inferencePerformance.contextMode,'manual');assert.equal(result.done.message.inferencePerformance.contextPreference,131072);assert.ok(Object.keys(sent).every(k=>!k.startsWith('_')));assert.equal('performance_mode' in sent,false);
 });
 
 test('explicit manual mode and legacy API callers preserve deliberate numeric overrides',async t=>{
  const f=await fixture(t);await f.calibrate();
  for(const mode of [{performance_mode:'manual'},{legacy:true}]){await f.chat({...mode,options:{num_ctx:65536,num_thread:12,num_gpu:16,num_batch:256,think:true},keep_alive:-1});const sent=f.calls.at(-1);assert.equal(sent.options.num_ctx,65536);assert.equal(sent.options.num_thread,12);assert.equal(sent.options.num_gpu,16);assert.equal(sent.options.num_batch,256);assert.equal(sent.keep_alive,-1);assert.equal(sent.think,true);}
+});
+
+test('chat defaults to the model maximum while Auto fit, numeric and explicit profile choices remain available',async t=>{
+ const f=await fixture(t);
+ const first=await f.chat();assert.equal(f.calls.at(-1).options.num_ctx,262144);assert.equal(f.calls.at(-1).options.num_predict,-1);assert.equal(first.done.message.inferencePerformance.contextMode,'max');
+ await f.chat({legacy:true});assert.equal(f.calls.at(-1).options.num_ctx,262144);
+ await f.chat({performance_mode:'manual',options:{num_thread:12}});assert.equal(f.calls.at(-1).options.num_ctx,262144);assert.equal(f.calls.at(-1).options.num_thread,12);
+ await f.chat({options:{num_ctx:'auto'}});assert.equal(f.calls.at(-1).options.num_ctx,4096);
+ await f.chat({options:{num_ctx:262144}});assert.equal(f.calls.at(-1).options.num_ctx,262144);
+ await f.chat({performance_mode:'manual',profile:'rtx-8k'});assert.equal(f.calls.at(-1).options.num_ctx,8192);
+ await f.chat({performance_mode:'manual',profile:'rtx-8k',options:{num_ctx:'max'}});assert.equal(f.calls.at(-1).options.num_ctx,262144);
+ const unknown=await f.chat({model:UNKNOWN});assert.equal(unknown.done.message.inferencePerformance.contextFallback,'model-context-unavailable');assert.equal(unknown.done.message.inferencePerformance.contextLimitKnown,false);
+});
+
+test('a changed model digest refreshes nonstandard maximum context and reports numeric model-cap adjustments',async t=>{
+ const f=await fixture(t),first=await f.chat();assert.equal(f.calls.at(-1).options.num_ctx,262144);const reads=f.showCalls.length;
+ f.models.find(model=>model.name===QWEN).digest='f'.repeat(64);f.metadata[QWEN].model_info['qwen35.context_length']=393216;await f.api('/api/status');
+ await f.chat({sessionId:first.id});assert.equal(f.calls.at(-1).options.num_ctx,393216);assert.ok(f.showCalls.length>reads);
+ const manual=await f.chat({options:{num_ctx:524288}});assert.equal(f.calls.at(-1).options.num_ctx,393216);assert.equal(manual.done.message.inferencePerformance.contextPreference,524288);assert.equal(manual.done.message.inferencePerformance.contextDecision,'manual-model-limit');
 });
 
 test('switching models does not carry Qwen calibration or stale manual offload into other automatic models',async t=>{
@@ -96,9 +116,9 @@ test('automatic context refuses tool schemas that exceed the advertised smaller 
 test('the automatic inventory distinguishes measured, estimated and provider-managed settings without inventing an optimum',async t=>{
  const f=await fixture(t);await f.calibrate();await f.chat({model:QWEN});await f.chat({model:SMALL});await f.chat({model:UNKNOWN});
  const status=await f.api('/api/status');assert.equal(status.data.performance.defaultMode,'auto');const automatic=status.data.performance.automatic.models;
- assert.equal(automatic[QWEN].source,'measured');assert.equal(automatic[QWEN].num_thread,8);assert.equal(automatic[QWEN].contextLimitKnown,true);assert.equal(automatic[QWEN].modelContextLimit,262144);assert.ok([16384,32768,65536].includes(automatic[QWEN].autoContextLimit));assert.equal(automatic[QWEN].contextLimit,automatic[QWEN].autoContextLimit);
+ assert.equal(automatic[QWEN].source,'measured');assert.equal(automatic[QWEN].num_thread,8);assert.equal(automatic[QWEN].contextLimitKnown,true);assert.equal(automatic[QWEN].modelContextLimit,262144);assert.ok([16384,32768,65536].includes(automatic[QWEN].autoContextLimit));assert.equal(automatic[QWEN].contextLimit,262144);assert.equal(automatic[QWEN].contextMode,'max');assert.equal(status.data.performance.defaultContextMode,'max');
  assert.equal(automatic[SMALL].source,'estimated');assert.equal('num_thread' in automatic[SMALL],false);assert.equal(automatic[SMALL].contextLimit,8192);assert.equal(automatic[SMALL].gpu,'auto');
- assert.equal(automatic[UNKNOWN].source,'estimated');assert.equal(automatic[UNKNOWN].contextLimitKnown,false);assert.ok([16384,32768].includes(automatic[UNKNOWN].contextLimit));assert.equal(automatic[UNKNOWN].modelContextLimit,null);assert.equal(automatic[UNKNOWN].metadataStatus,'unknown');assert.equal('num_thread' in automatic[UNKNOWN],false);
+ assert.equal(automatic[UNKNOWN].source,'estimated');assert.equal(automatic[UNKNOWN].contextLimitKnown,false);assert.ok([16384,32768].includes(automatic[UNKNOWN].contextLimit));assert.equal(automatic[UNKNOWN].modelContextLimit,null);assert.equal(automatic[UNKNOWN].metadataStatus,'unknown');assert.equal(automatic[UNKNOWN].contextFallback,'model-context-unavailable');assert.match(automatic[UNKNOWN].contextSummary,/maximum is unavailable/);assert.equal('num_thread' in automatic[UNKNOWN],false);
  assert.equal(automatic[CLOUD].source,'provider-managed');assert.equal(automatic[CLOUD].provider,'ollama-cloud');assert.equal('num_thread' in automatic[CLOUD],false);assert.equal('gpu' in automatic[CLOUD],false);
 });
 
@@ -126,18 +146,19 @@ test('a changed model digest or different hardware cannot be described as measur
  status=await f.calibrate({match:false});reply=await f.chat();assert.equal(status.performance.tuning.hardwareMatched,false);assert.equal(reply.done.message.inferencePerformance.calibrated,false);
 });
 
-test('automatic settings are inherited by all six roles instead of retaining a stale manual team profile',async t=>{
+test('maximum context defaults and automatic hardware are inherited by all six roles',async t=>{
  const f=await fixture(t);await f.calibrate();
- const made=await f.api('/api/teams','POST',{type:'project',project:'automatic-model-team',objective:'Build the requested local project and report actual checks.',model:QWEN,performance_mode:'auto',profile:'ram-70b',run:false,web:false,computer:false,publish:false,options:{num_ctx:131072,num_thread:32,num_gpu:0,num_batch:2048,think:false}});assert.equal(made.status,201,made.text);
+ const made=await f.api('/api/teams','POST',{type:'project',project:'automatic-model-team',objective:'Build the requested local project and report actual checks.',model:QWEN,performance_mode:'auto',profile:'ram-70b',run:false,web:false,computer:false,publish:false,options:{num_thread:32,num_gpu:0,num_batch:2048,think:false}});assert.equal(made.status,201,made.text);
  let task;await until(async()=>{task=(await f.api('/api/teams/'+made.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Automatic team did not finish. '+f.logs());
  assert.equal(task.steps.length,6);assert.ok(task.steps.every(s=>s.status==='completed'));
- const roles=f.calls.filter(call=>call.messages.some(message=>message.role==='system'&&/Your role is/.test(message.content)));assert.equal(roles.length,6);for(const call of roles){assert.equal(call.model,QWEN);assert.equal(call.options.num_thread,8);assert.equal(call.options.num_batch,512);assert.equal('num_gpu' in call.options,false);assert.ok(call.options.num_ctx<131072);assert.equal(call.think,false);}
+ assert.equal(task.performance.contextPreference,'max');assertAutomaticRoleRequests(f.calls);
+  for(const call of f.calls){const system=call.messages.find(message=>message.role==='system')?.content||'';if(/Your role is/.test(system)&&!/Your role is Orchestrator\./.test(system)){assert.match(system,/context preference max; model-reported maximum 262144 tokens; actual context is selected for each inference/);assert.doesNotMatch(system,/; context 4096;/);}}
 });
 
 async function finishedTask(f,id){let task;await until(async()=>{task=(await f.api('/api/teams/'+id)).data.task;return !['queued','running'].includes(task.status);},'Retry fixture team did not finish. '+f.logs());return task;}
-function assertAutomaticRoleRequests(calls){
+function assertAutomaticRoleRequests(calls,context=262144){
  const roles=calls.filter(call=>call.messages.some(message=>message.role==='system'&&/Your role is/.test(message.content)));assert.equal(roles.length,6);
- for(const call of roles){assert.equal(call.model,QWEN);assert.equal(call.options.num_thread,8);assert.equal(call.options.num_batch,512);assert.equal('num_gpu' in call.options,false);assert.ok(call.options.num_ctx<131072);assert.ok(call.options.num_ctx>=(call.tools?.length?16384:4096));assert.equal(call.keep_alive,'1h');assert.equal(call.think,false);assert.ok(Object.keys(call).every(key=>!key.startsWith('_')));}
+ for(const call of roles){assert.equal(call.model,QWEN);assert.equal(call.options.num_thread,8);assert.equal(call.options.num_batch,512);assert.equal('num_gpu' in call.options,false);assert.equal(call.options.num_ctx,context);assert.equal(call.keep_alive,'1h');assert.equal(call.think,false);assert.ok(Object.keys(call).every(key=>!key.startsWith('_')));const planner=call.messages.some(message=>message.role==='system'&&/Your role is Orchestrator\./.test(message.content));assert.equal(call.options.num_predict,planner?1536:-1);}
 }
 
 test('retrying a failed old Manual task with explicit Auto discards its stale hardware settings',async t=>{
@@ -145,16 +166,16 @@ test('retrying a failed old Manual task with explicit Auto discards its stale ha
  const made=await f.api('/api/teams','POST',{type:'project',project:'manual-retry-team',objective:'Build the requested local project and report its actual checks.',model:QWEN,performance_mode:'manual',profile:'ram-70b',run:false,web:false,computer:false,publish:false,keep_alive:-1,options:{num_ctx:131072,num_thread:32,num_gpu:0,num_batch:2048,think:false}});assert.equal(made.status,201,made.text);
  const original=await finishedTask(f,made.data.task.id);assert.equal(original.status,'failed');assert.equal(original.performance.mode,'manual');assert.equal(original.performance.options.num_ctx,131072);assert.equal(original.performance.options.num_thread,32);assert.equal(original.performance.options.num_gpu,0);assert.equal(original.steps.find(step=>step.id==='reviewer').status,'failed');
  const before=f.calls.length,retried=await f.api('/api/teams/'+original.id+'/retry','POST',{performance_mode:'auto'});assert.equal(retried.status,201,retried.text);assert.notEqual(retried.data.task.id,original.id);assert.equal(retried.data.task.model,QWEN);assert.equal(retried.data.task.project,original.project);
- const current=await finishedTask(f,retried.data.task.id);assert.equal(current.performance.mode,'auto');assert.equal(current.performance.autoContext,true);assert.equal(current.status,'completed');assert.ok(current.steps.every(step=>step.status==='completed'));assertAutomaticRoleRequests(f.calls.slice(before));
+ const current=await finishedTask(f,retried.data.task.id);assert.equal(current.performance.mode,'auto');assert.equal(current.performance.autoContext,false);assert.equal(current.performance.contextPreference,131072);assert.equal(current.status,'completed');assert.ok(current.steps.every(step=>step.status==='completed'));assertAutomaticRoleRequests(f.calls.slice(before),131072);
  const retained=(await f.api('/api/teams/'+original.id)).data.task;assert.equal(retained.status,'failed');assert.equal(retained.performance.mode,'manual');assert.equal(retained.performance.options.num_thread,32,'Retry must not rewrite the historical failed task.');
 });
 
 test('retrying a failed Auto task without a new mode retains automatic settings for all six roles',async t=>{
  const f=await fixture(t,{failRoleOnce:'Review agent'});await f.calibrate();
- const made=await f.api('/api/teams','POST',{type:'project',project:'auto-retry-team',objective:'Build the requested local project and report its actual checks.',model:QWEN,performance_mode:'auto',profile:'ram-70b',run:false,web:false,computer:false,publish:false,options:{num_ctx:131072,num_thread:32,num_gpu:0,num_batch:2048,think:false}});assert.equal(made.status,201,made.text);
+ const made=await f.api('/api/teams','POST',{type:'project',project:'auto-retry-team',objective:'Build the requested local project and report its actual checks.',model:QWEN,performance_mode:'auto',profile:'ram-70b',run:false,web:false,computer:false,publish:false,options:{num_ctx:'max',num_thread:32,num_gpu:0,num_batch:2048,think:false}});assert.equal(made.status,201,made.text);
  const original=await finishedTask(f,made.data.task.id);assert.equal(original.status,'failed');assert.equal(original.performance.mode,'auto');assert.equal(original.performance.options.num_thread,8);
- const before=f.calls.length,retried=await f.api('/api/teams/'+original.id+'/retry','POST',{});assert.equal(retried.status,201,retried.text);assert.notEqual(retried.data.task.id,original.id);
- const current=await finishedTask(f,retried.data.task.id);assert.equal(current.performance.mode,'auto');assert.equal(current.performance.autoContext,true);assert.equal(current.status,'completed');assert.ok(current.steps.every(step=>step.status==='completed'));assertAutomaticRoleRequests(f.calls.slice(before));
+ const before=f.calls.length,retried=await f.api('/api/teams/'+original.id+'/retry','POST',{options:{temperature:0.4}});assert.equal(retried.status,201,retried.text);assert.notEqual(retried.data.task.id,original.id);
+ const current=await finishedTask(f,retried.data.task.id);assert.equal(current.performance.mode,'auto');assert.equal(current.performance.autoContext,true);assert.equal(current.performance.contextPreference,'max');assert.equal(current.status,'completed');assert.ok(current.steps.every(step=>step.status==='completed'));assertAutomaticRoleRequests(f.calls.slice(before));
 });
 
 test('automatic model choices retain the single shared inference slot',async t=>{

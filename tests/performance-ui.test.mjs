@@ -50,20 +50,20 @@ async function fixture(t,{saved={},tuning=measured,loaded=[]}={}){
  return {page,status,session,calls,chatBodies,errors,external,refresh,send};
 }
 
-test('new settings use adaptive context and measured CPU defaults without changing model or thinking',options,async t=>{
+test('new settings use maximum context and measured CPU defaults without changing model or thinking',options,async t=>{
  const f=await fixture(t),{page}=f;
- assert.equal(await page.locator('#context-size').inputValue(),'auto');assert.equal(await page.locator('#context-value').textContent(),'Auto · fit this task');
+ assert.equal(await page.locator('#context-size').inputValue(),'max');assert.equal(await page.locator('#context-value').textContent(),'Maximum · model limit');assert.equal(await page.locator('#context-size').isDisabled(),false);
  assert.match(await page.locator('#cpu-threads option[value="auto"]').textContent(),/measured 12 threads/);
- assert.match(await page.locator('#performance-hint').textContent(),/Automatic settings follow.*Measured CPU setting: 12.*GPU placement is automatic.*Context fits/);assert.match(await page.locator('#performance-hint').textContent(),/Prompt batch setting: 256/);
+ assert.match(await page.locator('#performance-hint').textContent(),/Automatic settings follow.*Measured CPU setting: 12.*GPU placement is automatic.*Maximum context selected.*model limit is not reported/);assert.match(await page.locator('#performance-hint').textContent(),/Prompt batch setting: 256/);
  assert.equal(await page.locator('#thinking-mode').isChecked(),true);assert.equal(await page.locator('#composer-model').inputValue(),MODEL);
- const body=await f.send();assert.equal(body.options.num_ctx,'auto');assert.equal(body.options.num_thread,'auto');assert.equal(body.options.num_gpu,'auto');assert.equal(body.options.think,true);assert.equal(body.model,MODEL);
+ const body=await f.send();assert.equal(body.options.num_ctx,'max');assert.equal(body.options.num_thread,'auto');assert.equal(body.options.num_gpu,'auto');assert.equal(body.options.think,true);assert.equal(body.model,MODEL);
  assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
 });
 
 test('saved manual context, CPU, GPU and thinking choices survive initialization and reload',options,async t=>{
  const f=await fixture(t,{saved:{automaticPerformanceVersion:1,automaticPerformance:false,num_ctx:131072,num_thread:12,num_gpu:'32',think:false,keep_alive:'4h'}}),{page}=f;
  assert.equal(await page.locator('#context-size').inputValue(),'131072');assert.equal(await page.locator('#cpu-threads').inputValue(),'12');assert.equal(await page.locator('#gpu-layers').inputValue(),'32');assert.equal(await page.locator('#thinking-mode').isChecked(),false);
- assert.match(await page.locator('#performance-hint').textContent(),/Manual GPU offload.*not applied.*Manual CPU setting: 12.*manually set to 131,072/);
+ assert.match(await page.locator('#performance-hint').textContent(),/Manual GPU offload.*not applied.*Manual CPU setting: 12.*Requested context: 131,072/);
  const body=await f.send();assert.deepEqual({ctx:body.options.num_ctx,cpu:body.options.num_thread,gpu:body.options.num_gpu,think:body.options.think,keep:body.keep_alive},{ctx:131072,cpu:12,gpu:'32',think:false,keep:'4h'});
  await page.reload();await page.waitForFunction(()=>document.querySelector('#performance-hint')?.textContent.includes('131,072'));assert.equal(await page.locator('#cpu-threads').inputValue(),'12');assert.equal(await page.locator('#thinking-mode').isChecked(),false);
  assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);

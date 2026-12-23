@@ -14,13 +14,13 @@ const executable=process.env.VANTA_CHROMIUM_EXECUTABLE||(runtime&&path.join(runt
 const options={skip:runtime&&executable&&(await stat(executable).catch(()=>null))?.isFile()?false:'Bundled Chromium required',timeout:30000};
 const SESSION='77777777-7777-4777-8777-777777777777',TEAM='88888888-8888-4888-8888-888888888888';
 const MODEL='qwen3.8:27b',OTHER='qwen3:14b',CLOUD='kimi-k3.1-pro:cloud',STRATA='AtomicChat-fixture:IQ1_M',GIB=1073741824;
-const AUTO={profile:'rtx-4k',num_ctx:'auto',num_thread:'auto',num_gpu:'auto',keep_alive:'1h',performance_mode:'auto'};
+const AUTO={profile:'rtx-4k',num_ctx:'max',num_thread:'auto',num_gpu:'auto',keep_alive:'1h',performance_mode:'auto'};
 const LEGACY={profile:'long-64k',num_ctx:131072,num_thread:32,num_gpu:'32',keep_alive:'4h'};
 
 async function fixture(t,{saved={},restoreModel=null,tuning=null}={}){
  const automatic={models:{
-  [MODEL]:{provider:'ollama',source:'measured',num_thread:12,num_batch:256,gpu:'auto',contextLimit:131072,contextLimitKnown:true,summary:'Measured for this model and hardware.'},
-  [OTHER]:{provider:'ollama',source:'estimated',gpu:'auto',contextLimit:131072,contextLimitKnown:false,summary:'Runtime-selected settings until a matching measurement is available.'},
+  [MODEL]:{provider:'ollama',source:'measured',num_thread:12,num_batch:256,gpu:'auto',contextMode:'max',modelContextLimit:262144,contextLimit:262144,autoContextLimit:131072,contextLimitKnown:true,summary:'Measured for this model and hardware.'},
+  [OTHER]:{provider:'ollama',source:'estimated',gpu:'auto',contextMode:'max',modelContextLimit:null,contextLimit:32768,autoContextLimit:32768,contextLimitKnown:false,contextFallback:'model-context-unavailable',summary:'Runtime-selected settings until a matching measurement is available.'},
   [CLOUD]:{provider:'ollama-cloud',source:'provider-managed',gpu:'auto',contextLimit:131072,summary:'Cloud provider manages inference.'},
   [STRATA]:{provider:'strata',source:'provider-managed',gpu:'auto',contextLimit:131072,summary:'Dedicated runner manages inference.'}
  }};
@@ -62,7 +62,7 @@ async function fixture(t,{saved={},restoreModel=null,tuning=null}={}){
  const origin='http://127.0.0.1:'+server.address().port;
  await page.route('**/*',route=>{if(new URL(route.request().url()).origin!==origin){external.push(route.request().url());return route.abort();}return route.continue();});
  await page.addInitScript(({value,restore})=>{if(!localStorage.getItem('vanta.settings.v1')){localStorage.setItem('vanta.settings.v1',JSON.stringify(value));if(restore)localStorage.setItem('vanta.lastSession.v1',restore);}},{value:{model:MODEL,capabilityDefaultsVersion:1,...saved},restore:restoreModel?SESSION:null});
- await page.goto(origin);await page.waitForFunction(model=>document.querySelector('#composer-model')?.value===model&&document.querySelector('#performance-hint')?.textContent.includes('Automatic'),restoreModel||saved.model||MODEL);
+ await page.goto(origin);await page.waitForFunction(model=>document.querySelector('#composer-model')?.value===model&&document.querySelector('#performance-hint')?.textContent.trim(),restoreModel||saved.model||MODEL);
  async function refresh(){const response=page.waitForResponse(item=>item.url().endsWith('/api/status'));await (await revealControl(page,'#sidebar-refresh')).click();await response;}
  async function send(){const response=page.waitForResponse(item=>item.url().endsWith('/messages')&&item.request().method()==='POST');await (await revealControl(page,'#message-input')).fill('Say one word.');await (await revealControl(page,'#send-button')).click();await response;await page.waitForFunction(()=>!document.querySelector('#send-button')?.hidden&&document.querySelector('#message-input')?.disabled!==true);return chatBodies.at(-1);}
  const stored=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('vanta.settings.v1')));
@@ -70,31 +70,34 @@ async function fixture(t,{saved={},restoreModel=null,tuning=null}={}){
  return {page,status,session,task,chatBodies,teamBodies,retryBodies,errors,external,refresh,send,stored,effective};
 }
 
-function assertAutoBody(body){assert.equal(body.performance_mode,'auto');assert.equal(body.profile,'rtx-4k');assert.equal(body.keep_alive,'1h');assert.deepEqual({num_ctx:body.options.num_ctx,num_thread:body.options.num_thread,num_gpu:body.options.num_gpu},{num_ctx:'auto',num_thread:'auto',num_gpu:'auto'});}
+function assertAutoBody(body,context='max'){assert.equal(body.performance_mode,'auto');assert.equal(body.profile,'rtx-4k');assert.equal(body.keep_alive,'1h');assert.deepEqual({num_ctx:body.options.num_ctx,num_thread:body.options.num_thread,num_gpu:body.options.num_gpu},{num_ctx:context,num_thread:'auto',num_gpu:'auto'});}
 function assertClean(f){assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);}
 
-test('legacy 128K and 32-thread overrides migrate to Automatic once and remain recoverable',options,async t=>{
+test('legacy explicit context survives automatic hardware migration and manual overrides remain recoverable',options,async t=>{
  const f=await fixture(t,{saved:{...LEGACY,think:false,temperature:0.4,web:false,agent:true,run:false,computer:false,publish:false}}),{page}=f;
- assert.deepEqual(await f.effective(),AUTO);assert.equal(await page.locator('#automatic-performance').isChecked(),true);assert.match(await page.locator('#hardware-profile option:checked').textContent(),/Automatic/);
- for(const id of ['context-size','cpu-threads','gpu-layers','hardware-profile','model-keep-alive'])assert.equal(await page.locator('#'+id).isDisabled(),true);
+ assert.deepEqual(await f.effective(),{...AUTO,num_ctx:131072});assert.equal(await page.locator('#automatic-performance').isChecked(),true);assert.match(await page.locator('#hardware-profile option:checked').textContent(),/Automatic/);
+ assert.equal(await page.locator('#context-size').isDisabled(),false);
+ for(const id of ['cpu-threads','gpu-layers','hardware-profile','model-keep-alive'])assert.equal(await page.locator('#'+id).isDisabled(),true);
  const saved=await f.stored();assert.equal(saved.automaticPerformanceVersion,1);assert.equal(saved.automaticPerformance,true);assert.deepEqual(saved.manualPerformanceByModel[MODEL],LEGACY);
  assert.equal(await page.locator('#composer-model').inputValue(),MODEL);assert.equal(await page.locator('#thinking-mode').isChecked(),false);
- const body=await f.send();assertAutoBody(body);assert.equal(body.model,MODEL);assert.equal(body.options.think,false);assert.equal(body.options.temperature,0.4);assert.equal(body.web,false);assert.equal(body.run,false);assert.equal(body.computer,false);assert.equal(body.publish,false);
- await page.reload();await page.waitForFunction(()=>document.querySelector('#automatic-performance')?.checked);assert.deepEqual(await f.effective(),AUTO);
+ const body=await f.send();assertAutoBody(body,131072);assert.equal(body.model,MODEL);assert.equal(body.options.think,false);assert.equal(body.options.temperature,0.4);assert.equal(body.web,false);assert.equal(body.run,false);assert.equal(body.computer,false);assert.equal(body.publish,false);
+ await page.reload();await page.waitForFunction(()=>document.querySelector('#automatic-performance')?.checked);assert.deepEqual(await f.effective(),{...AUTO,num_ctx:131072});
  await (await revealControl(page,'label[for="automatic-performance"]')).click();assert.deepEqual(await f.effective(),{...LEGACY,performance_mode:'manual'});assert.equal(await page.locator('#context-size').inputValue(),'131072');assert.equal(await page.locator('#cpu-threads').inputValue(),'32');
  assertClean(f);
 });
 
 test('every model switch uses Automatic settings and honest model-specific provider hints',options,async t=>{
  const f=await fixture(t),{page}=f;
- assert.match(await page.locator('#performance-hint').textContent(),/Measured CPU setting: 12.*Prompt batch setting: 256.*Automatic context cap: 131,072/);
+ assert.match(await page.locator('#performance-hint').textContent(),/Measured CPU setting: 12.*Prompt batch setting: 256.*reported limit: 262,144/);
  await (await revealControl(page,'#composer-model')).selectOption(OTHER);assert.deepEqual(await f.effective(),AUTO);assert.match(await page.locator('#cpu-threads option[value="auto"]').textContent(),/runtime selected/);
- assert.match(await page.locator('#performance-hint').textContent(),/no matching benchmark is assumed/);assert.doesNotMatch(await page.locator('#performance-hint').textContent(),/Measured CPU|16 threads|Automatic context cap/);
+ assert.match(await page.locator('#performance-hint').textContent(),/no matching benchmark is assumed/);assert.doesNotMatch(await page.locator('#performance-hint').textContent(),/Measured CPU|16 threads|reported limit: 262,144/);
  assertAutoBody(await f.send());
  Object.assign(f.status.performance.automatic.models[OTHER],{num_thread:8,num_batch:128});await f.refresh();await page.waitForFunction(()=>document.querySelector('#performance-hint')?.textContent.includes('Estimated CPU setting: 8'));
  assert.match(await page.locator('#cpu-threads option[value="auto"]').textContent(),/estimated 8 threads/);assert.doesNotMatch(await page.locator('#performance-hint').textContent(),/Measured CPU setting/);
  await (await revealControl(page,'#composer-model')).selectOption(CLOUD);assert.deepEqual(await f.effective(),AUTO);assert.match(await page.locator('#performance-hint').textContent(),/cloud provider manages inference resources/);assert.doesNotMatch(await page.locator('#performance-hint').textContent(),/Measured CPU|GPU placement is automatic|Prompt batch/);
+ assert.equal(await page.locator('#cloud-route').inputValue(),'local');assert.equal(await page.locator('#send-button').isDisabled(),true);await (await revealControl(page,'#cloud-route')).selectOption('auto');
  const cloud=await f.send();assertAutoBody(cloud);assert.equal(cloud.model,CLOUD);
+ await (await revealControl(page,'#cloud-route')).selectOption('local');
  await (await revealControl(page,'#composer-model')).selectOption(STRATA);assert.deepEqual(await f.effective(),AUTO);assert.match(await page.locator('#performance-hint').textContent(),/Strata backend manages its runner resources/);assert.doesNotMatch(await page.locator('#performance-hint').textContent(),/Measured CPU|GPU placement is automatic|Prompt batch/);
  await (await revealControl(page,'#composer-model')).selectOption(MODEL);assert.match(await page.locator('#performance-hint').textContent(),/Measured CPU setting: 12/);
  await (await revealControl(page,'#new-chat')).click();assert.deepEqual(await f.effective(),AUTO);assert.equal(await page.locator('#thinking-mode').isChecked(),true);
@@ -102,26 +105,53 @@ test('every model switch uses Automatic settings and honest model-specific provi
  assertClean(f);
 });
 
+test('the prior automatic context default migrates once while new Auto fit and numeric choices keep automatic hardware',options,async t=>{
+ const f=await fixture(t,{saved:{automaticPerformanceVersion:1,automaticPerformance:true,num_ctx:'auto',manualPerformanceByModel:{[MODEL]:LEGACY}}}),{page}=f;
+ assert.deepEqual(await f.effective(),AUTO);assert.equal(await page.locator('#context-value').textContent(),'Maximum · 262,144 tokens');assert.equal(await page.locator('#context-size').isDisabled(),false);
+ let saved=await f.stored();assert.equal(saved.contextDefaultsVersion,1);assert.equal(saved.automaticContext,'max');assert.deepEqual(saved.manualPerformanceByModel[MODEL],LEGACY);
+ await (await revealControl(page,'#context-size')).selectOption('auto');assert.equal(await page.locator('#automatic-performance').isChecked(),true);assert.equal(await page.locator('#cpu-threads').isDisabled(),true);assert.deepEqual(await f.effective(),{...AUTO,num_ctx:'auto'});assertAutoBody(await f.send(),'auto');
+ await (await revealControl(page,'#composer-model')).selectOption(OTHER);assert.deepEqual(await f.effective(),{...AUTO,num_ctx:'auto'});assert.match(await page.locator('#performance-hint').textContent(),/Auto context fits.*Auto fit context cap: 32,768/);
+ await page.reload();await page.waitForFunction(()=>document.querySelector('#context-size')?.value==='auto');assert.deepEqual(await f.effective(),{...AUTO,num_ctx:'auto'});
+ await (await revealControl(page,'#new-chat')).click();assert.equal(await page.locator('#context-size').inputValue(),'auto');assert.deepEqual(await f.effective(),{...AUTO,num_ctx:'auto'});
+ await (await revealControl(page,'#context-size')).selectOption('2048');await (await revealControl(page,'#agent-toggle')).click();await (await revealControl(page,'#agent-toggle')).click();assert.deepEqual(await f.effective(),{...AUTO,num_ctx:2048});assertAutoBody(await f.send(),2048);
+ await page.reload();await page.waitForFunction(()=>document.querySelector('#context-size')?.value==='2048');assert.deepEqual(await f.effective(),{...AUTO,num_ctx:2048});
+ await (await revealControl(page,'#composer-model')).selectOption(MODEL);assert.deepEqual(await f.effective(),{...AUTO,num_ctx:2048});saved=await f.stored();assert.deepEqual(saved.manualPerformanceByModel[MODEL],LEGACY);
+ await (await revealControl(page,'label[for="automatic-performance"]')).click();assert.deepEqual(await f.effective(),{...LEGACY,performance_mode:'manual'});
+ await (await revealControl(page,'label[for="automatic-performance"]')).click();assert.deepEqual(await f.effective(),{...AUTO,num_ctx:2048});
+ await (await revealControl(page,'#context-size')).selectOption('max');assert.equal(await page.locator('#context-value').textContent(),'Maximum · 262,144 tokens');
+ await (await revealControl(page,'#composer-model')).selectOption(OTHER);assert.equal(await page.locator('#context-value').textContent(),'Maximum · model limit');assert.match(await page.locator('#performance-hint').textContent(),/model limit is not reported.*fallback context/);assert.doesNotMatch(await page.locator('#performance-hint').textContent(),/262,144/);assertAutoBody(await f.send());
+ assertClean(f);
+});
+
+test('an existing manual Auto fit choice survives default migration and per-model restoration',options,async t=>{
+ const manual={profile:'rtx-4k',num_ctx:'auto',num_thread:8,num_gpu:'32',keep_alive:'4h'},f=await fixture(t,{saved:{...manual,automaticPerformanceVersion:1,automaticPerformance:false,think:false}}),{page}=f;
+ assert.deepEqual(await f.effective(),{...manual,performance_mode:'manual'});assert.equal(await page.locator('#context-size').inputValue(),'auto');
+ await (await revealControl(page,'#composer-model')).selectOption(OTHER);assert.equal((await f.effective()).num_ctx,'max');
+ await (await revealControl(page,'#composer-model')).selectOption(MODEL);assert.deepEqual(await f.effective(),{...manual,performance_mode:'manual'});
+ await page.reload();await page.waitForFunction(()=>document.querySelector('#context-size')?.value==='auto'&&document.querySelector('#automatic-performance')?.checked===false);assert.deepEqual(await f.effective(),{...manual,performance_mode:'manual'});
+ const body=await f.send();assert.equal(body.performance_mode,'manual');assert.equal(body.options.num_ctx,'auto');assert.equal(body.options.num_thread,8);assert.equal(body.options.num_gpu,'32');assert.equal(body.options.think,false);assertClean(f);
+});
+
 test('Manual is explicit, persists globally, and restores independent choices for each model',options,async t=>{
  const f=await fixture(t,{saved:{...LEGACY,think:false}}),{page}=f;
  await (await revealControl(page,'label[for="automatic-performance"]')).click();assert.deepEqual(await f.effective(),{...LEGACY,performance_mode:'manual'});
- await (await revealControl(page,'#composer-model')).selectOption(OTHER);assert.deepEqual(await f.effective(),{profile:'rtx-4k',num_ctx:4096,num_thread:'auto',num_gpu:'auto',keep_alive:'1h',performance_mode:'manual'});
+ await (await revealControl(page,'#composer-model')).selectOption(OTHER);assert.deepEqual(await f.effective(),{profile:'rtx-4k',num_ctx:'max',num_thread:'auto',num_gpu:'auto',keep_alive:'1h',performance_mode:'manual'});
  await (await revealControl(page,'#context-size')).selectOption('8192');await (await revealControl(page,'#cpu-threads')).selectOption('8');await (await revealControl(page,'#gpu-layers')).selectOption('16');await (await revealControl(page,'#model-keep-alive')).selectOption('30m');
  const other={profile:'rtx-4k',num_ctx:8192,num_thread:8,num_gpu:'16',keep_alive:'30m',performance_mode:'manual'};assert.deepEqual(await f.effective(),other);
  await (await revealControl(page,'#composer-model')).selectOption(MODEL);assert.deepEqual(await f.effective(),{...LEGACY,performance_mode:'manual'});
  await (await revealControl(page,'#composer-model')).selectOption(OTHER);assert.deepEqual(await f.effective(),other);
  const body=await f.send();assert.equal(body.performance_mode,'manual');assert.equal(body.options.num_ctx,8192);assert.equal(body.options.num_thread,8);assert.equal(body.options.num_gpu,'16');assert.equal(body.options.think,false);
  await page.reload();await page.waitForFunction(()=>document.querySelector('#composer-model')?.value==='qwen3:14b'&&document.querySelector('#automatic-performance')?.checked===false);assert.deepEqual(await f.effective(),other);
- await (await revealControl(page,'label[for="automatic-performance"]')).click();await (await revealControl(page,'#composer-model')).selectOption(MODEL);assert.deepEqual(await f.effective(),AUTO);
+ await (await revealControl(page,'label[for="automatic-performance"]')).click();await (await revealControl(page,'#composer-model')).selectOption(MODEL);assert.deepEqual(await f.effective(),{...AUTO,num_ctx:131072});
  const saved=await f.stored();assert.deepEqual(saved.manualPerformanceByModel[MODEL],LEGACY);assert.deepEqual(saved.manualPerformanceByModel[OTHER],{profile:'rtx-4k',num_ctx:8192,num_thread:8,num_gpu:'16',keep_alive:'30m'});
  await (await revealControl(page,'label[for="automatic-performance"]')).click();assert.deepEqual(await f.effective(),{...LEGACY,performance_mode:'manual'});assertClean(f);
 });
 
 test('restoring a chat model and regenerating a response preserve Automatic routing',options,async t=>{
  const f=await fixture(t,{saved:{...LEGACY,think:false},restoreModel:OTHER}),{page}=f;
- assert.equal(await page.locator('#composer-model').inputValue(),OTHER);assert.deepEqual(await f.effective(),AUTO);assertAutoBody(await f.send());
+ assert.equal(await page.locator('#composer-model').inputValue(),OTHER);assert.deepEqual(await f.effective(),{...AUTO,num_ctx:131072});assertAutoBody(await f.send(),131072);
  const response=page.waitForResponse(item=>item.url().endsWith('/regenerate'));await page.getByRole('button',{name:'Regenerate',exact:true}).click();await response;await page.waitForFunction(()=>document.querySelector('#message-input')?.disabled!==true);
- const body=f.chatBodies.at(-1);assert.equal(body.endpoint,'regenerate');assert.equal(body.model,OTHER);assert.equal(body.options.think,false);assertAutoBody(body);assertClean(f);
+ const body=f.chatBodies.at(-1);assert.equal(body.endpoint,'regenerate');assert.equal(body.model,OTHER);assert.equal(body.options.think,false);assertAutoBody(body,131072);assertClean(f);
 });
 
 test('Manual and Auto hints cannot revive a stale measurement rejected by current model metadata',options,async t=>{
