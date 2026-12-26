@@ -110,11 +110,12 @@ window.VantaSelfUpdate = (() => {
     return (state.status?.ollama?.models || []).find(item => item.name === model) || null;
   }
 
-  function isLMStudioModel(model = state.selectedModel) { return String(typeof model==='object'?model?.name:model||'').startsWith('lmstudio::') || modelDetails(model)?.provider==='lmstudio'; }
+  function isLocalApiModel(model = state.selectedModel) { return /^(?:lmstudio|basalt)::/.test(String(typeof model==='object'?model?.name:model||'')) || ['lmstudio','basalt'].includes(modelDetails(model)?.provider); }
+  function localApiLabel(model=state.selectedModel){return String(typeof model==='object'?model?.name:model||'').startsWith('basalt::')||modelDetails(model)?.provider==='basalt'?'Basalt':'LM Studio';}
   function isStrataModel(model = state.selectedModel) { return modelDetails(model)?.provider === 'strata'; }
   function modelRuntimeReady(model = state.selectedModel) {
     const details = modelDetails(model);
-    return ['strata','lmstudio'].includes(details?.provider) ? details.backendOnline === true : Boolean(details && state.status?.ollama?.online);
+    return ['strata','lmstudio','basalt'].includes(details?.provider) ? details.backendOnline === true : Boolean(details && state.status?.ollama?.online);
   }
 
   function strataSetupStatus(model = state.selectedModel) {
@@ -156,7 +157,7 @@ window.VantaSelfUpdate = (() => {
     if (name.toLowerCase() === 'huihui_ai/qwen3.8-abliterated:27b-q4_k_m') return 'Qwen3.8 27B · Abliterated · Local';
     if (name === 'vanta-open:14b') return 'Vanta Open 14B · Abliterated · Local';
     if (name.toLowerCase() === ATOMIC_DEEPSEEK_MODEL.toLowerCase()) return `DeepSeek V4.1 Flash 1017 · AtomicChat Uncensored IQ1_M · ${isStrataModel(model) ? 'Local Strata' : 'Local'}`;
-    if (isLMStudioModel(model)) return `${modelDetails(model)?.displayName || name.replace(/^lmstudio::/,'')} · LM Studio · Local`;
+    if (isLocalApiModel(model)) return `${modelDetails(model)?.displayName || name.replace(/^(?:lmstudio|basalt)::/,'')} · ${localApiLabel(model)} · Local`;
     if (isStrataModel(model)) return `${name} · Local Strata`;
     if (name === 'deepseek-v4.1-flash:1017-cloud') return 'DeepSeek V4.1 Flash 1017 · Ollama Cloud';
     return isOllamaCloudModel(model) ? `${name} · Ollama Cloud` : name;
@@ -201,7 +202,7 @@ window.VantaSelfUpdate = (() => {
         systemInstructions: typeof saved.systemInstructions === 'string' ? saved.systemInstructions.slice(0,6000) : '',
         publish: migrateCapabilities || saved.publish !== false,
         model: typeof saved.model === 'string' ? saved.model : '',
-        defaultModel: validPerformanceModel(saved.defaultModel) && !/:(?:[^:]*-)?cloud$|^lmstudio::/i.test(saved.defaultModel) ? saved.defaultModel : '',
+        defaultModel: validPerformanceModel(saved.defaultModel) && !/:(?:[^:]*-)?cloud$|^(?:lmstudio|basalt)::/i.test(saved.defaultModel) ? saved.defaultModel : '',
         ...(automatic?{...AUTOMATIC_PERFORMANCE,num_ctx:automaticContext}:{}),
       };
   }
@@ -758,13 +759,13 @@ window.VantaSelfUpdate = (() => {
   function canGenerate() {
     if (state.cloudMode === 'local' && isOllamaCloudModel()) return false;
     if (state.cloudMode === 'sol' || state.cloudMode === 'astra') return cloudReady();
-    if (isStrataModel() || isLMStudioModel()) return modelRuntimeReady();
+    if (isStrataModel() || isLocalApiModel()) return modelRuntimeReady();
     if (isOllamaCloudModel()) return isOnline();
     return Boolean(isOnline() && state.selectedModel) || state.cloudMode !== 'local' && cloudReady();
   }
 
   function offlineModelMessage() {
-    if(isLMStudioModel()&&!['sol','astra'].includes(state.cloudMode))return 'Start the local LM Studio API server from Local integrations, then refresh its model list.';
+    if(isLocalApiModel()&&!['sol','astra'].includes(state.cloudMode))return `Start the local ${localApiLabel()} API server, then check its connection in Local integrations.`;
     if (isStrataModel() && !['sol','astra'].includes(state.cloudMode)) return strataSetupStatus().detail;
     if (isOllamaCloudModel() && !['sol','astra'].includes(state.cloudMode)) {
       if (state.cloudMode === 'local') return 'Choose a local model for Local only routing and start Ollama.';
@@ -802,15 +803,15 @@ window.VantaSelfUpdate = (() => {
     els.cloudRoute.value = state.cloudMode;
     const model = state.cloudMode === 'astra' ? config.flagshipModel || 'gpt-6-astra' : config.balancedModel || 'gpt-6.1-sol';
     const ollamaCloud = isOllamaCloudModel();
-    const strata = isStrataModel(),lmstudio=isLMStudioModel();
+    const strata = isStrataModel(),lmstudio=isLocalApiModel();
     els.cloudRoute.querySelector('option[value="auto"]').textContent = ollamaCloud || strata || lmstudio ? 'Auto · selected model' : 'Auto · local first';
     const strataSetup = strata ? strataSetupStatus() : null;
-    els.cloudRouteStatus.textContent = ['sol','astra'].includes(state.cloudMode) ? `${model} · this reply goes to OpenAI` : lmstudio ? 'Local LM Studio · runs on this PC' : strata ? modelRuntimeReady() ? 'Local Strata · runs on this PC · no cloud account' : `${strataSetup.label} · ${strataSetup.progress || 'local Strata unavailable'}` : state.cloudMode === 'local' ? ollamaCloud ? 'Choose a local model or switch routing to Auto to use Ollama Cloud.' : 'Local Ollama only · no cloud delegation' : ollamaCloud ? 'Ollama Cloud · internet and Ollama sign-in required' : cloudReady() ? 'Ollama first · cloud on demand' : 'Cloud fallback is off or needs a key';
-    $('#routing-badge').textContent = ['sol','astra'].includes(state.cloudMode) ? 'OPENAI CLOUD' : lmstudio ? 'LOCAL LM STUDIO' : strata ? 'LOCAL STRATA' : state.cloudMode === 'local' ? 'LOCAL ONLY' : ollamaCloud ? 'OLLAMA CLOUD' : 'LOCAL FIRST';
+    els.cloudRouteStatus.textContent = ['sol','astra'].includes(state.cloudMode) ? `${model} · this reply goes to OpenAI` : lmstudio ? `Local ${localApiLabel()} · runs on this PC` : strata ? modelRuntimeReady() ? 'Local Strata · runs on this PC · no cloud account' : `${strataSetup.label} · ${strataSetup.progress || 'local Strata unavailable'}` : state.cloudMode === 'local' ? ollamaCloud ? 'Choose a local model or switch routing to Auto to use Ollama Cloud.' : 'Local Ollama only · no cloud delegation' : ollamaCloud ? 'Ollama Cloud · internet and Ollama sign-in required' : cloudReady() ? 'Ollama first · cloud on demand' : 'Cloud fallback is off or needs a key';
+    $('#routing-badge').textContent = ['sol','astra'].includes(state.cloudMode) ? 'OPENAI CLOUD' : lmstudio ? `LOCAL ${localApiLabel().toUpperCase()}` : strata ? 'LOCAL STRATA' : state.cloudMode === 'local' ? 'LOCAL ONLY' : ollamaCloud ? 'OLLAMA CLOUD' : 'LOCAL FIRST';
     els.offlineBanner.querySelector('span').textContent = offlineModelMessage();
     if (!state.streaming) els.input.placeholder = ollamaCloud ? 'Message your Ollama cloud model…' : 'Message your local AI…';
     const disclosure = $('.cloud-disclosure');
-    if (disclosure) disclosure.textContent = 'Ollama cloud models use your Ollama account and send conversation and tool results to Ollama Cloud. OpenAI routing uses your OpenAI API key and sends them to OpenAI. Local Ollama, LM Studio and Strata models process requests on this PC.';
+    if (disclosure) disclosure.textContent = 'Ollama cloud models use your Ollama account and send conversation and tool results to Ollama Cloud. OpenAI routing uses your OpenAI API key and sends them to OpenAI. Local Ollama, Basalt, LM Studio and Strata models process requests on this PC.';
     const usage = config.usage || {};
     const number = value => Math.max(0, Number(value) || 0).toLocaleString();
     $('#cloud-usage-requests').textContent = number(usage.requests);
@@ -1135,11 +1136,11 @@ window.VantaSelfUpdate = (() => {
   }
 
   document.addEventListener('vanta-integrations-updated',()=>refreshStatus());
-  function isOnline() { return isLMStudioModel()?state.status?.localProviders?.lmstudio?.online===true:Boolean(state.status?.ollama?.online); }
+  function isOnline() { return isLocalApiModel()?state.status?.localProviders?.[localApiLabel()==='Basalt'?'basalt':'lmstudio']?.online===true:Boolean(state.status?.ollama?.online); }
 
   function localDefaultModels(models) {
     return models.filter(model => {
-      if (!model?.name || model.provider && model.provider !== 'ollama' || isOllamaCloudModel(model) || isStrataModel(model) || isLMStudioModel(model)) return false;
+      if (!model?.name || model.provider && model.provider !== 'ollama' || isOllamaCloudModel(model) || isStrataModel(model) || isLocalApiModel(model)) return false;
       if (Array.isArray(model.capabilities) && model.capabilities.length) return model.capabilities.includes('completion');
       const families=[model.details?.family,...(Array.isArray(model.details?.families)?model.details.families:[])].filter(value => typeof value === 'string');
       return !/(?:embed|bert|nomic-bert)/i.test([model.name,...families].join(' '));
@@ -1180,16 +1181,16 @@ window.VantaSelfUpdate = (() => {
   }
 
   function renderRuntimeConnection() {
-    const strata = isStrataModel(),lmstudio=isLMStudioModel();
+    const strata = isStrataModel(),lmstudio=isLocalApiModel();
     const online = strata ? modelRuntimeReady() : isOnline();
     const setupLabel = strata ? strataSetupStatus().label : '';
     els.offlineBanner.hidden = online;
-    els.offlineBanner.querySelector('strong').textContent = strata ? `AtomicChat · ${setupLabel.toLowerCase()}` : lmstudio ? 'LM Studio is offline' : 'Ollama is offline';
+    els.offlineBanner.querySelector('strong').textContent = strata ? `AtomicChat · ${setupLabel.toLowerCase()}` : lmstudio ? `${localApiLabel()} is offline` : 'Ollama is offline';
     els.offlineBanner.querySelector('span').textContent = offlineModelMessage();
     els.sidebarStatusDot.className = `status-dot ${online ? 'online' : 'offline'}`;
-    els.sidebarStatusText.textContent = strata ? online ? 'Strata running' : `Strata · ${setupLabel.toLowerCase()}` : lmstudio ? online ? 'LM Studio connected' : 'LM Studio disconnected' : online ? 'Ollama connected' : 'Ollama disconnected';
+    els.sidebarStatusText.textContent = strata ? online ? 'Strata running' : `Strata · ${setupLabel.toLowerCase()}` : lmstudio ? `${localApiLabel()} ${online?'connected':'disconnected'}` : online ? 'Ollama connected' : 'Ollama disconnected';
     els.runtimeDot.className = `runtime-dot ${online ? 'online' : 'offline'}`;
-    els.runtimeCaption.parentElement.querySelector('strong').textContent = strata ? 'Strata runtime' : lmstudio ? 'LM Studio runtime' : 'Ollama runtime';
+    els.runtimeCaption.parentElement.querySelector('strong').textContent = strata ? 'Strata runtime' : lmstudio ? `${localApiLabel()} runtime` : 'Ollama runtime';
     els.runtimeCaption.textContent = strata ? online ? 'Local Strata running' : setupLabel : online ? 'Connected on localhost' : 'Runtime unavailable';
     els.systemState.textContent = strata ? setupLabel : online ? 'Connected' : 'Offline';
     els.systemState.className = `state-pill ${online ? 'online' : 'offline'}`;
@@ -1274,7 +1275,7 @@ window.VantaSelfUpdate = (() => {
   function renderModelCard() {
     const model = (state.status?.ollama?.models || []).find(item => item.name === state.selectedModel);
     const loadedDetails = (state.status?.ollama?.loaded || []).find(item => (item.name || item.model) === state.selectedModel);
-    const loaded = Boolean(loadedDetails)||model?.provider==='lmstudio'&&model.loaded===true;
+    const loaded = Boolean(loadedDetails)||['lmstudio','basalt'].includes(model?.provider)&&model.loaded===true;
     const cloud = model && isOllamaCloudModel(model);
     const atomic = model?.name?.toLowerCase() === ATOMIC_DEEPSEEK_MODEL.toLowerCase();
     const strata = isStrataModel(model);
@@ -1285,7 +1286,7 @@ window.VantaSelfUpdate = (() => {
       const details = model.details || {};
       const parts = [details.parameter_size, details.family || details.families?.[0]].filter(Boolean);
       els.modelDescription.textContent = cloud ? 'Runs remotely through Ollama Cloud using your Ollama account. Requires internet and Ollama sign-in on this PC; OpenAI API keys are not used for this model. Project tools run on this PC.' : parts.length ? `${parts.join(' · ')} model, running locally.` : 'Installed and ready for local inference.';
-      if (isLMStudioModel(model)) els.modelDescription.textContent='Served locally by LM Studio. Its runtime manages model loading and GPU placement; tools and project files stay in Vanta.';
+      if (isLocalApiModel(model)) els.modelDescription.textContent=`Served locally by ${localApiLabel(model)}. Its runtime manages model loading, context and GPU placement; tools and project files stay in Vanta.`;
       if (atomic) els.modelDescription.textContent = 'AtomicChat Uncensored GSQ-RCO IQ1_M, served locally. Uses GPU, system RAM and the shared Engram weights. No cloud account is required.';
       if (model.name === 'huihui_ai/qwen3.5-abliterated:9b') els.modelDescription.textContent = 'Local abliterated Qwen3.5 9B with vision, tools and thinking. This smaller model leaves more GPU memory available for context on the RTX 5080.';
       if (model.name === 'huihui_ai/qwen3-abliterated:14b' || model.name === 'vanta-open:14b') els.modelDescription.textContent = 'Local abliterated Qwen3 14B with tools and thinking. Uses about 9 GB for quantized weights, plus memory for context and inference.';
@@ -1319,7 +1320,7 @@ window.VantaSelfUpdate = (() => {
     const perf=state.status?.performance,tuning=perf?.tuning;
     const automaticModels=perf?.automatic?.models,hasAutomaticModels=automaticModels&&typeof automaticModels==='object'&&!Array.isArray(automaticModels);
     const automatic=Object.entries(hasAutomaticModels?automaticModels:{}).find(([name])=>name.toLowerCase()===String(state.selectedModel).toLowerCase())?.[1];
-    const provider=['sol','astra'].includes(state.cloudMode)?'openai':automatic?.provider||(isOllamaCloudModel()?'ollama-cloud':isStrataModel()?'strata':isLMStudioModel()?'lmstudio':'ollama');
+    const provider=['sol','astra'].includes(state.cloudMode)?'openai':automatic?.provider||(isOllamaCloudModel()?'ollama-cloud':isStrataModel()?'strata':isLocalApiModel()?(localApiLabel()==='Basalt'?'basalt':'lmstudio'):'ollama');
     const modelLimit=Number(automatic?.modelContextLimit),modelLimitKnown=automatic?.contextLimitKnown===true&&Number.isSafeInteger(modelLimit)&&modelLimit>0;
     if(settings.num_ctx==='max'&&els.contextValue)els.contextValue.textContent=provider==='ollama'&&modelLimitKnown?`Maximum · ${modelLimit.toLocaleString()} tokens`:'Maximum · model limit';
     const contextHint=()=>settings.num_ctx==='max'
@@ -1332,7 +1333,7 @@ window.VantaSelfUpdate = (() => {
       if(option)option.textContent=provider==='ollama'&&valid?`Auto · ${source==='measured'?'measured':'estimated'} ${threads} threads for this model`:provider==='ollama'?'Auto · runtime selected for this model':'Auto · provider managed';
       if(!els.performanceHint)return;
       if(provider!=='ollama'){
-        els.performanceHint.textContent=provider==='lmstudio'?'LM Studio manages local model loading, GPU placement and context. Vanta does not send Ollama-specific tuning settings to this backend.':provider==='strata'?'Automatic model settings are on. The local Strata backend manages its runner resources; Vanta keeps its dedicated runtime configuration.':'Automatic model settings are on. The cloud provider manages inference resources; local CPU and GPU controls do not tune this model.';
+        els.performanceHint.textContent=['lmstudio','basalt'].includes(provider)?`${provider==='basalt'?'Basalt':'LM Studio'} manages local model loading, GPU placement and context. Vanta does not send Ollama-specific tuning settings to this backend.`:provider==='strata'?'Automatic model settings are on. The local Strata backend manages its runner resources; Vanta keeps its dedicated runtime configuration.':'Automatic model settings are on. The cloud provider manages inference resources; local CPU and GPU controls do not tune this model.';
         return;
       }
       const pieces=['Automatic settings follow the selected model on every switch.'];
@@ -1343,7 +1344,7 @@ window.VantaSelfUpdate = (() => {
       if(typeof automatic?.summary==='string'&&automatic.summary.trim())pieces.push(automatic.summary.slice(0,500));
       els.performanceHint.textContent=pieces.join(' ');return;
     }
-    if(provider!=='ollama'&&els.performanceHint){els.performanceHint.textContent=provider==='lmstudio'?'LM Studio manages local model loading, GPU placement and context. Vanta does not send Ollama-specific tuning settings to this backend.':provider==='strata'?'Manual choices are saved for this model. The local Strata backend manages its own runner resources.':'Manual choices are saved for this model. The cloud provider manages inference resources; local CPU and GPU controls do not tune this model.';return;}
+    if(provider!=='ollama'&&els.performanceHint){els.performanceHint.textContent=['lmstudio','basalt'].includes(provider)?`${provider==='basalt'?'Basalt':'LM Studio'} manages local model loading, GPU placement and context. Vanta does not send Ollama-specific tuning settings to this backend.`:provider==='strata'?'Manual choices are saved for this model. The local Strata backend manages its own runner resources.':'Manual choices are saved for this model. The cloud provider manages inference resources; local CPU and GPU controls do not tune this model.';return;}
     const measured=hasAutomaticModels?(automatic?.source==='measured'?automatic:null):tuning?.available===true&&tuning?.hardwareMatched===true?Object.entries(tuning.models||{}).find(([name])=>name.toLowerCase()===String(state.selectedModel).toLowerCase())?.[1]:null;
     const measuredThreads=Number(measured?.num_thread),matchingMeasurement=Number.isSafeInteger(measuredThreads)&&measuredThreads>=1&&measuredThreads<=32;
     const validMeasured=matchingMeasurement&&settings.num_gpu==='auto';
@@ -1619,7 +1620,7 @@ window.VantaSelfUpdate = (() => {
     const cloud = provider === 'openai' || ollamaCloud;
     panel.dataset.provider = provider === 'openai' ? 'openai' : ollamaCloud ? 'ollama-cloud' : provider === 'strata' ? 'strata' : 'local';
     const label = document.createElement('strong');
-    label.textContent = provider === 'openai' ? `OpenAI · ${routing?.model || message.model || 'API model'}` : ollamaCloud ? modelDisplayLabel(routing?.model || message.model || 'Ollama cloud model') : provider === 'strata' ? modelDisplayLabel({name:routing?.model || message.model || 'Local model',provider:'strata'}) : provider==='lmstudio'?`Local LM Studio · ${String(routing?.model||message.model||'').replace(/^lmstudio::/,'')}` : `Local Ollama · ${routing?.model || message.model || 'local model'}`;
+    label.textContent = provider === 'openai' ? `OpenAI · ${routing?.model || message.model || 'API model'}` : ollamaCloud ? modelDisplayLabel(routing?.model || message.model || 'Ollama cloud model') : provider === 'strata' ? modelDisplayLabel({name:routing?.model || message.model || 'Local model',provider:'strata'}) : ['lmstudio','basalt'].includes(provider)?`Local ${provider==='basalt'?'Basalt':'LM Studio'} · ${String(routing?.model||message.model||'').replace(/^(?:lmstudio|basalt)::/,'')}` : `Local Ollama · ${routing?.model || message.model || 'local model'}`;
     panel.replaceChildren(icon(cloud ? 'globe' : 'cpu'), label);
     if (routing?.reason) {
       const reason = document.createElement('span'); reason.textContent = String(routing.reason).replaceAll('_',' ').slice(0,160); panel.append(reason);

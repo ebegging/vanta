@@ -11,6 +11,12 @@ if(!runtime){const entry=(await readdir(path.join(root,'.vanta-runtime'),{withFi
 const {JSDOM}=createRequire(path.join(runtime||root,'package.json'))('jsdom');
 const [source,html]=await Promise.all(['integrations.js','index.html'].map(name=>readFile(path.join(sourceRoot,'public',name),'utf8')));
 const settle=()=>new Promise(resolve=>setTimeout(resolve,20));
+test('Basalt settings submit only its own loopback connection and show observed readiness',async t=>{
+ const f=await fixture(t,[],{statusReply:async()=>({providers:{enabled:false,basalt:{enabled:true,baseUrl:'http://127.0.0.1:8080',online:true,models:[{name:'basalt::test'}]}},coding:{engines:{}},knowledge:{ready:false}})});
+ assert.equal(f.document.querySelector('#basalt-enabled').checked,true);assert.match(f.document.querySelector('#basalt-status').textContent,/1 Basalt model/);
+ f.document.querySelector('#basalt-url').value='http://127.0.0.1:8081';f.document.querySelector('#basalt-settings').dispatchEvent(new f.window.Event('submit',{bubbles:true,cancelable:true}));await settle();
+ const saved=f.requests.find(r=>r.url==='/api/local-integrations/basalt/config');assert.ok(saved);assert.deepEqual(JSON.parse(saved.options.body),{enabled:true,baseUrl:'http://127.0.0.1:8081'});assert.equal(f.requests.some(r=>r.url==='/api/local-integrations/provider/config'),false);
+});
 const stalled=(overrides={})=>({id:'job-original',engine:'cline',objective:'Implement the parser',status:'stalled',workspace:'C:\\fixture\\project',error:'No meaningful progress before the worker deadline.',health:{phase:'model',lastProgressAt:new Date(Date.now()-125000).toISOString(),lastHeartbeatAt:new Date().toISOString()},recovery:{canResume:true,reason:'Recorded files will be verified before starting a new job.',completedSteps:2,pendingSteps:0},...overrides});
 
 async function fixture(t,initial,{statusReply}={}){

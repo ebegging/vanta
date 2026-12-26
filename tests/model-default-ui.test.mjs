@@ -53,6 +53,19 @@ async function fixture(t,{saved={},restore=false,installation='',models=[model(O
 }
 function clean(f){assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);}
 
+test('Basalt remains selectable with Ollama offline and sends through local-only routing',options,async t=>{
+ const name='basalt::fixture-qwen',f=await fixture(t),{page}=f;
+ const entry={name,displayName:'Fixture Qwen',provider:'basalt',backendOnline:true,loaded:true,capabilities:['completion','tools'],contextLength:16384};
+ f.status.ollama.online=false;f.status.ollama.models=[entry];
+ f.status.localProviders={lmstudio:{online:false,models:[]},basalt:{configured:true,enabled:true,online:true,models:[entry]}};
+ await f.refresh();await (await revealControl(page,'#composer-model')).selectOption(name);
+ assert.match(await page.locator('#model-display-name').textContent(),/Basalt/);
+ assert.equal(await page.locator('#routing-badge').textContent(),'LOCAL BASALT');
+ assert.equal(await page.locator('#default-model').evaluate((select,name)=>Array.from(select.options).some(option=>option.value===name),name),false);
+ const body=await f.send();assert.equal(body.model,name);assert.equal(body.cloudMode,'local');
+ assert.equal((await f.stored()).model,name);clean(f);
+});
+
 test('configured local default wins over stale last selection at startup and new chat without overriding a manual chat choice',options,async t=>{
  const f=await fixture(t,{saved:{defaultModel:FLASH}}),{page}=f;
  assert.equal(await page.locator('#default-model').inputValue(),FLASH);assert.equal(await page.locator('#context-size').inputValue(),'max');assert.equal(await page.locator('#cloud-route').inputValue(),'local');

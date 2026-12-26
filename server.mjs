@@ -201,6 +201,7 @@ function rememberPerformanceModels(models){
   performanceTagsAt=Date.now();
 }
 function performanceProvider(model,entry=performanceModelTags.get(model)){
+  if(String(model).startsWith('basalt::'))return 'basalt';
   if(String(model).startsWith('lmstudio::'))return 'lmstudio';
   return isAtomicDeepSeekModel(model)||entry?.provider==='strata'?'strata':isOllamaCloudModel(model)||entry?.remote_host||entry?.remote_model?'ollama-cloud':'ollama';
 }
@@ -240,7 +241,7 @@ function modelContextLimitFromMetadata(value){
   const limits=new Set(candidates.map(([,number])=>number));return limits.size===1?[...limits][0]:null;
 }
 async function ensurePerformanceModelMetadata(model){
-  if(String(model).startsWith('lmstudio::'))return null;
+  if(/^(?:lmstudio|basalt)::/.test(String(model)))return null;
   if(!performanceModelTags.has(model)||Date.now()-performanceTagsAt>10000){
     if(!performanceTagsPending)performanceTagsPending=ollamaGet('/api/tags').then(value=>rememberPerformanceModels(value.models||[])).catch(()=>{}).finally(()=>{performanceTagsPending=null;});
     await performanceTagsPending;
@@ -1866,8 +1867,12 @@ const LOCAL_PATH_TOOL_NAMES=new Set(LOCAL_PATH_TOOLS.map(tool=>tool.function.nam
 const {NOCA_TOOLS,NOCA_TOOL_NAMES,NOCA_GUIDANCE}=await import('./tools/noca-tools.mjs');
 const {LOCAL_INTEGRATION_TOOLS,LOCAL_INTEGRATION_TOOL_NAMES,LOCAL_INTEGRATION_READ_NAMES,LOCAL_INTEGRATION_GUIDANCE,createLocalIntegrations}=await import('./tools/local-integrations.mjs');
 const {recordCodingArtifacts}=await import('./tools/coding-artifacts.mjs');
-let lmProviderPromise,codingHarnessPromise,knowledgePromise,localIntegrationsPromise,codingHarnessInstance,knowledgeInstance;
+let basaltProviderPromise,lmProviderPromise,codingHarnessPromise,knowledgePromise,localIntegrationsPromise,codingHarnessInstance,knowledgeInstance;
 async function lmStudioProvider(){return lmProviderPromise??=import('./tools/local-provider.mjs').then(({createLocalProvider})=>createLocalProvider({home:root,modelStream}));}
+async function basaltProvider(){return basaltProviderPromise??=import('./tools/local-provider.mjs').then(({createLocalProvider})=>createLocalProvider({home:root,provider:'basalt',modelStream}));}
+function compatibleLocalProvider(model){return String(model).startsWith('basalt::')?basaltProvider():lmStudioProvider();}
+async function compatibleLocalStatus(){const [lmstudio,basalt]=await Promise.all([lmStudioProvider().then(p=>p.status()),basaltProvider().then(p=>p.status())]);return {...lmstudio,basalt};}
+async function compatibleLocalModels(){const states=await compatibleLocalStatus();return [...(states.models||[]),...(states.basalt.models||[])];}
 async function prepareCodingJob(input,{signal}){if(input.engine!=='cline')return {input};const {startOllamaCompatibleBridge}=await import('./tools/ollama-compatible-bridge.mjs');const bridge=await startOllamaCompatibleBridge({baseUrl:input.baseUrl,model:input.model,contextLength:16384,signal});return bridge?{input:{...input,baseUrl:bridge.baseUrl,apiKey:bridge.apiKey},dispose:bridge.close}:{input};}
 async function codingHarnesses(){return codingHarnessPromise??=import('./tools/coding-harness.mjs').then(({createCodingHarnesses})=>{
   const service=createCodingHarnesses({home:root,nodeBinary,acquireSlot:acquireInferenceSlot,prepareJob:prepareCodingJob,builtinWorkers:{bionic:path.join(sourceRoot,'tools/bionic-agent.mjs')}});
@@ -1880,14 +1885,14 @@ async function codingHarnesses(){return codingHarnessPromise??=import('./tools/c
 });}
 async function knowledgeServices(){return knowledgePromise??=import('./tools/knowledge-services.mjs').then(({createKnowledgeServices})=>knowledgeInstance=createKnowledgeServices({home:root,acquireSlot:acquireInferenceSlot}));}
 async function resolveCodingModel(model){
-  if(String(model).startsWith('lmstudio::')){const selected=await(await lmStudioProvider()).resolveModel(model);return {model:selected.apiModel,baseUrl:selected.baseUrl.replace(/\/$/,'')+'/v1'};}
+  if(/^(?:lmstudio|basalt)::/.test(String(model))){const selected=await(await compatibleLocalProvider(model)).resolveModel(model);return {model:selected.apiModel,baseUrl:selected.baseUrl.replace(/\/$/,'')+'/v1'};}
   const models=await ollamaGet('/api/tags'),selected=(models.models||[]).find(item=>item.name===model);
-  if(!selected||isOllamaCloudModel(model)||selected.remote_host||selected.remote_model)throw Error('Delegated agents require an installed local model. Select a local Ollama or LM Studio model.');
+  if(!selected||isOllamaCloudModel(model)||selected.remote_host||selected.remote_model)throw Error('Delegated agents require an installed local model. Select a local Ollama, Basalt or LM Studio model.');
   const endpoint=new URL(ollamaBase);if(!['127.0.0.1','localhost','[::1]'].includes(endpoint.hostname))throw Error('Delegated coding uses the local machine model server only.');
   if(endpoint.hostname==='localhost')endpoint.hostname='127.0.0.1';
   return {model,baseUrl:endpoint.origin+'/v1'};
 }
-async function localIntegrations(){return localIntegrationsPromise??=(async()=>createLocalIntegrations({providers:await lmStudioProvider(),coding:await codingHarnesses(),knowledge:await knowledgeServices(),projectsDir,resolveSelection:async(...args)=>(await localFileRegistry()).resolve(...args),resolveModel:resolveCodingModel}))();}
+async function localIntegrations(){return localIntegrationsPromise??=(async()=>createLocalIntegrations({providers:{status:compatibleLocalStatus},coding:await codingHarnesses(),knowledge:await knowledgeServices(),projectsDir,resolveSelection:async(...args)=>(await localFileRegistry()).resolve(...args),resolveModel:resolveCodingModel}))();}
 async function resumeCodingJobFromSettings(id){
   const result=await(await codingHarnesses()).job(id),job=result?.job||result;
   if(!job?.id)return {success:false,code:'INTEGRATION_JOB_REQUIRED',error:'That coding job no longer exists.'};
@@ -1907,8 +1912,8 @@ async function resumeCodingJobFromSettings(id){
   return value;
 }
 async function lmStudioTurn(request,signal,onPart,preferenceTarget){
-  const release=await acquireInferenceSlot(signal);
-  try{return await(await lmStudioProvider()).chatTurn(request,signal,onPart,{preferenceTarget,transportOptions:localInferenceTransport('LM Studio',request,onPart,preferenceTarget),onRequest:body=>{if(preferenceTarget)preferenceTarget.preferenceContext=capturePreferenceContext(body,{provider:'lmstudio',protocol:'chat-completions'});}});}
+  const release=await acquireInferenceSlot(signal),provider=String(request.model).startsWith('basalt::')?'basalt':'lmstudio';
+  try{return await(await compatibleLocalProvider(request.model)).chatTurn(request,signal,onPart,{preferenceTarget,transportOptions:localInferenceTransport(provider==='basalt'?'Basalt':'LM Studio',request,onPart,preferenceTarget),onRequest:body=>{if(preferenceTarget)preferenceTarget.preferenceContext=capturePreferenceContext(body,{provider,protocol:'chat-completions'});}});}
   finally{release();}
 }
 let nocaInstance=null,nocaPending=null;
@@ -2429,7 +2434,7 @@ async function computerRuntimeStatus(){
   })().finally(()=>{desktopRuntimePending=null;});return desktopRuntimePending;
 }
 async function modelHasVision(model){
-  if(String(model).startsWith('lmstudio::'))return (await(await lmStudioProvider()).resolveModel(model).catch(()=>null))?.capabilities?.includes('vision')===true;
+  if(/^(?:lmstudio|basalt)::/.test(String(model)))return (await(await compatibleLocalProvider(model)).resolveModel(model).catch(()=>null))?.capabilities?.includes('vision')===true;
   if(!visionModelCache||Date.now()-visionModelCache.at>15000){try{const result=await ollamaGet('/api/tags');visionModelCache={at:Date.now(),models:result.models||[]};}catch{return false;}}
   return visionModelCache.models.find(item=>String(item.name).toLowerCase()===String(model).toLowerCase())?.capabilities?.includes('vision')===true;
 }
@@ -3824,12 +3829,12 @@ async function gpuStatus() {
 
 async function status(res) {
   const [tagsResult, loadedResult, gpu, localStatusResult,desktopStatusResult,lmStatusResult] = await Promise.allSettled([
-    ollamaGet('/api/tags'), ollamaGet('/api/ps'), gpuStatus(),localBackendStatus(),computerRuntimeStatus(),lmStudioProvider().then(provider=>provider.status())
+    ollamaGet('/api/tags'), ollamaGet('/api/ps'), gpuStatus(),localBackendStatus(),computerRuntimeStatus(),compatibleLocalStatus()
   ]);
   const localBackends=localStatusResult.status==='fulfilled'?localStatusResult.value:{online:false,backends:[],error:'Local backend status is unavailable.'};
   const lmStatus=lmStatusResult.status==='fulfilled'?lmStatusResult.value:{configured:false,online:false,models:[]};
   const nativeModels=tagsResult.status === 'fulfilled' ? tagsResult.value.models || [] : [];
-  const models=[...nativeModels.filter(model=>!localBackends.backends.some(backend=>backend.name.toLowerCase()===String(model.name).toLowerCase())),...localBackends.backends,...(lmStatus.models||[])];
+  const models=[...nativeModels.filter(model=>!localBackends.backends.some(backend=>backend.name.toLowerCase()===String(model.name).toLowerCase())),...localBackends.backends,...(lmStatus.models||[]),...(lmStatus.basalt?.models||[])];
   if(tagsResult.status==='fulfilled')rememberPerformanceModels(models);
   const loaded = loadedResult.status === 'fulfilled' ? loadedResult.value.models || [] : [];
   await refreshModelTuning(gpu.status==='fulfilled'?gpu.value:null);
@@ -3837,7 +3842,7 @@ async function status(res) {
     instance,
     updates:await approvedUpdateState(),
     cloud:await cloudState(),
-    localBackends,localProviders:{lmstudio:lmStatus},
+    localBackends,localProviders:{lmstudio:lmStatus,basalt:lmStatus.basalt||{configured:false,online:false,models:[]}},
     ollama: {
       online: tagsResult.status === 'fulfilled',
       models,
@@ -4376,8 +4381,8 @@ async function executeChatTurn(request,signal,onPart){
   if(isOllamaCloudModel(request.model)&&(routing?.mode==='local'||localOnlyIntent(routing?.text)))throw Object.assign(new Error('The selected model runs in Ollama Cloud. Choose a local Ollama model for a local-only request, or select Auto routing to use this cloud model.'),{code:'LOCAL_ONLY_CLOUD_MODEL'});
   const localRequest=candidate=>{const clean={...candidate};delete clean._cloudRouting;delete clean._preferenceTarget;return clean;};
   const recover=(execute,options)=>request._teamPlanning===true&&!request.tools?.length?execute(request):recoverRepeatedTurn(request,signal,onPart,candidate=>recoverToolCallTurn(candidate,signal,onPart,execute),options);
-  if(String(request.model).startsWith('lmstudio::')&&!['sol','astra'].includes(routing?.mode)){
-    if(routing){const next={provider:'lmstudio',model:request.model,reason:'Selected local LM Studio model'};const changed=routing.provider!==next.provider||routing.model!==next.model;Object.assign(routing,next);if(changed)routing.onRoute?.({...next});}
+  if(/^(?:lmstudio|basalt)::/.test(String(request.model))&&!['sol','astra'].includes(routing?.mode)){
+    if(routing){const next={provider:String(request.model).startsWith('basalt::')?'basalt':'lmstudio',model:request.model,reason:String(request.model).startsWith('basalt::')?'Selected local Basalt model':'Selected local LM Studio model'};const changed=routing.provider!==next.provider||routing.model!==next.model;Object.assign(routing,next);if(changed)routing.onRoute?.({...next});}
     return await recover(candidate=>continueLocalOutput(candidate,signal,onPart,next=>lmStudioTurn(prepareLocalPerformance(localRequest(next),request._preferenceTarget),signal,onPart,request._preferenceTarget)));
   }
   const backend=!['sol','astra'].includes(routing?.mode)?await configuredLocalBackend(request.model):null;
@@ -4401,7 +4406,7 @@ async function executeChatTurn(request,signal,onPart){
   }
 }
 async function localChatTurn(request, signal, onPart, preferenceTarget=null, {ollamaOnly=false}={}) {
-  if(String(request.model).startsWith('lmstudio::'))return lmStudioTurn(prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
+  if(/^(?:lmstudio|basalt)::/.test(String(request.model)))return lmStudioTurn(prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
   const backend=ollamaOnly?null:await configuredLocalBackend(request.model);
   if(backend)return await strataChatTurn(backend,prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
   const releaseInference = await acquireInferenceSlot(signal);
@@ -5811,7 +5816,7 @@ async function createTeamTask(body,origin=null) {
   if(existing && (!existing.isDirectory()||existing.isSymbolicLink()))throw Object.assign(Error('Project directory is unsafe.'),{status:400});
   const requestedType=projectType;
   if(existing)projectType=await existingProjectType(project);
-  const [ollamaModels,localStatus,lmModels]=await Promise.all([ollamaGet('/api/tags').then(value=>value.models||[]).catch(()=>[]),localBackendStatus(),lmStudioProvider().then(provider=>provider.listModels()).catch(()=>[])]);
+  const [ollamaModels,localStatus,lmModels]=await Promise.all([ollamaGet('/api/tags').then(value=>value.models||[]).catch(()=>[]),localBackendStatus(),compatibleLocalModels().catch(()=>[])]);
   const models=[...ollamaModels.filter(model=>!localStatus.backends.some(backend=>backend.name.toLowerCase()===String(model.name).toLowerCase())),...localStatus.backends,...lmModels];
   await loadCloudState();
   const cloudAvailable=cloudConfig.enabled&&cloudKeySource()&&cloudMode!=='local'&&!localOnlyIntent(objective);
@@ -6914,6 +6919,7 @@ server.on('request',async (req, res) => {
     const integrationJob=pathname.match(/^\/api\/local-integrations\/jobs\/([a-zA-Z0-9_-]+)(\/(?:cancel|resume))?$/);
     if(integrationJob&&req.method==='GET'&&!integrationJob[2])return json(res,200,await(await codingHarnesses()).job(integrationJob[1]));
     if(integrationJob&&req.method==='POST'&&integrationJob[2]){const value=integrationJob[2]==='/resume'?await resumeCodingJobFromSettings(integrationJob[1]):await(await codingHarnesses()).cancel(integrationJob[1]);return json(res,value.success===false?409:200,value);}
+    if(req.method==='POST'&&pathname==='/api/local-integrations/basalt/config'){const value=await(await basaltProvider()).saveConfig(await bodyJson(req));return json(res,200,value);}
     if(req.method==='POST'&&pathname==='/api/local-integrations/provider/config'){const value=await(await lmStudioProvider()).saveConfig(await bodyJson(req));return json(res,200,value);}
     if(req.method==='POST'&&['/api/local-integrations/provider/start','/api/local-integrations/provider/stop'].includes(pathname)){
       const {createLMStudioRuntime}=await import('./tools/lmstudio-runtime.mjs'),provider=await(await lmStudioProvider()).status(),runtime=createLMStudioRuntime({home:root});

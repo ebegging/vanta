@@ -2,6 +2,7 @@
  'use strict';
  const panel=document.getElementById('settings-integrations');if(!panel)return;
  const summary=document.getElementById('integrations-state'),notice=document.getElementById('integrations-notice'),engines=document.getElementById('integrations-engines'),jobs=document.getElementById('integrations-jobs');
+ const basaltEnabled=document.getElementById('basalt-enabled'),basaltBase=document.getElementById('basalt-url'),basaltStatus=document.getElementById('basalt-status');
  const enabled=document.getElementById('lmstudio-enabled'),base=document.getElementById('lmstudio-url'),provider=document.getElementById('lmstudio-status'),knowledge=document.getElementById('knowledge-status');
  for(const button of panel.querySelectorAll('button'))if(button.disabled)button.dataset.integrationBlocked='true';
  const setDisabled=value=>panel.querySelectorAll('button').forEach(button=>button.disabled=value||button.dataset.integrationBlocked==='true');let busy=false,timer=null,revision=0,jobsRefresh=null,statusRefresh=null;
@@ -28,6 +29,7 @@
  async function api(url,body){const response=await fetch('/api/local-integrations'+url,{...(body!==undefined?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(90000)});const data=await response.json();if(!response.ok||data.success===false)throw Error(data.error||data.message||'Integration request failed.');return data;}
  function showStatus(value){
   const local=value.providers||{},coding=value.coding||{},docs=value.knowledge||{};
+  const basalt=local.basalt||{};if(basaltEnabled)basaltEnabled.checked=basalt.enabled===true;if(basaltBase&&document.activeElement!==basaltBase)basaltBase.value=basalt.baseUrl||'http://127.0.0.1:8080';if(basaltStatus)basaltStatus.textContent=basalt.online?`${basalt.models?.length||0} Basalt model(s) advertised · choose one in chat. Loading is managed by Basalt.`:basalt.error||'Basalt is not connected.';
   enabled.checked=local.enabled===true;if(document.activeElement!==base)base.value=local.baseUrl||'http://127.0.0.1:1234';
   provider.textContent=local.online?`${local.models?.length||0} local model(s) available`:(local.error||'Local API server is stopped.');
   knowledge.textContent=docs.ready?'Ready for local document search':docs.error||docs.message||(docs.running||docs.online?'Starting or waiting for embeddings':'Stopped');
@@ -54,6 +56,7 @@
  }
  async function refresh(){if(busy)return;const version=revision,results=await Promise.allSettled([refreshStatus(),refreshJobs()]);if(!busy&&version===revision&&results.every(result=>result.status==='fulfilled'))notice.textContent='Coding agents use your selected local model. Computer and Run must be enabled in chat.';}
  async function perform(route,body){if(busy)return;busy=true;revision++;setDisabled(true);notice.textContent=route.endsWith('/resume')?'Verifying checkpoint and starting recovery…':'Applying local integration setting…';let message;try{const result=await api(route,body);message=route.endsWith('/resume')&&result.job?.id?`Created recovery job ${result.job.id} (${result.job.status||'queued'}). The original result remains recorded.`:result.message||'Setting applied.';}catch(error){message=error.message;}finally{busy=false;revision++;setDisabled(false);await refreshJobs().catch(error=>{message+=' Job status refresh failed: '+error.message;});void refreshStatus().catch(()=>{});notice.textContent=message;document.dispatchEvent(new CustomEvent('vanta-integrations-updated'));}}
+ document.getElementById('basalt-settings')?.addEventListener('submit',event=>{event.preventDefault();void perform('/basalt/config',{enabled:basaltEnabled.checked,baseUrl:basaltBase.value});});
  document.getElementById('lmstudio-settings').addEventListener('submit',event=>{event.preventDefault();void perform('/provider/config',{enabled:enabled.checked,baseUrl:base.value});});
  for(const button of panel.querySelectorAll('[data-integration-action]'))button.addEventListener('click',()=>perform(button.dataset.integrationAction,{}));
  document.getElementById('integrations-refresh').addEventListener('click',()=>refresh());

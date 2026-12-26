@@ -45,13 +45,15 @@ export function createKnowledgeServices({home}){
 }
 `;
 
-async function fixture(t){
+async function fixture(t,{provider='lmstudio'}={}){
+ const MODEL=provider+'::integration-fixture';
  const parent=path.join(tmpdir(),'vanta-local-integration-api');await mkdir(parent,{recursive:true});const base=await mkdtemp(path.join(parent,'case-')),home=path.join(base,'vanta');await mkdir(home);
  for(const file of ['server.mjs','package.json','tools','public'])await cp(path.join(source,file),path.join(home,file),{recursive:true});
  await writeFile(path.join(home,'tools/coding-harness.mjs'),codingFixture);await writeFile(path.join(home,'tools/knowledge-services.mjs'),knowledgeFixture);await mkdir(path.join(home,'data'),{recursive:true});
  const calls=[],errors=[];let plan=()=>[],serial=0;
  const model=http.createServer(async(req,res)=>{try{
   res.setHeader('content-type','application/json');
+  if(req.url==='/v1/models'&&provider==='basalt')return res.end(JSON.stringify({object:'list',data:[{id:'integration-fixture',object:'model',owned_by:'basalt',status:{value:'loaded'},context_length:16384,architecture:{input_modalities:['text'],output_modalities:['text']},reasoning:{supported_efforts:['high','none'],default_effort:'high'}}]}));
   if(req.url==='/api/v1/models')return res.end(JSON.stringify({models:[{type:'llm',key:'fixture-gguf',display_name:'Local fixture model',loaded_instances:[{id:'integration-fixture',config:{context_length:4096}}],capabilities:{trained_for_tool_use:true,vision:false},architecture:'qwen3',size_bytes:1000}]}));
   if(req.url!=='/v1/chat/completions'){res.statusCode=404;return res.end('{}');}
   let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),idNames=new Map();
@@ -61,7 +63,7 @@ async function fixture(t){
   res.setHeader('content-type','text/event-stream');res.end('data: '+JSON.stringify({choices:[{index:0,delta:toolCalls.length?{tool_calls:toolCalls}:{content:'Verified the requested integration results from the recorded tool output.'},finish_reason:toolCalls.length?'tool_calls':'stop'}],usage:{prompt_tokens:10,completion_tokens:10}})+'\n\ndata: [DONE]\n\n');
  }catch(error){errors.push(String(error.stack||error));res.statusCode=500;res.end(JSON.stringify({error:'Synthetic LM Studio fixture failed.'}));}});
  await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve));const modelBase='http://127.0.0.1:'+model.address().port;
- await writeFile(path.join(home,'data/local-provider.json'),JSON.stringify({version:1,enabled:true,baseUrl:modelBase}));
+ await writeFile(path.join(home,'data',provider==='basalt'?'basalt-provider.json':'local-provider.json'),JSON.stringify({version:1,enabled:true,baseUrl:modelBase}));
  const url='http://127.0.0.1:'+await port(),ollamaOffline='http://127.0.0.1:'+await port();
  const env={...process.env,VANTA_HOME:home,VANTA_SOURCE_ROOT:home,VANTA_PUBLIC_ROOT:path.join(home,'public'),VANTA_NODE_BINARY:process.execPath,PORT:new URL(url).port,OPEN_BROWSER:'0',OLLAMA_BASE:ollamaOffline,OPENAI_API_KEY:''};
  for(const name of Object.keys(env))if(name.startsWith('VANTA_NOCA')||['VANTA_RUNNING_EXE','VANTA_BUILD_ID','VANTA_RUNTIME_ROOT','VANTA_BROWSER_WORKER','VANTA_DESKTOP_WORKER','VANTA_OPENAI_TEST_BASE'].includes(name))delete env[name];
@@ -80,6 +82,25 @@ async function fixture(t){
  }
  return {home,api,chat,trace,calls,errors,modelBase,setPlan:value=>{plan=value;}};
 }
+
+test('Basalt local-only chat and all six roles use its real API adapter with Ollama unavailable',async t=>{
+ const f=await fixture(t,{provider:'basalt'}),selectedModel='basalt::integration-fixture';
+ const status=await f.api('/api/status');assert.equal(status.data.ollama.online,false);assert.equal(status.data.localProviders.basalt.online,true);assert.ok(status.data.ollama.models.some(m=>m.name===selectedModel));
+ const originals=path.join(f.home,'originals');await mkdir(originals);for(let i=1;i<=6;i++)await writeFile(path.join(originals,i+'.txt'),'Original evidence '+i);
+ const selection=await f.api('/api/local-files/select',{paths:[originals]}),id=selection.data.items[0].id;
+ f.setPlan(({results})=>results.length?[]:[tool('local_file_open',{id,file:'1.txt'})]);
+ const chat=await f.chat('Read the attached 1.txt and summarize it without changing files.',{localFiles:[id]});assert.equal(chat.message.inferenceProvider.provider,'basalt');assert.equal(chat.message.actions.find(a=>a.tool==='local_file_open')?.success,true,JSON.stringify(chat.message.actions));assert.equal(f.calls.at(-1).body.model,'integration-fixture');
+ const start=f.calls.length;let role=0;
+ f.setPlan(({results})=>results.length?[]:[tool('local_file_open',{id,file:(++role)+'.txt'})]);
+ const created=await f.api('/api/teams',{model:selectedModel,type:'local-edit',objective:'Use all six roles to review the selected evidence files without edits or execution.',localFiles:[id],web:false,run:false,vision:false,computer:true,cloudMode:'local',options:{num_ctx:4096,think:false}});assert.equal(created.status,201,created.text);
+ const task=await eventually(async()=>{const value=(await f.api('/api/teams/'+created.data.task.id)).data.task;return ['queued','running'].includes(value.status)?null:value;},()=>JSON.stringify(f.errors));
+ assert.equal(task.status,'completed',task.result);assert.equal(role,6);assert.ok(f.calls.slice(start).every(c=>c.body.model==='integration-fixture'));assert.equal(task.actions.filter(a=>a.tool==='local_file_open'&&a.success).length,6);
+ for(let i=1;i<=6;i++)assert.equal(await readFile(path.join(originals,i+'.txt'),'utf8'),'Original evidence '+i);
+ assert.equal((await f.api('/api/local-integrations')).data.providers.basalt.online,true);
+ assert.equal((await f.api('/api/local-integrations/basalt/config',{enabled:true,baseUrl:'https://remote.example'})).status,400);
+ assert.equal((await f.api('/api/local-integrations/basalt/config',{enabled:true,baseUrl:f.modelBase},{origin:'https://unrelated.example'})).status,403);
+ assert.deepEqual(f.errors,[]);
+});
 
 test('real Vanta server integrates local provider, delegated jobs and selected document tools',async t=>{
  const f=await fixture(t);

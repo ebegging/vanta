@@ -18,6 +18,8 @@ Open the localhost URL printed by the server, normally `http://127.0.0.1:4185`. 
 
 The app creates local `data/`, `projects/`, and `.vanta-runtime/` folders as needed. Enter optional provider credentials through Vanta's settings on your own PC. Never copy populated configuration, logs, browser profiles, or environment files into a commit. Opening setup only checks availability; use its explicit installation or repair action for the services described in [Local integrations](LOCAL-INTEGRATIONS.md) and [NVIDIA NOCA](NOCA.md).
 
+An independently installed [Basalt server](docs/BASALT.md) can also supply local models for chat and six-role workflows. Connect it under **Settings → Local integrations → Basalt**. It requires its own compatible model packs; GPU performance depends on the chosen pack, context and hardware.
+
 For Python tools, install a supported Python interpreter separately; Windows uses the Python launcher (`py -3`) by default, with `VANTA_PYTHON` available for an explicit interpreter. Git, FFmpeg, native compilers, model servers, and third-party coding-agent runtimes are separate dependencies for the features that use them.
 
 Run the source tests with `npm test`. Some suites need Chromium, Python, Windows desktop capabilities, or an independently built EXE; check the actual test report for unavailable prerequisites and skipped tests. A passing source test suite does not verify every optional integration or external service.

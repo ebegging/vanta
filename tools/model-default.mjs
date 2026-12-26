@@ -16,7 +16,7 @@ export function isLocalDefaultCandidate(model) {
   if (!model || !validModelName(model.name) || !model.name) return false;
   if (model.provider && model.provider !== 'ollama') return false;
   if (model.remote_model || model.remote_host || /(?:^|[-:])cloud$/i.test(model.name)) return false;
-  if (/^(?:lmstudio|strata):/i.test(model.name)) return false;
+  if (/^(?:lmstudio|basalt|strata):/i.test(model.name)) return false;
   const capabilities = model.capabilities;
   if (Array.isArray(capabilities) && capabilities.length) return capabilities.includes('completion');
   const families = [model.details?.family, ...(model.details?.families || [])].filter(value => typeof value === 'string');
