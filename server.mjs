@@ -4197,15 +4197,32 @@ async function originalRecoveryState(task){
   if(!state){state=await createOriginalRecoveryState();originalTeamRecovery.set(task,state);}
   return state;
 }
+async function originalRecoveryMessages(state,ids,signal){
+  if(!state)return [];
+  const editor=await localEditController(),allowedSelectionIds=[],selectionVersions=Object.create(null);
+  for(const id of new Set(ids||[])){
+    signal?.throwIfAborted();
+    try{
+      const current=await editor.currentDirectoryIdentity({id,file:''},{ids,signal});
+      if(current.selectionId===id&&current.exists===true&&typeof current.selectionVersion==='string'&&current.selectionVersion){allowedSelectionIds.push(id);selectionVersions[id]=current.selectionVersion;}
+    }catch(error){if(signal?.aborted||error?.name==='AbortError'||error?.code==='ABORT_ERR')throw error;}
+  }
+  return state.coordinator.messages({allowedSelectionIds,selectionVersions});
+}
 async function recoverOriginalTool(state,{name,args,value,ids,tools,signal,context,record}){
   if(!state)return value;
   const editor=await localEditController();
+  state.coordinator.observeDirectory({tool:name,args,result:value,allowedSelectionIds:ids});
+  // A same-path re-selection may reuse its ID. An unversioned missing-folder
+  // receipt cannot safely reuse a previous root's diagnostic inventory.
+  if(value?.code==='LOCAL_DIRECTORY_MISSING'&&!value.selectionVersion)return value;
   const observation=await state.coordinator.recover({tool:name,args,result:value,allowedTools:tools,signal,execute:async(next)=>{
     const event=activityBegin(context,{tool:next.name,label:'Recovering original: '+activityToolLabel(next.name,next.arguments),path:activityToolPath(next.arguments),phase:'tool'});
     let result;
     try{result=await editor.execute({function:next},{ids,readOnly:true,signal});}
     catch(error){if(signal?.aborted||error?.name==='AbortError'||error?.code==='ABORT_ERR'){activityEnd(context,event,{status:'stopped',error:'Read-only recovery stopped.'});throw error;}result={success:false,error:error.message||'Read-only recovery failed.'};}
     activityToolResult(context,event,next.arguments,result);
+    state.coordinator.observeDirectory({tool:next.name,args:next.arguments,result,allowedSelectionIds:ids});
     return result;
   }});
   if(!observation)return value;
@@ -4214,17 +4231,22 @@ async function recoverOriginalTool(state,{name,args,value,ids,tools,signal,conte
 }
 function localWorkSupport(){return localWorkSupportPromise??=import('./tools/local-work-progress.mjs');}
 async function preflightOriginalTool(state,{name,args,call,calls,ids,tools,request,owner,context,signal,publish}){
-  if(!state?.tracker.hasFormatCapability({tool:name,args})||!tools?.some(tool=>tool.function.name===name)||!ids?.includes(args.id))return;
+  if(!state||!tools?.some(tool=>tool.function.name===name)||!ids?.includes(args.id))return false;
+  const missingDirectory=state.tracker.hasMissingDirectory({tool:name,args}),format=state.tracker.hasFormatCapability({tool:name,args});
+  if(!missingDirectory&&!format)return false;
   let target;
-  try{target=await (await localEditController()).currentIdentity(args,{ids,signal});}
-  catch(error){if(signal?.aborted||error?.name==='AbortError'||error?.code==='ABORT_ERR')throw error;return;}
-  const decision=state.tracker.preflight({tool:name,args,target});
-  if(!decision)return;
-  const pending=calls.slice(calls.indexOf(call)).map((proposal,index)=>({tool:String(proposal?.function?.name||'unknown'),arguments:parseToolArguments(proposal?.function?.arguments),...(proposal.id?{toolCallId:proposal.id}:{}),executed:false,reason:index===0?'known_incompatible_format':'batch_stopped_before_execution'}));
+  try{const editor=await localEditController();target=await (missingDirectory?editor.currentDirectoryIdentity(args,{ids,signal}):editor.currentIdentity(args,{ids,signal}));}
+  catch(error){if(signal?.aborted||error?.name==='AbortError'||error?.code==='ABORT_ERR')throw error;return false;}
+  const decision=missingDirectory?state.tracker.preflightDirectory({tool:name,args,target}):state.tracker.preflight({tool:name,args,target});
+  if(!decision)return false;
+  const pending=calls.slice(calls.indexOf(call)).map((proposal,index)=>({tool:String(proposal?.function?.name||'unknown'),arguments:parseToolArguments(proposal?.function?.arguments),...(proposal.id?{toolCallId:proposal.id}:{}),executed:false,reason:index===0?decision.reason:'batch_stopped_before_execution'}));
   // Close the generated batch's protocol honestly. These are unexecuted
   // proposals, not failed tool actions or successful diagnostic substitutes.
-  for(const proposal of pending)request.messages.push({role:'tool',tool_name:proposal.tool,...(proposal.toolCallId?{tool_call_id:proposal.toolCallId}:{}),content:JSON.stringify({success:false,status:'not_executed',executed:false,code:decision.code,reason:proposal.reason,message:proposal.reason==='known_incompatible_format'?'This text operation was not dispatched: completed metadata inspection already proved this unchanged original incompatible.':'This later proposal was not dispatched because the current batch stopped at an incompatible original-file operation.'})});
+  for(const proposal of pending)request.messages.push({role:'tool',tool_name:proposal.tool,...(proposal.toolCallId?{tool_call_id:proposal.toolCallId}:{}),content:JSON.stringify({success:false,status:'not_executed',executed:false,code:decision.code,reason:proposal.reason,...(proposal.reason==='known_missing_directory'?{originalFailure:decision.originalFailure}:{}),message:proposal.reason==='known_incompatible_format'?'This text operation was not dispatched: completed metadata inspection already proved this unchanged original incompatible.':proposal.reason==='known_missing_directory'?decision.message:'This later proposal was not dispatched because the current batch stopped at a known invalid original-file operation.'})});
+  if(missingDirectory)request.messages.push(...await originalRecoveryMessages(state,ids,signal));
   await handleLocalWorkProgress(request,{...decision,blockedProposal:{...decision.blockedProposal,...pending[0]},pendingToolCalls:pending},{owner,context,signal,publish});
+  state.tracker.recoveryApplied();
+  return true;
 }
 async function saveModelCheckpoint(request,reason,signal,partialTurn){
   signal?.throwIfAborted();
@@ -4238,10 +4260,10 @@ async function handleLocalWorkProgress(request,decision,{owner,context,signal,pu
   const checkpoint=await saveModelCheckpoint(request,decision.code,signal,decision.pendingToolCalls?{notExecutedToolCalls:decision.pendingToolCalls}:undefined);
   const capabilityRequired=decision.state==='stalled'&&decision.code==='LOCAL_FILE_CAPABILITY_REQUIRED';
   const progress={status:decision.state==='stalled'?'stalled':'replanning',reason:decision.code,diagnostics:decision.diagnostics,...(decision.capability?{capability:decision.capability}:{}),...(decision.blockedProposal?{blockedProposal:decision.blockedProposal,pendingToolCalls:decision.pendingToolCalls}:{}),...checkpoint};
-  const event=activityBegin(context,{type:'phase',label:decision.blockedProposal?'Stopped incompatible retry before execution':capabilityRequired?'Supported input required':decision.state==='stalled'?'Repeated local work stopped':decision.reason==='completed_format_inspection'?'Replanning incompatible file operation':'Replanning repeated local work',phase:'model'});
+  const event=activityBegin(context,{type:'phase',label:decision.blockedProposal?decision.reason==='known_missing_directory'?'Skipped repeated missing-directory listing':'Stopped incompatible retry before execution':capabilityRequired?'Supported input required':decision.state==='stalled'?'Repeated local work stopped':decision.reason==='completed_format_inspection'?'Replanning incompatible file operation':'Replanning repeated local work',phase:'model'});
   if(owner)owner.workProgress=progress;
   if(decision.state==='stalled'){
-    progress.message=capabilityRequired?decision.message:'Local inspections repeated unchanged evidence after one recovery attempt. The requested work remains incomplete. The full request and completed tool receipts were saved; choose a different concrete next step from that evidence.';
+    progress.message=capabilityRequired||decision.reason==='known_missing_directory'?decision.message:'Local inspections repeated unchanged evidence after one recovery attempt. The requested work remains incomplete. The full request and completed tool receipts were saved; choose a different concrete next step from that evidence.';
     activityEnd(context,event,{status:'failed',error:progress.message});await publish?.(progress);
     throw Object.assign(Error(progress.message),{code:capabilityRequired?'LOCAL_FILE_CAPABILITY_REQUIRED':'MODEL_WORK_STALLED',workProgress:progress});
   }
@@ -5389,7 +5411,7 @@ async function generate(req, res, session, regenerate) {
           const isComputer = COMPUTER_TOOL_NAMES.has(name);
           let tool;
           let commandAttempted=false;
-          await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:localIds,tools:request.tools,request,owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})});
+          if(await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:localIds,tools:request.tools,request,owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})})){workDecision=null;break;}
           const activityEvent=activityBegin(activityContext,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
           try {
             if(!request.tools?.some(definition=>definition.function.name===name))throw new Error('This tool is not enabled for the current permissions.');
@@ -6269,7 +6291,7 @@ async function agentRole(task, role, stageNotes) {
   const signal = teamControllers.get(task.id).signal;
   const tools = roleTools(task, role.id);
   const originalRecovery=task.type==='local-edit'?await originalRecoveryState(task):null;
-  const messages = [ { role: 'system', content: prompts.system }, { role: 'user', content: prompts.user },...(originalRecovery?.coordinator.messages()||[]) ];
+  const messages = [ { role: 'system', content: prompts.system }, { role: 'user', content: prompts.user },...await originalRecoveryMessages(originalRecovery,task.localFiles?.map(item=>item.id),signal) ];
   let output = '';
   const routing=makeCloudRouting(task.objective,task.cloudMode||'local',route=>{step.routing=route;if(task.activity)task.activity.model=route.model;void teamEvent(task,`${route.provider}: ${route.model} (${route.reason})`,role.id);},task.reasoningEffort);
   const limit = Infinity;
@@ -6309,7 +6331,7 @@ async function agentRole(task, role, stageNotes) {
       let args = parseToolArguments(call?.function?.arguments);
       let result;
       const context={owner:task,role:role.id,signal,publish:()=>{}};
-      await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:task.localFiles?.map(item=>item.id),tools,request,owner:task,context,signal,publish:progress=>teamEvent(task,progress.message,role.id)});
+      if(await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:task.localFiles?.map(item=>item.id),tools,request,owner:task,context,signal,publish:progress=>teamEvent(task,progress.message,role.id)})){workDecision=null;break;}
       const activityEvent=activityBegin(context,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
       try {
         if (!tools.some(item => item.function.name === name)) {

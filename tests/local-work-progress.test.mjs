@@ -614,3 +614,50 @@ test('unique attachments and assistant metadata survive removal of their duplica
   const messages=[...goals,...first,...readBlock('new','a.js','same')],compact=compactLocalWorkMessages(messages);
   assert.equal(compact.resolved,true);assert.equal(compact.diagnostics.duplicateReadsRemoved,1);assert.equal(toolResults(compact.messages).length,1);assert.deepEqual(compact.messages[2].images,first[0].images);assert.deepEqual(compact.messages[2].annotations,first[0].annotations);assert.equal(compact.messages[2].tool_calls,undefined);assertPairs(compact.messages);
 });
+
+function missingDirectoryProof(attempt,overrides={}){
+ return {selectionId:attempt.args.id,file:attempt.args.file.replaceAll('\\','/').replace(/\/+$/,''),path:'C:/synthetic-selected/'+attempt.args.file,exists:false,kind:'missing',selectionVersion:'fixture-root-1',...overrides};
+}
+function versionedMissingDirectory(){const attempt=missingOriginal();attempt.result.selectionVersion='fixture-root-1';return attempt;}
+
+test('known missing directory preflight gives one honest replan before blocking another unchanged proposal',()=>{
+ const tracker=createLocalWorkProgress({typedFailureThreshold:2}),attempt=versionedMissingDirectory();
+ tracker.observe(attempt);
+ assert.equal(tracker.hasMissingDirectory({tool:attempt.tool,args:attempt.args}),true);
+ const result=tracker.preflightDirectory({tool:attempt.tool,args:attempt.args,target:missingDirectoryProof(attempt)});
+ assert.equal(result.state,'recover');assert.equal(result.code,'LOCAL_WORK_REPLAN');assert.equal(result.reason,'known_missing_directory');assert.equal(result.blockedProposal.executed,false);assert.deepEqual(result.blockedProposal.arguments,attempt.args);assert.deepEqual(result.nextTool,attempt.result.nextTool);
+ assert.equal(tracker.recoveryApplied(),true);
+ const repeated=tracker.preflightDirectory({tool:attempt.tool,args:attempt.args,target:missingDirectoryProof(attempt)});
+ assert.equal(repeated.state,'stalled');assert.equal(repeated.blockedProposal.executed,false);
+});
+
+test('missing directory preflight canonicalizes trailing separators without guessing a replacement path',()=>{
+ const tracker=createLocalWorkProgress(),attempt=versionedMissingDirectory();tracker.observe(attempt);
+ for(const file of [attempt.args.file+'/',attempt.args.file+'\\']){
+  const args={...attempt.args,file};assert.equal(tracker.hasMissingDirectory({tool:'local_file_list',args}),true);
+  const result=tracker.preflightDirectory({tool:'local_file_list',args,target:missingDirectoryProof(attempt)});
+  assert.ok(result);assert.equal(result.blockedProposal.arguments.file,file);assert.deepEqual(result.nextTool,attempt.result.nextTool);
+ }
+ assert.equal(tracker.hasMissingDirectory({tool:'local_file_list',args:{...attempt.args,file:'other/'+attempt.args.file}}),false);
+ assert.equal(tracker.hasMissingDirectory({tool:'local_file_list',args:{...attempt.args,id:'other-selection'}}),false);
+});
+
+test('fresh existence clears only that exact missing-directory proof and permits real execution',()=>{
+ for(const kind of ['folder','file']){
+  const tracker=createLocalWorkProgress(),attempt=versionedMissingDirectory();tracker.observe(attempt);
+  const unrelated={...attempt,args:{...attempt.args,file:'different'},result:{...attempt.result,relative:'different'}};tracker.observe(unrelated);
+  assert.equal(tracker.preflightDirectory({tool:attempt.tool,args:attempt.args,target:missingDirectoryProof(attempt,{exists:true,kind})}),null);
+  assert.equal(tracker.hasMissingDirectory({tool:attempt.tool,args:attempt.args}),false);
+  assert.equal(tracker.hasMissingDirectory({tool:unrelated.tool,args:unrelated.args}),true,'Creating another folder cannot resolve an unrelated missing target');
+ }
+});
+
+test('missing-directory suppression requires a current matching authorized identity proof',()=>{
+ for(const target of [null,{}, {exists:false}, {success:false,exists:false,kind:'missing'},missingDirectoryProof(missingOriginal(),{selectionId:'other'}),missingDirectoryProof(missingOriginal(),{file:'other'}),missingDirectoryProof(missingOriginal(),{kind:'folder'}),missingDirectoryProof(missingOriginal(),{selectionVersion:'replacement-root'})]){
+  const tracker=createLocalWorkProgress(),attempt=versionedMissingDirectory();tracker.observe(attempt);
+  assert.equal(tracker.preflightDirectory({tool:attempt.tool,args:attempt.args,target}),null,'Unproven identity must not suppress a real tool result');
+ }
+ const tracker=createLocalWorkProgress(),attempt=versionedMissingDirectory();tracker.observe(attempt);
+ assert.equal(tracker.preflightDirectory({tool:'local_file_write',args:attempt.args,target:missingDirectoryProof(attempt)}),null);
+ const historical=createLocalWorkProgress();historical.observe(missingOriginal());assert.equal(historical.preflightDirectory({tool:attempt.tool,args:attempt.args,target:missingDirectoryProof(attempt)}),null,'A historical unversioned miss cannot suppress a fresh operation');
+});

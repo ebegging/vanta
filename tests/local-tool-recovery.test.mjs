@@ -154,3 +154,79 @@ test('a huge exact path is omitted from cross-role summary instead of being trun
   const coordinator=createLocalToolRecovery(),file='x'.repeat(25000)+'.apk',answer=await request(coordinator,binary('version-long',file));assert.equal(answer.nextTool.arguments.file,file);
   const context=coordinator.context();assert.equal(context.observations.length,0);assert.equal(context.omittedObservations,1);assert.ok(coordinator.messages()[0].content.length<=24000);
 });
+
+test('missing-directory trailing separators use the same verified ancestor recovery without changing failed arguments',async()=>{
+ const coordinator=createLocalToolRecovery(),canonical=missing({directory:true}),original=structuredClone(canonical),calls=[];
+ for(const spelling of [canonical.args.file+'/',canonical.args.file.replaceAll('/','\\')+'\\',canonical.args.file]){
+  const input={...canonical,args:{...canonical.args,file:spelling}},before=structuredClone(input);
+  const recovered=await request(coordinator,input,async next=>{calls.push(next);return {success:true,selectionId:id,relative:'folder',original:true,entries:[]};});
+  assert.ok(recovered,'A legal folder separator must not disable missing-directory recovery');
+  assert.deepEqual(recovered.nextTool,canonical.result.nextTool);assert.deepEqual(input,before,'Original failed arguments remain exact');
+ }
+ assert.equal(calls.length,1);assert.deepEqual(canonical,original);
+});
+
+test('cached directory recovery cannot be returned after its read tool is removed from the role',async()=>{
+ const coordinator=createLocalToolRecovery(),input=missing({directory:true});let executions=0;
+ const execute=async()=>{executions++;return {success:true,selectionId:id,relative:'folder',original:true,entries:[{name:'visible.txt',path:'folder/visible.txt',kind:'file'}]};};
+ assert.equal((await request(coordinator,input,execute)).reused,false);
+ assert.equal(await request(coordinator,input,execute,{allowedTools:['local_file_inspect']}),null);
+ assert.equal(executions,1);
+ assert.equal((await request(coordinator,input,execute)).reused,true);
+});
+
+const directoryObservation=(file='MERGED_PROJECT/src',selectionId=id,entries=[{name:'main.js',path:file+'/main.js',kind:'file'}])=>({tool:'local_file_list',args:{id:selectionId,file},allowedSelectionIds:[selectionId],result:{success:true,selectionId,selectionVersion:'fixture-root-1',relative:file,original:true,entries}});
+
+test('successful directory facts retain exact selected-relative paths across role summaries without creating aliases',()=>{
+ const coordinator=createLocalToolRecovery(),input=directoryObservation(),before=structuredClone(input);
+ assert.equal(coordinator.observeDirectory(input),true);
+ input.result.entries[0].path='src/invented.js';
+ const context=coordinator.directoryContext({allowedSelectionIds:[id]}),fact=context.directories.find(entry=>entry.file==='MERGED_PROJECT/src');
+ assert.ok(fact);assert.equal(fact.selectionId,id);assert.deepEqual(fact.entries,before.result.entries);assert.equal(fact.totalEntries,1);assert.equal(fact.omittedEntries,0);assert.match(fact.inventorySha256,/^[a-f0-9]{64}$/);
+ assert.equal(context.directories.some(entry=>entry.file==='src'),false,'A nested source path must never become a root alias');
+ const message=coordinator.messages({allowedSelectionIds:[id]}).find(item=>item.content.startsWith('LOCAL_DIRECTORY_OBSERVATIONS:'));
+ assert.ok(message);assert.deepEqual(JSON.parse(message.content.split('\nDATA:\n')[1]),context);
+ fact.entries[0].path='mutated';assert.equal(coordinator.directoryContext().directories[0].entries[0].path,'MERGED_PROJECT/src/main.js');
+});
+
+test('directory facts reject failed or mismatched inventories and omit revoked selections from all model contexts',async()=>{
+ const coordinator=createLocalToolRecovery(),good=directoryObservation();
+ assert.equal(coordinator.observeDirectory(good),true);
+ await request(coordinator,missing({directory:true}),async()=>({success:true,selectionId:id,relative:'folder',original:true,entries:[]}));
+ for(const mutate of [value=>{value.result.success=false;},value=>{value.result.recoverable=true;},value=>{value.result.selectionId='other';},value=>{value.allowedSelectionIds=[];},value=>{value.result.relative='other';},value=>{value.result.entries[0].path='../outside.js';}]){
+  const input=directoryObservation();mutate(input);assert.equal(coordinator.observeDirectory(input),false);
+ }
+ const context=coordinator.directoryContext({allowedSelectionIds:[]});assert.deepEqual(context.directories,[]);
+ assert.ok(coordinator.messages({allowedSelectionIds:[]}).every(item=>!item.content.includes(id)),'Previously allowed selection facts must not leak after removal');
+ assert.equal(coordinator.directoryContext({allowedSelectionIds:[id]}).directories.length,1);
+});
+
+test('bounded directory facts disclose omitted complete entries and directories instead of truncating paths',()=>{
+ const coordinator=createLocalToolRecovery();
+ for(let folder=0;folder<90;folder++){
+  const file='verified-'+folder,entries=Array.from({length:50},(_,index)=>({name:'source-'+index+'.js',path:file+'/source-'+index+'.js',kind:'file'}));
+  assert.equal(coordinator.observeDirectory(directoryObservation(file,id,entries)),true);
+ }
+ const context=coordinator.directoryContext({allowedSelectionIds:[id]});
+ assert.ok(context.directories.length<=64);assert.equal(context.directories.length+context.omittedDirectories,90);
+ for(const entry of context.directories){assert.equal(entry.totalEntries,50);assert.equal(entry.entries.length+entry.omittedEntries,50);assert.ok(entry.entries.length<=32);assert.ok(entry.entries.every(item=>item.path===entry.file+'/'+item.name));}
+ const message=coordinator.messages({allowedSelectionIds:[id]}).find(item=>item.content.startsWith('LOCAL_DIRECTORY_OBSERVATIONS:'));
+ assert.ok(message);assert.ok(message.content.length<=8000);assert.deepEqual(JSON.parse(message.content.split('\nDATA:\n')[1]),context);
+});
+
+test('same-path reselection with a new root identity never reuses the old missing-directory inventory',async()=>{
+ const coordinator=createLocalToolRecovery(),input=missing({directory:true});input.result.selectionVersion='old-root';let executions=0;
+ const execute=async()=>{executions++;return {success:true,selectionId:id,selectionVersion:input.result.selectionVersion,relative:'folder',original:true,entries:[{name:'root-'+executions+'.txt',path:'folder/root-'+executions+'.txt',kind:'file'}]};};
+ assert.equal((await request(coordinator,input,execute)).reused,false);
+ input.result.selectionVersion='replacement-root';
+ const changed=await request(coordinator,input,execute);assert.equal(changed.reused,false);assert.equal(executions,2);assert.equal(changed.result.entries[0].name,'root-2.txt');
+});
+
+test('a fresh replacement-root inventory invalidates older directory facts even when the selection id is unchanged',()=>{
+ const coordinator=createLocalToolRecovery();coordinator.observeDirectory(directoryObservation());
+ const replacement=directoryObservation('replacement-src');replacement.result.selectionVersion='replacement-root';
+ assert.equal(coordinator.observeDirectory(replacement),true);
+ const context=coordinator.directoryContext({allowedSelectionIds:[id]});
+ assert.deepEqual(context.directories.map(entry=>entry.file),['replacement-src']);
+ assert.ok(!JSON.stringify(coordinator.messages({allowedSelectionIds:[id]})).includes('MERGED_PROJECT/src'),'An old canonical tree must not survive a verified root identity change');
+});

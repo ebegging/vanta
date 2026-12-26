@@ -201,6 +201,77 @@ test('missing inspection automatically obtains exact actual inventory without gu
  assert.deepEqual(await readdir(f.originals),['base.apk']);assert.deepEqual(await readFile(file),bytes);assert.equal((await projectEntries(f.home)).length,0);
 });
 
+test('repeated missing folder proposals replan once without another failed listing and can use verified nested paths',async t=>{
+ const f=await fixture(t,{prepare:async({originals})=>{await mkdir(path.join(originals,'MERGED_PROJECT/src'),{recursive:true});await mkdir(path.join(originals,'MERGED_PROJECT/scripts'));await writeFile(path.join(originals,'MERGED_PROJECT/src/main.txt'),'Verified fixture source.');}});
+ const sessionId=await f.create(),[item]=await f.select([f.originals],sessionId);
+ f.setPlan(({index,results})=>{
+  assert.ok(index<=4,'The missing-directory recovery must converge on actual paths');
+  if(index===1)return [tool('local_file_list',{id:item.id,file:'src'})];
+  if(index===2){assert.equal(results[0].value.code,'LOCAL_DIRECTORY_MISSING');assert.equal(results[0].value.success,false);assert.equal(results[0].value.automaticRecovery.result.success,true);return [tool('local_file_list',{id:item.id,file:'src/'}),tool('local_file_list',{id:item.id,file:'scripts'})];}
+  if(index===3){const pending=results.filter(entry=>entry.value.status==='not_executed');assert.equal(pending.length,2);assert.ok(pending.every(entry=>entry.value.executed===false&&entry.value.success===false));return [tool('local_file_list',{id:item.id,file:'MERGED_PROJECT/src'}),tool('local_file_list',{id:item.id,file:'MERGED_PROJECT/scripts'})];}
+  return [];
+ });
+ const result=await f.message(sessionId,[item.id],'Inspect the real source and script folder names without editing them.');
+ assert.equal(result.done.complete,true,result.message.error);assert.equal(result.message.actions.filter(action=>action.success===false).length,1);
+ const failure=result.message.actions.find(action=>action.code==='LOCAL_DIRECTORY_MISSING');assert.equal(failure.success,false);assert.equal(failure.relativeFile,'src');
+ assert.equal(result.message.actions.filter(action=>action.origin==='controller-recovery').length,1);
+ for(const relative of ['MERGED_PROJECT/src','MERGED_PROJECT/scripts'])assert.ok(result.message.actions.some(action=>action.tool==='local_file_list'&&action.success===true&&action.relativeFile===relative));
+ assert.equal(await lstat(path.join(f.originals,'src')).catch(()=>null),null);assert.equal(await lstat(path.join(f.originals,'scripts')).catch(()=>null),null);
+ assert.equal(await readFile(path.join(f.originals,'MERGED_PROJECT/src/main.txt'),'utf8'),'Verified fixture source.');
+});
+
+test('a missing original folder created later is freshly listed instead of being blocked by stale evidence',async t=>{
+ const f=await fixture(t),sessionId=await f.create(),[item]=await f.select([f.originals],sessionId);
+ f.setPlan(async({index,results})=>{
+  if(index===1)return [tool('local_file_list',{id:item.id,file:'src'})];
+  if(index===2){assert.equal(results[0].value.code,'LOCAL_DIRECTORY_MISSING');await mkdir(path.join(f.originals,'src'));await writeFile(path.join(f.originals,'src/created.txt'),'Created between attempts.');return [tool('local_file_list',{id:item.id,file:'src/'})];}
+  assert.equal(index,3);assert.equal(results.at(-1).value.success,true);assert.deepEqual(results.at(-1).value.entries.map(entry=>entry.path),['src/created.txt']);return [];
+ });
+ const result=await f.message(sessionId,[item.id],'Inspect the selected source folder if it exists; do not create replacement files.');
+ assert.equal(result.done.complete,true,result.message.error);assert.equal(result.message.actions.filter(action=>action.code==='LOCAL_DIRECTORY_MISSING').length,1);
+ assert.ok(result.message.actions.some(action=>action.tool==='local_file_list'&&action.relativeFile==='src/'&&action.success===true));
+ assert.equal(result.calls.flatMap(call=>call.messages).some(message=>message.role==='tool'&&JSON.parse(message.content).status==='not_executed'),false);
+});
+
+test('replaced selected-root identity produces a real access error instead of cached missing-folder success',async t=>{
+ const f=await fixture(t),sessionId=await f.create(),[item]=await f.select([f.originals],sessionId);
+ f.setPlan(async({index,results})=>{
+  if(index===1)return [tool('local_file_list',{id:item.id,file:'src'})];
+  if(index===2){assert.equal(results[0].value.code,'LOCAL_DIRECTORY_MISSING');await rename(f.originals,f.originals+'-retained');await mkdir(f.originals);await mkdir(path.join(f.originals,'src'));return [tool('local_file_list',{id:item.id,file:'src'})];}
+  assert.equal(index,3);const value=results.at(-1).value;assert.equal(value.success,false);assert.match(value.error,/identity|moved|select.*again/i);assert.equal(value.automaticRecovery,undefined);return [];
+ });
+ const result=await f.message(sessionId,[item.id],'Inspect the selected original source folder without modifying it.');
+ assert.equal(result.message.actions.filter(action=>action.success===false).length,2);
+ assert.equal(result.message.actions.filter(action=>action.origin==='controller-recovery').length,1);
+ assert.ok(result.message.actions.some(action=>action.success===false&&/identity|moved|select.*again/i.test(action.error||'')));
+});
+
+test('reselecting a replacement root at the same path refreshes missing-folder inventory even when the id is reused',async t=>{
+ const f=await fixture(t);await writeFile(path.join(f.originals,'old-root.txt'),'Old root marker.');
+ const sessionId=await f.create(),[item]=await f.select([f.originals],sessionId);let firstVersion;
+ f.setPlan(async({index,results})=>{
+  if(index===1)return [tool('local_file_list',{id:item.id,file:'src'})];
+  if(index===2){firstVersion=results[0].value.selectionVersion;assert.equal(typeof firstVersion,'string');await rename(f.originals,f.originals+'-retained');await mkdir(f.originals);await writeFile(path.join(f.originals,'new-root.txt'),'New root marker.');const [selected]=await f.select([f.originals],sessionId);assert.equal(selected.id,item.id);return [tool('local_file_list',{id:item.id,file:'src'})];}
+  assert.equal(index,3);const value=results.at(-1).value;assert.equal(value.code,'LOCAL_DIRECTORY_MISSING');assert.notEqual(value.selectionVersion,firstVersion);assert.equal(value.automaticRecovery.reused,false);assert.deepEqual(value.automaticRecovery.result.entries.map(entry=>entry.path),['new-root.txt']);return [];
+ });
+ const result=await f.message(sessionId,[item.id],'Inspect the selected original source folder without changing it.');
+ assert.equal(result.message.actions.filter(action=>action.code==='LOCAL_DIRECTORY_MISSING').length,2,'Both misses happened on different actual roots and remain recorded');
+ assert.equal(result.message.actions.filter(action=>action.origin==='controller-recovery').length,2);
+});
+
+test('ignoring a missing-directory replan stops with unexecuted proposals and retains the one real failure',async t=>{
+ const f=await fixture(t),sessionId=await f.create(),[item]=await f.select([f.originals],sessionId);
+ f.setPlan(({index})=>{assert.ok(index<=3,'An unchanged missing folder must not loop forever');return [tool('local_file_list',{id:item.id,file:index===1?'src':'src/'})];});
+ const result=await f.message(sessionId,[item.id],'Inspect the selected original source folder without creating it.');
+ assert.equal(result.done.complete,false);assert.equal(result.message.actions.filter(action=>action.code==='LOCAL_DIRECTORY_MISSING').length,1);assert.equal(result.message.actions.filter(action=>action.success===false).length,1);
+ assert.equal(result.message.actions.filter(action=>action.origin==='controller-recovery').length,1);
+ assert.equal(result.message.workProgress.blockedProposal.executed,false);assert.equal(result.message.workProgress.blockedProposal.reason,'known_missing_directory');
+ const checkpoint=JSON.parse(await readFile(path.join(f.home,result.message.workProgress.checkpointPath),'utf8'));
+ assert.ok(checkpoint.messages.some(message=>message.role==='tool'&&JSON.parse(message.content).code==='LOCAL_DIRECTORY_MISSING'));
+ assert.ok(checkpoint.partialTurn.notExecutedToolCalls.every(call=>call.executed===false));
+ assert.equal(await lstat(path.join(f.originals,'src')).catch(()=>null),null);
+});
+
 test('archive child filesystem path recovers exact metadata without claiming the member exists',async t=>{
  const f=await fixture(t),file=path.join(f.originals,'base.apk'),bytes=Buffer.alloc(22);bytes.writeUInt32LE(0x06054b50,0);await writeFile(file,bytes);
  const sessionId=await f.create(),[item]=await f.select([f.originals],sessionId);

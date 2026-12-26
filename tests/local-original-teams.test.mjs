@@ -233,6 +233,40 @@ test('typed archive evidence persists across roles and blocks an incompatible pa
   const projects=await readdir(path.join(f.root,'projects')).catch(error=>{if(error.code==='ENOENT')return [];throw error;});assert.deepEqual(projects,[]);
 });
 
+test('six roles retain verified nested folder facts and recover root-path drift without repeating failed listings',async t=>{
+ let researchCompleted=false,codingCalls=0;const ledgerRoles=new Set();
+ const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected,payload})=>{
+  const call=file=>({function:{name:'local_file_list',arguments:{id:selected.id,file}}});
+  if(role==='Researcher'&&messages.length===0)return {calls:[call('MERGED_PROJECT/src'),call('MERGED_PROJECT/scripts')]};
+  if(role==='Researcher'){assert.equal(messages.length,2);assert.ok(messages.every(message=>JSON.parse(message.content).success===true));researchCompleted=true;return {calls:[],content:'Inspection receipts recorded. Continue the requested review.'};}
+  if(researchCompleted&&['Coding agent','Testing agent','Review agent','Improvement agent'].includes(role)){
+   const ledger=payload.messages.find(message=>message.role==='system'&&message.content.startsWith('LOCAL_DIRECTORY_OBSERVATIONS:'));
+   assert.ok(ledger,'Every later role needs verified paths even when the preceding summary omits them');
+   const facts=JSON.parse(ledger.content.split('\nDATA:\n')[1]);
+   for(const file of ['MERGED_PROJECT/src','MERGED_PROJECT/scripts'])assert.ok(facts.directories.some(entry=>entry.selectionId===selected.id&&entry.file===file));
+   assert.ok(!facts.directories.some(entry=>['src','scripts'].includes(entry.file)),'Verified nested folders cannot become root aliases');ledgerRoles.add(role);
+  }
+  if(role==='Coding agent'){
+   codingCalls++;assert.ok(codingCalls<=4,'The correction must progress to the real paths');
+   if(codingCalls===1)return {calls:[call('src'),call('scripts')]};
+   if(codingCalls===2){assert.equal(messages.length,2);assert.ok(messages.every(message=>JSON.parse(message.content).code==='LOCAL_DIRECTORY_MISSING'));return {calls:[call('src/'),call('scripts/')]};}
+   if(codingCalls===3){const pending=messages.map(message=>JSON.parse(message.content)).filter(value=>value.status==='not_executed');assert.equal(pending.length,2);assert.ok(pending.every(value=>value.executed===false));return {calls:[call('MERGED_PROJECT/src'),call('MERGED_PROJECT/scripts')]};}
+  }
+  return {calls:[],content:role+': reviewed the recorded directory evidence without edits.'};
+ }});
+ await mkdir(path.join(f.external,'MERGED_PROJECT/src'),{recursive:true});await mkdir(path.join(f.external,'MERGED_PROJECT/scripts'));await writeFile(path.join(f.external,'MERGED_PROJECT/src/main.txt'),'Verified nested source.');
+ const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:'Review the actual folder layout of the selected project using all six roles. Do not edit files or run code.'});
+ assert.equal(created.status,201,created.text);const task=await f.task(created.data.task.id);
+ assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',JSON.stringify({error:task.error,validation:task.validation,events:task.events}));assert.ok(task.steps.every(step=>step.status==='completed'));
+ assert.deepEqual([...ledgerRoles],['Coding agent','Testing agent','Review agent','Improvement agent']);
+ const failed=task.actions.filter(action=>action.success===false);assert.equal(failed.length,2);assert.ok(failed.every(action=>action.code==='LOCAL_DIRECTORY_MISSING'));assert.deepEqual(failed.map(action=>action.relativeFile),['src','scripts']);
+ assert.equal(task.actions.filter(action=>action.origin==='controller-recovery').length,2);
+ assert.ok(task.actions.some(action=>action.agentRole==='coder'&&action.success===true&&action.relativeFile==='MERGED_PROJECT/src'));
+ assert.ok(!task.actions.some(action=>action.kind==='write'));
+ assert.equal(await readFile(path.join(f.external,'MERGED_PROJECT/src/main.txt'),'utf8'),'Verified nested source.');
+ assert.deepEqual((await readdir(f.external)).sort(),['MERGED_PROJECT','main.js']);
+});
+
 const emptyArchive=()=>Buffer.from('504b0506000000000000000000000000000000000000','hex');
 
 test('public provider reference reaches all selected PokeNotify roles without claiming an API or contaminating unrelated source tasks',async t=>{

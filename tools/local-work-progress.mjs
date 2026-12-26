@@ -26,6 +26,12 @@ function argumentsOf(raw){
 }
 function successful(value){return value!==null&&value!==undefined&&value?.success!==false&&!value?.error&&!value?.recoverable&&!/^(?:needs_|failed$|error$|cancelled$|stopped$|rate_limited$|access_denied$)/.test(value?.status||'');}
 const canonicalOriginalFile=value=>typeof value==='string'&&value.length>0&&!/[\x00-\x1f\x7f]/.test(value)&&!value.startsWith('/')&&value.split('/').every(part=>part&&part!=='.'&&part!=='..'&&!part.includes(':'));
+function directoryPath(value){
+  if(typeof value!=='string'||/[\x00-\x1f\x7f]/.test(value)||/^(?:[\\/]|[A-Za-z]:)/.test(value))return null;
+  const normalized=value.replaceAll('\\','/').replace(/\/+$/,'');
+  if(normalized===''||normalized==='.')return '';
+  return canonicalOriginalFile(normalized)?normalized:null;
+}
 function openedArchiveCapability(tool,args,result){
   if(!['local_file_open','local_file_archive_list'].includes(tool)||result?.success!==true||!successful(result)||result.original!==true||result.metadataOnly!==true||result.inventoryOnly!==true||result.content!=null||result.read===true||result.memberPayloadsOpened!==false||result.memberPayloadsDecoded!==false||result.extracted!==false||result.written===true||result.patched===true||result.executed===true)return null;
   if(tool==='local_file_open'&&(result.resultType!=='archive_inventory'||result.executedTool!=='local_file_archive_list'||result.read!==false||result.contentAvailable!==false))return null;
@@ -84,7 +90,8 @@ function formatMismatch(tool,args,result){
 function pathFailure(tool,args,result){
   if(!ORIGINAL_TOOLS.has(tool)||result?.success!==false||result?.recoverable!==true||result?.status!=='needs_context'||!['LOCAL_FILE_MISSING','LOCAL_DIRECTORY_MISSING','LOCAL_FILE_KIND_MISMATCH','LOCAL_FILE_PATH_ANCESTOR'].includes(result?.code))return null;
   try{
-    const current=argumentsOf(args),next=result.nextTool,proposed=argumentsOf(next?.arguments),file=current.file??'';
+    const current=argumentsOf(args),next=result.nextTool,proposed=argumentsOf(next?.arguments);
+    const file=tool==='local_file_list'&&result.code==='LOCAL_DIRECTORY_MISSING'?directoryPath(current.file??''):current.file??'';
     if(typeof current.id!=='string'||!current.id||typeof file!=='string'||result.selectionId!==current.id||proposed.id!==current.id||typeof (proposed.file??'')!=='string'||result.read===true||result.written===true||result.patched===true)return null;
     const normalized=value=>argumentsOf({file:value}).file;
     if(normalized(result.file??result.relative)!==file)return null;
@@ -118,7 +125,8 @@ function pathFailure(tool,args,result){
         if(result.exists!==false||!nearest||typeof nearest.relative!=='string'||!Array.isArray(nearest.entries)||next?.name!=='local_file_list'||proposed.file!==normalized(nearest.relative)||proposed.file!==''&&!file.startsWith(proposed.file+'/'))return null;
         // Other directory entries changing does not make this exact missing
         // target exist. A later successful observation of this target does.
-        evidence={exists:false};
+        const selectionVersion=typeof result.selectionVersion==='string'&&result.selectionVersion.length>0&&result.selectionVersion.length<=512&&!/[\x00-\x1f\x7f]/.test(result.selectionVersion)?result.selectionVersion:undefined;
+        evidence={exists:false,...(selectionVersion?{selectionVersion}:{})};
       }
     }
     return {kind:'path',code:result.code,arguments:{id:current.id,file},...(identityArguments?{identityArguments}:{}),evidence,version,evidenceFile,nextTool:{name:next.name,arguments:proposed}};
@@ -161,6 +169,31 @@ export function createLocalWorkProgress({repeatThreshold=3,typedFailureThreshold
     // This is only a selection-scoped hint to obtain fresh registry evidence.
     // The proposed path is never enough to suppress an operation.
     return capabilities().some(value=>value.selectionId===current.id);
+  }
+  function missingDirectoryEntry(tool,args){
+    if(tool!=='local_file_list')return null;
+    let current;try{current=argumentsOf(args);}catch{return null;}
+    const file=directoryPath(current.file??'');
+    if(typeof current.id!=='string'||!current.id||file===null||file==='')return null;
+    return [...typedFailures.values()].find(entry=>entry.code==='LOCAL_DIRECTORY_MISSING'&&entry.arguments.id===current.id&&entry.arguments.file===file)||null;
+  }
+  function hasMissingDirectory({tool,args={}}={}){return Boolean(missingDirectoryEntry(tool,args));}
+  function preflightDirectory({tool,args={},target}={}){
+    const entry=missingDirectoryEntry(tool,args);
+    if(!entry||!target||typeof target!=='object'||Array.isArray(target)||target.success===false||target.selectionId!==entry.arguments.id||directoryPath(target.file)!==entry.arguments.file||typeof target.selectionVersion!=='string'||!target.selectionVersion||target.selectionVersion.length>512||/[\x00-\x1f\x7f]/.test(target.selectionVersion))return null;
+    if(!entry.evidence.selectionVersion||entry.evidence.selectionVersion!==target.selectionVersion){typedFailures.delete(entry.key);return null;}
+    if(target.exists===true&&['file','folder'].includes(target.kind)){
+      // Fresh executor metadata, not a model claim, proves this absence stale.
+      typedFailures.delete(entry.key);return null;
+    }
+    if(target.exists!==false||target.kind!=='missing')return null;
+    const originalFailure={code:entry.code,selectionId:entry.arguments.id,file:entry.arguments.file,nextTool:structuredClone(entry.nextTool)};
+    const blockedProposal={tool,arguments:structuredClone(typeof args==='string'?JSON.parse(args):args),executed:false,reason:'known_missing_directory',originalFailure};
+    const message='The repeated listing of '+JSON.stringify(entry.arguments.file)+' was not executed: a fresh selection-scoped metadata check confirms that exact directory is still missing. Its original failed listing remains recorded. No folder was created and no other directory was substituted.';
+    const instruction='LOCAL_WORK_REPLAN: '+message+' Reuse the retained nearest-parent inventory and LOCAL_DIRECTORY_OBSERVATIONS. Keep every component of an observed nested path; a verified project/src is not an alias for src at the selected root. Choose a different useful step using an exact observed path and the same selection id. Do not retry the missing directory or repeat a completed parent inspection. If no supported next step exists, report the precise remaining blocker. The original parent suggestion is recorded as data: '+JSON.stringify(entry.nextTool)+'.';
+    if(entry.directoryReplanned&&entry.applied){stalled=true;stalledCapability=null;return answer('stalled',{reason:'known_missing_directory',blockedProposal,originalFailure,message:message+' The same proposal persisted after replanning; the requested work remains incomplete.'});}
+    entry.directoryReplanned=true;entry.recovered=true;entry.applied=false;recovered=true;recoveryCount++;
+    return answer('recover',{reason:'known_missing_directory',blockedProposal,originalFailure,nextTool:structuredClone(entry.nextTool),message,instruction});
   }
   function preflight({tool,args={},target}={}){
     if(!hasFormatCapability({tool,args})||!target||typeof target!=='object'||Array.isArray(target)||target.exists===false||target.success===false||target.kind!==undefined&&target.kind!=='file')return null;
@@ -247,7 +280,7 @@ export function createLocalWorkProgress({repeatThreshold=3,typedFailureThreshold
     if(!recovered&&repeats>=repeatThreshold){recovered=true;recoveryCount++;recoverySignatures=new Set(recent);return answer('recover',{...(metadataCapability?{reason:'repeated_archive_metadata',capability:structuredClone(metadataCapability),message:capabilityMessage(metadataCapability),instruction:capabilityInstruction(metadataCapability)}:mismatch?{reason:'repeated_format_mismatch',nextTool:mismatch.nextTool,instruction:formatRecoveryInstruction(mismatch.nextTool)}:{}),diagnostics});}
     return answer('continue',{diagnostics});
   }
-  return Object.freeze({observe,reset,recoveryApplied,hasFormatCapability,preflight,snapshot:()=>answer(stalled?'stalled':'continue').diagnostics});
+  return Object.freeze({observe,reset,recoveryApplied,hasFormatCapability,preflight,hasMissingDirectory,preflightDirectory,snapshot:()=>answer(stalled?'stalled':'continue').diagnostics});
 }
 
 function payloadOf(message){
