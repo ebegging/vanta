@@ -146,6 +146,35 @@ test('normal chat automatically gives all six roles the selected original folder
 });
 
 const handoffObjective='Implement a small verified source change in the selected original program, preserving existing behavior, with independent testing and review.';
+
+for(const team of [false,true])test((team?'planner team':'direct chat')+' stops an unchanged credential denial after one corrective replan',async t=>{
+ let attempts=0;
+ const f=await fixture(t,{folder:true,originalName:'.env',originalContent:'private fixture contents',modelPlan:({role,selected,payload})=>{
+  if(role!==(team?'Orchestrator':'Direct'))return {calls:[],content:'No task actions performed.'};
+  assert.ok(++attempts<=4,'A deterministic denial must not create an unbounded inference loop');
+  if(attempts>1)assert.ok(payload.messages.some(message=>message.role==='system'&&message.content.startsWith('LOCAL_WORK_REPLAN:')));
+  return {calls:[{function:{name:attempts===1?'local_file_open':'local_file_inspect',arguments:{id:selected.id,file:'.env'}}}]};
+ }});
+ let value;
+ if(team)value=await createOriginalTask(f,{objective:handoffObjective});
+ else{const id=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;const result=await chat(f,id,'Explain the selected folder configuration.',{systemInstructions:'Use a single agent for this request.'});assert.equal(result.task,null);value=result.message;}
+ assert.deepEqual(f.mockErrors,[]);assert.equal(attempts,2);assert.equal(value.errorCode,'LOCAL_CREDENTIAL_SELECTION_REQUIRED',JSON.stringify(value));assert.equal(value.workProgress.reason,'LOCAL_CREDENTIAL_SELECTION_REQUIRED');
+ const failures=value.actions.filter(action=>action.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED');assert.equal(failures.length,2);assert.ok(failures.every(action=>action.success===false&&action.retryable===false));
+ const checkpoint=await readFile(path.join(f.root,value.workProgress.checkpointPath),'utf8');assert.doesNotMatch(checkpoint,/private fixture contents/);assert.match(checkpoint,/select_exact_original/);
+ assert.equal(await readFile(f.original,'utf8'),'private fixture contents');
+});
+
+test('planner can hand off permitted work after a denied credential read without a retry or false success',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:input=>{
+  const {role,messages,selected,payload}=input;
+  if(role==='Orchestrator'&&!messages.length)return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'.env'}}}]};
+  if(role==='Orchestrator'){assert.equal(JSON.parse(messages[0].content).retryable,false);assert.ok(payload.messages.some(message=>message.role==='system'&&message.content.startsWith('LOCAL_WORK_REPLAN:')));return {calls:[],content:'Credential input is unavailable. Implement the independent change in main.js; no credential is needed for that change.'};}
+  return freshFixtureEdit(input)||{calls:[],content:'Independent source change reviewed; credential contents remain unknown.'};
+ }});
+ await writeFile(path.join(f.external,'.env'),'private fixture contents');
+ const task=await createOriginalTask(f,{objective:handoffObjective});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);
+ assert.equal(task.actions.filter(action=>action.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED').length,1);assert.equal(f.seen.filter(item=>item.role==='Orchestrator').length,2);assert.ok(task.actions.some(action=>action.tool==='local_file_write'&&action.success));assert.match(await readFile(f.original,'utf8'),/reviewedImplementation/);assert.equal(await readFile(path.join(f.external,'.env'),'utf8'),'private fixture contents');
+});
 const rejectedReplacement='export const unreviewedProposalMustNeverBeReplayed = true;\n';
 function freshFixtureEdit({role,messages,selected},editingRole='Coding agent',selectionId=selected.id){
   if(role!==editingRole)return null;

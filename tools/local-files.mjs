@@ -109,7 +109,7 @@ export function createLocalFiles({home,platform=process.platform,pickImpl,reveal
    return {selection:publicItem(item),selectionId:item.id,full:base.full,path:base.full,kind:'file',relative:item.name};
   }
   const parts=relativeParts(relative),folderPath=/[\\/]$/.test(relative);
-  if(parts.some(protectedPart))throw failure('Credential and private-key files require selecting that exact original file explicitly. No file was read or changed.');
+  if(parts.some(protectedPart))throw Object.assign(failure('Credential and private-key files require selecting that exact original file explicitly. No file was read or changed.',403),{code:'LOCAL_CREDENTIAL_SELECTION_REQUIRED',selectionId:id,selectionVersion:identity(base.info),file:parts.join('/'),retryable:false,requiredAction:'select_exact_original'});
   let current=base.full,missing=false;
   for(const [index,part] of parts.entries()){
    const next=path.join(current,part);let info=null;

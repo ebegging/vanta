@@ -8,6 +8,21 @@ async function fixture(t){
  return {root,home,originals,registry,controller,execute};
 }
 
+test('credential selection denial preserves typed evidence for every original tool without exposing contents',async t=>{
+ const f=await fixture(t),secret=path.join(f.originals,'.env');await writeFile(secret,'private fixture contents');
+ await writeFile(path.join(f.originals,'.env.example'),'EXAMPLE=replace-me');
+ const folder=(await f.registry.select([f.originals])).items[0];
+ for(const name of ['local_file_open','local_file_read','local_file_inspect','local_file_write','local_file_patch','local_file_list','local_file_archive_list']){
+  const args={id:folder.id,file:'.env',content:'changed',expectedSha256:null,search:'private',replacement:'changed'};
+  const result=await f.execute(name,args,[folder.id]);
+  assert.equal(result.success,false);assert.equal(result.code,'LOCAL_CREDENTIAL_SELECTION_REQUIRED');assert.equal(result.retryable,false);assert.equal(result.status,'needs_input');assert.equal(result.selectionId,folder.id);assert.match(result.selectionVersion,/^\d+:\d+$/);assert.equal(result.read,false);assert.equal(result.written,false);assert.doesNotMatch(JSON.stringify(result),/private fixture contents/);
+  const action=f.controller.action(name,args,result);assert.equal(action.success,false);assert.equal(action.code,result.code);assert.equal(action.retryable,false);assert.equal(action.requiredAction,'select_exact_original');
+ }
+ assert.equal((await f.execute('local_file_open',{id:folder.id,file:'.env.example'},[folder.id])).content,'EXAMPLE=replace-me');
+ const exact=(await f.registry.select([secret])).items[0];assert.equal((await f.execute('local_file_open',{id:exact.id},[exact.id])).content,'private fixture contents');
+ assert.equal(await readFile(secret,'utf8'),'private fixture contents');
+});
+
 test('selected originals edit their actual file, retain canonical evidence and create no project copy',async t=>{
  const f=await fixture(t),file=path.join(f.originals,'settings.json');await writeFile(file,'{"value":1}\n');const item=(await f.registry.select([file])).items[0];
  const current=await f.execute('local_file_read',{id:item.id},[item.id]);

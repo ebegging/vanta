@@ -26,6 +26,25 @@ test('typed text change invalidates archive evidence and other originals remain 
 });
 import {createLocalWorkProgress,compactLocalWorkMessages,isLocalInspectionTool,isLocalMutationTool} from '../tools/local-work-progress.mjs';
 
+const accessDenied=(tool='local_file_open',extra={})=>({tool,args:{id:'local-fixture',file:'src/.env',...extra},result:{success:false,status:'needs_input',code:'LOCAL_CREDENTIAL_SELECTION_REQUIRED',selectionId:'local-fixture',selectionVersion:'1:2',file:'src/.env',original:true,retryable:false,requiredAction:'select_exact_original',read:false,content:null,written:false,patched:false}});
+test('nonretryable selection denial replans once then stops across tools and unrelated progress',()=>{
+ const tracker=createLocalWorkProgress();const first=tracker.observe(accessDenied());
+ assert.equal(first.state,'recover');assert.equal(first.reason,'original_access_denied');assert.match(first.instruction,/independent work/);tracker.recoveryApplied();
+ assert.equal(tracker.observe(read('README.md','Useful independent context')).state,'continue');
+ tracker.observe({tool:'local_file_write',args:{id:'local-fixture',file:'main.js'},result:{success:true,written:true}});
+ const stopped=tracker.observe(accessDenied('local_file_patch',{file:'C:\\fixture\\src\\.env',search:'a',replacement:'b'}));
+ assert.equal(stopped.state,'stalled');assert.equal(stopped.code,'LOCAL_CREDENTIAL_SELECTION_REQUIRED');assert.match(stopped.message,/incomplete/);
+ assert.equal(tracker.snapshot().recoveryCount,1);
+});
+test('selection denial does not treat transient errors, incomplete receipts or another selection as an unchanged blocker',()=>{
+ for(const update of [{retryable:true},{original:false},{selectionId:'other'},{selectionVersion:''},{read:true},{content:'not a denial'},{code:'ECONNRESET'}]){
+  const tracker=createLocalWorkProgress(),attempt=accessDenied();Object.assign(attempt.result,update);
+  for(let i=0;i<5;i++)assert.equal(tracker.observe(attempt).state,'continue');
+ }
+ const tracker=createLocalWorkProgress();tracker.observe(accessDenied());tracker.recoveryApplied();
+ const attempt=accessDenied();attempt.args.id=attempt.result.selectionId='local-another';assert.equal(tracker.observe(attempt).state,'recover');
+});
+
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const read=(file='main.js',content='original')=>({tool:'site_read',args:{project:'fixture',file},result:{success:true,file,content}});
 const call=(id,tool,args={})=>({id,type:'function',function:{name:tool,arguments:args}});

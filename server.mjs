@@ -4300,13 +4300,14 @@ async function handleLocalWorkProgress(request,decision,{owner,context,signal,pu
   if(!decision||!['recover','stalled'].includes(decision.state))return;
   const checkpoint=await saveModelCheckpoint(request,decision.code,signal,decision.pendingToolCalls?{notExecutedToolCalls:decision.pendingToolCalls}:undefined);
   const capabilityRequired=decision.state==='stalled'&&decision.code==='LOCAL_FILE_CAPABILITY_REQUIRED';
+  const accessRequired=decision.state==='stalled'&&decision.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED';
   const progress={status:decision.state==='stalled'?'stalled':'replanning',reason:decision.code,diagnostics:decision.diagnostics,...(decision.capability?{capability:decision.capability}:{}),...(decision.blockedProposal?{blockedProposal:decision.blockedProposal,pendingToolCalls:decision.pendingToolCalls}:{}),...checkpoint};
-  const event=activityBegin(context,{type:'phase',label:decision.blockedProposal?decision.reason==='known_missing_directory'?'Skipped repeated missing-directory listing':'Stopped incompatible retry before execution':capabilityRequired?'Supported input required':decision.state==='stalled'?'Repeated local work stopped':decision.reason==='completed_format_inspection'?'Replanning incompatible file operation':'Replanning repeated local work',phase:'model'});
+  const event=activityBegin(context,{type:'phase',label:decision.blockedProposal?decision.reason==='known_missing_directory'?'Skipped repeated missing-directory listing':'Stopped incompatible retry before execution':accessRequired?'Original-file selection required':capabilityRequired?'Supported input required':decision.state==='stalled'?'Repeated local work stopped':decision.reason==='completed_format_inspection'?'Replanning incompatible file operation':'Replanning repeated local work',phase:'model'});
   if(owner)owner.workProgress=progress;
   if(decision.state==='stalled'){
-    progress.message=capabilityRequired||decision.reason==='known_missing_directory'?decision.message:'Local inspections repeated unchanged evidence after one recovery attempt. The requested work remains incomplete. The full request and completed tool receipts were saved; choose a different concrete next step from that evidence.';
+    progress.message=accessRequired||capabilityRequired||decision.reason==='known_missing_directory'?decision.message:'Local inspections repeated unchanged evidence after one recovery attempt. The requested work remains incomplete. The full request and completed tool receipts were saved; choose a different concrete next step from that evidence.';
     activityEnd(context,event,{status:'failed',error:progress.message});await publish?.(progress);
-    throw Object.assign(Error(progress.message),{code:capabilityRequired?'LOCAL_FILE_CAPABILITY_REQUIRED':'MODEL_WORK_STALLED',workProgress:progress});
+    throw Object.assign(Error(progress.message),{code:accessRequired?'LOCAL_CREDENTIAL_SELECTION_REQUIRED':capabilityRequired?'LOCAL_FILE_CAPABILITY_REQUIRED':'MODEL_WORK_STALLED',workProgress:progress});
   }
   const support=await localWorkSupport(),compacted=support.compactLocalWorkMessages(request.messages);
   if(!compacted.resolved){progress.status='stalled';progress.message='Local-work recovery could not preserve the request protocol: '+compacted.reason+'. Full evidence was saved; no new model request was sent.';activityEnd(context,event,{status:'failed',error:progress.message});await publish?.(progress);throw Object.assign(Error(progress.message),{code:'MODEL_WORK_STALLED',workProgress:progress});}

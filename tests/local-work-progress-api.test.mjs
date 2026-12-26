@@ -87,7 +87,7 @@ async function fixture(t,{plan}={}){
   await until(async()=>{if(app.exitCode!==null)throw Error(logs);try{const saved=JSON.parse(await readFile(path.join(root,'.vanta-runtime/instance.json'),'utf8'));if(saved.status==='ready'&&(saved.pid===app.pid||saved.launcherPid===app.pid)){identity=saved;return true;}}catch{}return false;},'Fixture server failed to become ready',executable?45000:10000);
   async function api(route,body){const response=await fetch(`http://127.0.0.1:${identity.port}`+route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(30000)});const text=await response.text();let data;try{data=JSON.parse(text);}catch{}assert.ok(response.ok,route+' '+text);return {text,data};}
   async function create(){const id=(await api('/api/sessions',{model:MODEL})).data.session.id;sessions.add(id);return id;}
-  async function chat(id){const content=`In the existing ${PROJECT} project, change <h1>Before</h1> to <h1>After</h1> in index.html. ${GOAL}. Use a single agent.`;const response=await api('/api/sessions/'+id+'/messages',{content,model:MODEL,agent:true,computer:false,web:false,run:false,publish:false,cloudMode:'local',options:{think:false},performance_mode:'auto'});assert.ok(response.text.split('\n').filter(Boolean).map(JSON.parse).some(event=>event.type==='done'));const message=(await api('/api/sessions/'+id)).data.session.messages.at(-1);return message;}
+  async function chat(id,{context='auto'}={}){const content=`In the existing ${PROJECT} project, change <h1>Before</h1> to <h1>After</h1> in index.html. ${GOAL}. Use a single agent.`;const response=await api('/api/sessions/'+id+'/messages',{content,model:MODEL,agent:true,computer:false,web:false,run:false,publish:false,cloudMode:'local',options:{think:false,num_ctx:context},performance_mode:'auto'});assert.ok(response.text.split('\n').filter(Boolean).map(JSON.parse).some(event=>event.type==='done'));const message=(await api('/api/sessions/'+id)).data.session.messages.at(-1);return message;}
   async function team(){const task=(await api('/api/teams',{type:'project',project:PROJECT,objective:`Change <h1>Before</h1> to <h1>After</h1> in index.html. ${GOAL}.`,model:MODEL,run:false,web:false,computer:false,vision:false,cloudMode:'local',options:{think:false}})).data.task;let result;await until(async()=>{result=(await api('/api/teams/'+task.id)).data.task;return !['running','queued'].includes(result.status);},'Team did not finish within the fixture budget',20000);return result;}
   function verify(){assert.equal(planError,null,planError?.stack);assert.deepEqual(unexpected,[]);assert.ok(requests.length);for(const {body} of requests){assert.ok(body.messages.some(message=>message.role==='user'&&String(message.content).includes(GOAL)),'Original goal survives recovery');assertPairedMessages(body.messages);}}
   return {root,filename,requests,api,create,chat,team,verify,held};
@@ -118,6 +118,13 @@ test('direct chat replans an unchanged read/search loop and completes one real e
   const saved=await assertCheckpoint(f,answer.workProgress),replanned=f.requests.find(item=>recovery(item.body)).body;
   assert.ok(saved.messages.length>replanned.messages.length,'The complete checkpoint retains repeated history omitted from the smaller inference request');
   assert.ok(saved.messages.filter(message=>message.role==='tool').length>=5);
+});
+
+test('direct recovery preserves an explicitly selected model maximum context',async t=>{
+ const scenario=loopingPlan({recoverWithPatch:true}),f=await fixture(t,{plan:scenario.plan}),id=await f.create(),answer=await f.chat(id,{context:'max'});
+ f.verify();assert.equal(scenario.watchdog(),false);assert.equal(answer.responseState,'completed',answer.error);assert.equal(answer.actions.filter(action=>action.tool==='site_patch'&&action.success).length,1);
+ const replanned=f.requests.filter(item=>recovery(item.body));assert.ok(replanned.length);assert.ok(replanned.every(item=>item.body.options.num_ctx===262144),'Recovery must preserve the explicit model maximum');
+ assert.equal(await readFile(f.filename,'utf8'),original.replace('<h1>Before</h1>','<h1>After</h1>'));await assertCheckpoint(f,answer.workProgress);
 });
 
 test('direct chat stops honestly when the same local inspection loop continues after replanning', {timeout:45000}, async t=>{
