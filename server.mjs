@@ -13,6 +13,7 @@ import { isIP, createServer as createNetServer, createConnection } from 'node:ne
 import { isSea, getAsset } from 'node:sea';
 import os from 'node:os';
 import { createRequire, isBuiltin } from 'node:module';
+import { createJsonSnapshotStore } from './tools/json-snapshot-store.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = process.env.VANTA_HOME ? path.resolve(process.env.VANTA_HOME) : (isSea() ? path.dirname(process.execPath) : path.dirname(fileURLToPath(import.meta.url)));
@@ -1436,7 +1437,7 @@ async function strataChatTurn(backend,request,signal,onPart,preferenceTarget=nul
 
 const active = new Map();
 let store = { sessions: [] };
-let writeQueue = Promise.resolve();
+const chatSnapshotStore=createJsonSnapshotStore({filename:dataFile,snapshot:()=>store});
 
 // Web access is opt-in on each request. Search requests and opened URLs leave the PC;
 // Ollama inference and saved chat histories remain local.
@@ -3712,13 +3713,7 @@ try {
 }
 
 function save() {
-  const snapshot = JSON.stringify(store, null, 2);
-  writeQueue = writeQueue.catch(() => {}).then(async () => {
-    const temp = `${dataFile}.${process.pid}.tmp`;
-    await writeFile(temp, snapshot, 'utf8');
-    await rename(temp, dataFile);
-  });
-  return writeQueue;
+  return chatSnapshotStore.save();
 }
 
 function json(res, status, value) {
@@ -5333,7 +5328,6 @@ async function generate(req, res, session, regenerate) {
     };
 
     if (!webEnabled && !agentEnabled) {
-      assistant.preferenceContext=capturePreferenceContext(request);
       const turn = await chatTurn(request, controller.signal, part => {
         if(reportRecovery(part))return;
         if (part.message?.content) { assistant.content += part.message.content; streamEvent(res, { type: 'delta', content: part.message.content }); }
@@ -5370,7 +5364,6 @@ async function generate(req, res, session, regenerate) {
         else if(selectedRequest?.readOnly)request.tools=selectedOriginalReadTools(request.tools,runEnabled&&selectedRequest.executionRequested,knowledgeIndexIntent(selectedRequest.objective));
         let lastProgressAt=0,generatedCharacters=0;
         beforeTurn.content=assistant.content;beforeTurn.thinking=assistant.thinking;
-        assistant.preferenceContext=capturePreferenceContext(request);
         const turn = await chatTurn(request, controller.signal,part=>{
           if(reportRecovery(part)){generatedCharacters=0;lastProgressAt=0;return;}
           generatedCharacters+=(part.message?.content?.length||0)+(part.message?.thinking?.length||0);
@@ -5603,6 +5596,7 @@ TEAM_SOURCE_FILES.push('tools/codex-usage-client.mjs','tools/codex-usage-policy.
 TEAM_SOURCE_FILES.push('tools/research-documents.mjs');
 TEAM_SOURCE_FILES.push('tools/research-evidence.mjs','tools/research-request-gate.mjs');
 TEAM_SOURCE_FILES.push('tools/local-work-progress.mjs','tools/local-path-navigation.mjs');
+TEAM_SOURCE_FILES.push('tools/json-snapshot-store.mjs');
 TEAM_SOURCE_FILES.push('tools/local-file-drop.mjs');
 TEAM_SOURCE_FILES.push('tools/native-picker.mjs');
 TEAM_SOURCE_FILES.push('tools/local-file-inspector.mjs','tools/local-archive-inventory.py');
@@ -5622,47 +5616,39 @@ let sourceUpdateJob=null;
 const teamControllers = new Map();
 let teamStore = { tasks: [] };
 let agentMemory = { projects: {} };
-let teamWriteQueue = Promise.resolve();
+const teamSnapshotStore=createJsonSnapshotStore({filename:TEAM_FILE,snapshot:()=>teamStore});
+const memorySnapshotStore=createJsonSnapshotStore({filename:TEAM_MEMORY_FILE,snapshot:()=>agentMemory});
 let teamRunner = null;
 
 async function loadTeamFiles() {
+  let changed=false;
   for (const [filename, assign] of [[TEAM_FILE, 'tasks'], [TEAM_MEMORY_FILE, 'memory']]) {
     try {
       const value = JSON.parse(await readFile(filename, 'utf8'));
       if (assign === 'tasks' && Array.isArray(value.tasks)) teamStore = value;
       if (assign === 'memory' && value.projects && typeof value.projects === 'object') agentMemory = value;
-    } catch (error) { if (error.code !== 'ENOENT') console.warn(`Cannot load ${assign}:`, error.message); }
+    } catch (error) { if (error.code !== 'ENOENT') console.warn(`Cannot load ${assign}:`, error.message);else if(assign==='tasks')changed=true; }
   }
   for (const task of teamStore.tasks) {
-    if(task.update?.state==='rebuilding'){task.update.state='failed';task.update.error='Vanta stopped before the executable rebuild finished. Retry this approved update to rebuild it.';}
+    if(task.update?.state==='rebuilding'){task.update.state='failed';task.update.error='Vanta stopped before the executable rebuild finished. Retry this approved update to rebuild it.';changed=true;}
     if (task.status === 'running') {
+      changed=true;
       task.status = 'interrupted';
       task.updatedAt = new Date().toISOString();
       task.events ??= [];
       task.events.push({ at: task.updatedAt, role: 'system', message: 'Vanta restarted during this job. Create a retry; it will not silently resume file changes.' });
     }
+    const priorAudit=task.completionAuditVersion;
     auditHistoricalTeamCompletion(task);
+    if(task.completionAuditVersion!==priorAudit)changed=true;
   }
-  await saveTeams();
+  if(changed)await saveTeams();
 }
 function saveTeams() {
-  const snapshot = JSON.stringify(teamStore, null, 2);
-  teamWriteQueue = teamWriteQueue.catch(() => {}).then(async () => {
-    await mkdir(dataDir, { recursive: true });
-    const temp = `${TEAM_FILE}.${process.pid}.tmp`;
-    await writeFile(temp, snapshot, 'utf8');
-    await rename(temp, TEAM_FILE);
-  });
-  return teamWriteQueue;
+  return teamSnapshotStore.save();
 }
 function saveAgentMemory() {
-  const snapshot = JSON.stringify(agentMemory, null, 2);
-  teamWriteQueue = teamWriteQueue.catch(() => {}).then(async () => {
-    const temp = `${TEAM_MEMORY_FILE}.${process.pid}.tmp`;
-    await writeFile(temp, snapshot, 'utf8');
-    await rename(temp, TEAM_MEMORY_FILE);
-  });
-  return teamWriteQueue;
+  return memorySnapshotStore.save();
 }
 async function teamEvent(task, message, role = 'system') {
   const at = new Date().toISOString();
@@ -6311,7 +6297,6 @@ async function agentRole(task, role, stageNotes) {
       if(request._teamPlanningPolicy.omitThinkingOption)delete request.think;else request.think=request._teamPlanningPolicy.thinking;
       request.options.num_predict=policy.maxTokens;
     }
-    step.preferenceContext=capturePreferenceContext(request);
     let turn;
     try{turn = await chatTurn(request, signal,part=>{
       if(part.waiting){step.modelWaiting=part.waiting;return teamEvent(task,part.waiting.message,role.id);}
@@ -6870,7 +6855,7 @@ server.on('request',async (req, res) => {
       shutdownRequested=true;
       const drainDeadline=Date.now()+10000;while(activeApiRequests&&Date.now()<drainDeadline)await new Promise(resolve=>setTimeout(resolve,25));
       if(activeApiRequests){shutdownRequested=false;return json(res,409,{error:'Vanta is finishing an existing request; retry the update shortly.'});}
-      try{await Promise.all([writeQueue,teamWriteQueue,preferenceWriteQueue,feedbackWriteQueue,captchaLab?.flush()]);}catch(error){shutdownRequested=false;throw Error('Could not finish saving before the update: '+error.message);}
+      try{await Promise.all([chatSnapshotStore.flush(),teamSnapshotStore.flush(),memorySnapshotStore.flush(),preferenceWriteQueue,feedbackWriteQueue,captchaLab?.flush()]);}catch(error){shutdownRequested=false;throw Error('Could not finish saving before the update: '+error.message);}
       json(res,200,{ok:true,instanceId:instance.instanceId});setTimeout(stopInstance,100);return;
     }
     if (req.method === 'GET' && staticFiles[pathname]) return await serveStatic(res, pathname);

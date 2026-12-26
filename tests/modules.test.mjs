@@ -43,10 +43,10 @@ async function createFixture(t,{speculative=false,toolCalls=false,slowSave=false
   if(failingNpm||fixtureNpm||nativeInstallFailure)await writeFile(npmFixture,`import {readFile,writeFile} from 'node:fs/promises';\nimport {spawnSync} from 'node:child_process';\nconst args=process.argv.slice(2);\nconst pkg=JSON.parse(await readFile('package.json','utf8'));\nif(args[0]==='install' && ${nativeInstallFailure}){console.error('npm error code 1\\ngyp ERR! find VS\\ngyp ERR! cwd C:\\\\project\\\\node_modules\\\\native-addon\\\\');process.exit(1);}\nif(args[0]!=='run')throw Error('Unexpected fixture npm invocation');\nconst command=pkg.scripts?.[args[1]];\nif(command===${JSON.stringify(invalidBuildScript)}){await writeFile('generated.js','const = ;\\n');console.log('Generated invalid JavaScript fixture');process.exit(0);}\nif(command!=='node -e "process.exit(7)"')throw Error('Unexpected fixture package script');\nconsole.log('Running the fixture package build script');\nconst child=spawnSync(process.execPath,['-e','process.exit(7)'],{stdio:'inherit'});\nprocess.exit(child.status??1);\n`);
   const saveMarker=path.join(dir,'save-in-progress.txt');
   if(slowSave){
-    const file=path.join(dir,'server.mjs'),source=await readFile(file,'utf8');
-    const savePoint="await writeFile(temp, snapshot, 'utf8');";
+    const file=path.join(dir,'tools','json-snapshot-store.mjs'),source=await readFile(file,'utf8');
+    const savePoint="await writeFile(temporary,text,'utf8');";
     assert.ok(source.includes(savePoint),'The fixture must instrument the initial session save');
-    await writeFile(file,source.replace(savePoint,`if(snapshot.includes('Disconnect during save')){await writeFile(${JSON.stringify(saveMarker)},'saving');await new Promise(resolve=>setTimeout(resolve,350));}\n    ${savePoint}`));
+    await writeFile(file,source.replace(savePoint,`if(path.basename(filename)==='sessions.json'&&text.includes('Disconnect during save')){await writeFile(${JSON.stringify(saveMarker)},'saving');await new Promise(resolve=>setTimeout(resolve,350));}\n    ${savePoint}`));
   }
   const mock=http.createServer(async(req,res)=>{
     res.setHeader('Content-Type','application/json');
