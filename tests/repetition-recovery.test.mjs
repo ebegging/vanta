@@ -105,7 +105,7 @@ async function fixture({provider='ollama',model=provider==='strata'?ATOMIC_MODEL
   let logs='';app.stdout.on('data',chunk=>logs+=chunk);app.stderr.on('data',chunk=>logs+=chunk);
   async function api(route,method='GET',body){
     // Repetition fixtures retain one inference/tool owner; automatic-team routing has separate coverage.
-    if(method==='POST'&&/\/api\/sessions\/[^/]+\/(?:messages|regenerate)$/.test(route)&&body?.agent===true)body={...body,systemInstructions:[body.systemInstructions,'Use a single agent for this request.'].filter(Boolean).join('\n')};
+    if(method==='POST'&&/\/api\/sessions\/[^/]+\/(?:messages|regenerate)$/.test(route)&&body?.agent===true&&!body.systemInstructions?.includes('Use six agents'))body={...body,systemInstructions:[body.systemInstructions,'Use a single agent for this request.'].filter(Boolean).join('\n')};
     const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});const text=await response.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text};}
   async function cleanup(){if(app.exitCode===null){app.kill('SIGTERM');await Promise.race([new Promise(resolve=>app.once('exit',resolve)),wait(1500)]);}for(const server of [ollama,compatible,cloud]){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}assert.ok(app.exitCode!==null||app.signalCode!==null,'Fixture must exit before deleting its working folder.');assert.equal(path.dirname(path.resolve(dir)).toLowerCase(),path.resolve(tmpdir()).toLowerCase());assert.match(path.basename(dir),/^vanta-repeat-test-/);await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:50});}
   try{await until(async()=>{if(app.exitCode!==null)throw Error('Fixture exited: '+logs);try{return (await api('/api/teams')).status===200;}catch{return false;}},'Fixture failed to start: '+logs);}catch(error){await cleanup();throw error;}
@@ -136,8 +136,13 @@ const FINAL_PLAN='Inspect the supplied fixture, report only observed evidence, a
 const isRole=(body,name)=>body.messages.some(message=>message.role==='system'&&message.content.includes(`Your role is ${name}.`));
 const plannerProposal={function:{name:'site_write',arguments:{project:'planning-fixture',file:'never-written.txt',content:'Uncommitted planner mutation.'}}};
 async function startPlanningTeam(f,{objective=PLAN_OBJECTIVE,cloudMode='local',options={}}={}){
-  const created=await f.api('/api/teams','POST',{type:'project',project:'planning-fixture',objective,model:f.model,web:false,run:false,vision:false,cloudMode,options:{think:true,...options}});
-  assert.equal(created.status,201,created.text);return created.data.task.id;
+  // No-tool planning remains valid for analysis-only work. Create it through
+  // its real chat route; implementation teams now expose task tools to Planning.
+  const id=await f.create();
+  const pending=f.message(id,{content:'Use six agents for analysis-only discussion of this objective:\n'+objective,agent:true,systemInstructions:'Use six agents for this analysis request.',cloudMode,options:{think:true,...options}});
+  pending.then(result=>{f.planningReply=result;},error=>{f.planningRequestError=error;});
+  let task;await until(async()=>{if(f.planningRequestError)throw f.planningRequestError;const state=await f.api('/api/teams');task=state.data.tasks?.[0];if(!task&&f.planningReply)throw Error('No analysis task: '+JSON.stringify({content:f.planningReply.saved.content,delegation:f.planningReply.saved.delegation}));return Boolean(task);},'Analysis team was not created');
+  assert.equal(task.type,'analysis');return task.id;
 }
 async function finishedTeam(f,id){
   let task;await until(async()=>{const result=await f.api(`/api/teams/${id}`);assert.equal(result.status,200,result.text);task=result.data.task;return !['queued','running'].includes(task.status);},'The planning fixture team never terminated.');return task;
@@ -592,7 +597,9 @@ test('direct local tools continue beyond 24 rounds and 120 calls until the model
   // Each call obtains new evidence; unchanged inspection loops have separate stop/replan coverage.
   await createInspectionEvidence(f.dir,'long-direct-fixture',124);
   await writeFile(path.join(f.dir,'projects/long-direct-fixture/README.md'),'Read-only extended inspection fixture.\n');
-  const result=await f.chat({agent:true,content:'Please inspect the supplied fixture using the tools and describe the result.'});
+  // This tests sustained execution, not automatic context sizing. Give the
+  // 124 distinct receipts an explicit context large enough to retain them all.
+  const result=await f.chat({agent:true,performance_mode:'manual',options:{num_ctx:65536,think:true},content:'Please inspect the supplied fixture using the tools and describe the result.'});
   assert.equal(result.done.complete,true,result.response.text);assert.equal(result.saved.responseState,'completed');
   assert.equal(f.calls.length,32);assert.equal(result.saved.actions.length,124);
   assert.ok(result.saved.actions.every(action=>action.tool==='site_read'&&action.success===true));

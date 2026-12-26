@@ -274,9 +274,9 @@ test('six-role workflow saves rendered docs as Markdown and semantic memory, pas
   const planner=f.recorded.find(req=>req.messages?.some(message=>message.role==='system'&&message.content.includes('Your role is Orchestrator.')));
   assert.ok(planner,'Orchestrator receives its planning role');
   const planningSystem=planner.messages.find(message=>message.role==='system').content;
-  assert.match(planningSystem,/Produce a concise handoff/);
-  assert.match(planningSystem,/You have no tools and have not inspected source files/);
-  assert.equal(planner.tools,undefined,'The planning handoff does not simulate tool execution');
+  assert.match(planningSystem,/PLANNING: Make a concise/);
+  assert.match(planningSystem,/same task-authorized tools/);
+  assert.ok(planner.tools.some(tool=>tool.function.name==='site_read'),'Planning can inspect real project evidence');
   for(const role of ['Researcher','Coding agent','Testing agent','Review agent','Improvement agent']){
     assert.ok(f.recorded.some(req=>req.messages?.some(message=>message.role==='system'&&message.content.includes(`Your role is ${role}.`)&&message.content.includes(style))),`${role} receives the direct response style`);
   }

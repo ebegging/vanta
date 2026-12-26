@@ -150,45 +150,32 @@ const rejectedReplacement='export const unreviewedProposalMustNeverBeReplayed = 
 function freshFixtureEdit({role,messages,selected},editingRole='Coding agent',selectionId=selected.id){
   if(role!==editingRole)return null;
   if(messages.length===0)return {calls:[{function:{name:'local_file_open',arguments:{id:selectionId,file:'main.js'}}}]};
-  if(messages.length===1){const current=JSON.parse(messages[0].content);assert.equal(current.success,true,JSON.stringify(current));return {calls:[{function:{name:'local_file_write',arguments:{id:selectionId,file:'main.js',content:current.content+'export const reviewedImplementation = true;\n',expectedSha256:current.sha256}}}]};}
+  if(messages.length===1){const current=JSON.parse(messages[0].content);assert.equal(current.success,true,JSON.stringify(current));return {calls:[{function:{name:'local_file_write',arguments:{id:selectionId,file:'main.js',content:current.content+'export const reviewedImplementation_'+current.content.length+' = true;\n',expectedSha256:current.sha256}}}]};}
   return null;
 }
 async function createOriginalTask(f,overrides={}){
   const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:handoffObjective,...overrides});assert.equal(created.status,201,created.text);return f.task(created.data.task.id);
 }
 
-test('read-only team roles hand edit proposals to a fresh authorized role without replaying replacement content',async t=>{
-  for(const [fromRole,fromId,toRole,toId] of [['Researcher','researcher','Coding agent','coder'],['Testing agent','tester','Improvement agent','improver'],['Review agent','reviewer','Improvement agent','improver']]){
-    const f=await fixture(t,{folder:true,modelPlan:input=>{
-      const {role,messages,selected,payload}=input;
-      if(role===fromRole){assert.equal(messages.length,0,'A handed-off role must yield immediately');assert.ok(!payload.tools.some(tool=>tool.function.name==='local_file_write'));return {calls:[{id:'handoff-proposal',function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}},{id:'later-proposal',function:{name:'local_file_write',arguments:{id:selected.id,file:'later-batch.js',content:rejectedReplacement,expectedSha256:null}}}]};}
-      if(role===toRole){const user=payload.messages.filter(message=>message.role==='user').map(message=>message.content).join('\n');assert.match(user,/PENDING EDIT HANDOFFS/);assert.ok(!user.includes(rejectedReplacement.trim()),'Rejected replacement source must not become the next role prompt');}
-      if(fromId==='researcher'&&role==='Improvement agent'){const user=payload.messages.filter(message=>message.role==='user').map(message=>message.content).join('\n');assert.doesNotMatch(user,/PENDING EDIT HANDOFFS/,'A completed Coding edit must not be queued again for Improvement');}
-      return freshFixtureEdit(input,toRole)||{calls:[],content:role+': reviewed recorded evidence.'};
-    }});
-    const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',JSON.stringify({error:task.error,validation:task.validation}));
-    const denied=task.actions.find(action=>action.agentRole===fromId&&action.tool==='local_file_write');assert.ok(denied);assert.equal(denied.success,false);assert.equal(denied.recoverable,true);assert.equal(denied.status,'needs_handoff');assert.equal(denied.code,'LOCAL_ROLE_EDIT_HANDOFF');assert.equal(denied.written,false);assert.equal(denied.patched,false);assert.ok(denied.handoff);assert.equal(denied.path,await realpath(f.original));
-    const step=task.steps.find(step=>step.id===fromId);assert.equal(step.handoff.toRole,toId);assert.equal(step.handoff.pending,false,'A real matching write must resolve the handoff');assert.equal(denied.handoff.pending,false);assert.deepEqual(step.handoff.notExecuted,[{tool:'local_file_write',toolCallId:'later-proposal',executed:false,reason:'role_handoff'}]);
-    const checkpoint=JSON.parse(await readFile(path.join(f.root,step.handoff.checkpointPath),'utf8')),later=checkpoint.messages.find(message=>message.role==='tool'&&message.tool_call_id==='later-proposal');assert.ok(later,'Later batched proposals must have an honest unexecuted protocol receipt');assert.equal(JSON.parse(later.content).executed,false);assert.equal(JSON.parse(later.content).status,'not_executed');assert.ok(!task.actions.some(action=>action.relativeFile==='later-batch.js'));assert.deepEqual(await readdir(f.external),['main.js']);
-    assert.ok(task.actions.some(action=>action.agentRole===toId&&action.tool==='local_file_open'&&action.success));assert.ok(task.actions.some(action=>action.agentRole===toId&&action.tool==='local_file_write'&&action.success));assert.deepEqual(task.pendingToolActions,[]);
-    const actual=await readFile(f.original,'utf8');assert.match(actual,/original = true/);assert.match(actual,/reviewedImplementation = true/);assert.ok(!actual.includes('unreviewedProposalMustNeverBeReplayed'));
-    assert.equal(f.seen.filter(call=>call.role===fromRole).length,1);assert.ok(task.steps.every(step=>step.status==='completed'));
-  }
+test('every role can read and edit the selected original using the same task tool contract',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:input=>freshFixtureEdit(input,input.role)||{calls:[],content:input.role+': verified its recorded source change.'}});
+ const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',JSON.stringify(task.events));
+ const writes=task.actions.filter(action=>action.tool==='local_file_write'&&action.success);assert.deepEqual(writes.map(action=>action.agentRole),['orchestrator','researcher','coder','tester','reviewer','improver']);
+ const first=f.seen[0].payload.tools;for(const call of f.seen)assert.deepEqual(call.payload.tools,first,'All roles begin with the same task capabilities');
+ assert.ok(first.some(tool=>tool.function.name==='local_file_write'));assert.ok(!first.some(tool=>tool.function.name==='python_run'),'Run off remains effective');
+ assert.equal(task.steps[0].planning.toolsEnabled,true);assert.equal(task.steps[0].planning.status,'completed');assert.equal(task.steps[0].planning.policy.mode,'brief');assert.equal(task.steps[0].calls,2);
+ const actual=await readFile(f.original,'utf8');assert.equal(actual.split('reviewedImplementation_').length-1,6);assert.deepEqual(task.pendingToolActions,[]);assert.ok(!task.steps.some(step=>step.handoff));
 });
 
-test('queued role edit handoff stays incomplete when the editing roles produce only summaries',async t=>{
-  const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>({calls:role==='Researcher'&&messages.length===0?[{function:{name:'local_file_patch',arguments:{id:selected.id,file:'main.js',search:'original = true',replacement:'original = false'}}}]:[],content:role+': proposed change only; no file edit performed.'})}),before=await readFile(f.original);
-  const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'needs_fixes');assert.equal(task.validation.passed,false);assert.ok(task.pendingToolActions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'&&action.success===false));assert.equal(task.steps.find(step=>step.id==='researcher').handoff.pending,true);assert.ok(task.steps.find(step=>step.id==='coder').status==='completed');assert.deepEqual(await readFile(f.original),before);assert.ok(!task.actions.some(action=>action.kind==='write'&&action.success));
+test('a shared editing tool still rejects stale writes from Researcher and retains the failure',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>({calls:role==='Researcher'&&!messages.length?[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}}]:[],content:role+': recorded the actual result.'})}),before=await readFile(f.original);
+ const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.notEqual(task.status,'completed');const action=task.actions.find(action=>action.tool==='local_file_write');assert.equal(action.success,false);assert.notEqual(action.code,'LOCAL_ROLE_EDIT_HANDOFF');assert.deepEqual(await readFile(f.original),before);
 });
 
-test('editing the same relative name in another selected folder cannot resolve an edit handoff',async t=>{
-  let otherId;
-  const f=await fixture(t,{folder:true,modelPlan:input=>{
-    const {role,messages,selected}=input;if(role==='Researcher'&&messages.length===0)return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}}]};
-    return freshFixtureEdit(input,'Coding agent',otherId)||{calls:[],content:role+': recorded only actual tool evidence.'};
-  }}),before=await readFile(f.original),other=path.join(f.external,'other');await mkdir(other);await writeFile(path.join(other,'main.js'),'export const otherOriginal = true;\n');
-  const selected=await f.api('/api/local-files/select','POST',{paths:[other]});assert.equal(selected.status,200,selected.text);otherId=selected.data.items[0].id;
-  const task=await createOriginalTask(f,{localFiles:[f.selected.id,otherId]});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'needs_fixes');assert.ok(task.pendingToolActions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'));assert.deepEqual(await readFile(f.original),before);assert.match(await readFile(path.join(other,'main.js'),'utf8'),/reviewedImplementation = true/);
+test('shared capabilities do not turn an unimplemented objective into completed work',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:({role})=>({calls:[],content:role+': proposed work only, no changes performed.'})}),before=await readFile(f.original);
+ const session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
+ const {task}=await chat(f,session,'Implement a new feature in the selected program using six agents.');assert.notEqual(task.status,'completed');assert.equal(task.validation.passed,false);assert.deepEqual(await readFile(f.original),before);assert.ok(!task.actions.some(action=>action.kind==='write'&&action.success));
 });
 
 test('read-only original tasks never escalate a forbidden edit proposal into a handoff',async t=>{
@@ -394,11 +381,11 @@ function noSourceEdits(calls){for(const call of calls)assert.ok(!(call.payload.t
 
 test('desired application behavior grants Coding edits and continuation retains the same verified scope',async t=>{
  const f=await fixture(t,{folder:true,modelPlan:input=>{
-  if(input.role==='Researcher'&&!input.messages.length)return {calls:[{function:{name:'local_file_patch',arguments:{id:input.selected.id,file:'main.js',search:'original = true',replacement:'original = false'}}}]};
+  if(input.role==='Researcher'&&input.payload.tools?.some(tool=>tool.function.name==='local_file_write'))return freshFixtureEdit(input,'Researcher')||{calls:[],content:'Researcher: verified the source change.'};
   return scopePlan(input);
  }}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
  for(const content of ['I want this inventory bot to send updates automatically help me do that. Use six agents.','continue the work']){
-  const result=await chat(f,session,content);assert.ok(result.task);assert.equal(result.task.readOnly,false);assert.equal(result.task.requiresImplementation,true);assert.equal(result.task.status,'completed');assert.ok(result.task.actions.some(action=>action.agentRole==='coder'&&action.tool==='local_file_write'&&action.success));assert.equal(result.task.steps.find(step=>step.id==='researcher').handoff.pending,false);assert.ok(result.task.actions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'&&action.success===false));
+  const result=await chat(f,session,content);assert.ok(result.task);assert.equal(result.task.readOnly,false);assert.equal(result.task.requiresImplementation,true);assert.equal(result.task.status,'completed');assert.ok(result.task.actions.some(action=>action.agentRole==='coder'&&action.tool==='local_file_write'&&action.success));assert.ok(result.task.actions.some(action=>action.agentRole==='researcher'&&action.tool==='local_file_write'&&action.success));assert.ok(!result.task.steps.some(step=>step.handoff));
  }
  const before=await readFile(f.original),start=f.seen.length;
  const stopped=await chat(f,session,'Do not modify the original files.');assert.equal(stopped.task.readOnly,true);noSourceEdits(f.seen.slice(start));assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);

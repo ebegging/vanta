@@ -239,7 +239,7 @@ test('a follow-up inspection retains the requested Cloudflare context without in
   assert.deepEqual(await readdir(path.join(f.root,'projects')),[]);assert.equal(f.cloudflareCalls.length,0);
 });
 
-test('a confirmed project repair uses six roles with actual Cloudflare reads and restricts mutations to Improvement',async t=>{
+test('a confirmed project repair uses six roles with actual Cloudflare reads and shares task-authorized mutations across roles',async t=>{
   const f=await fixture(t),prompt='Use all six agents to fix existing project hosting-team, update its README, and deploy its website for example.com on Cloudflare.';
   await mkdir(path.join(f.root,'projects/hosting-team'),{recursive:true});
   await writeFile(path.join(f.root,'projects/hosting-team/index.html'),'<!doctype html><title>Cloudflare routing fixture</title><p>Local fixture</p>');
@@ -252,8 +252,8 @@ test('a confirmed project repair uses six roles with actual Cloudflare reads and
   const result=await f.chat(prompt,{publish:true});assert.ok(result.saved.team,result.response.text);
   const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;
   assert.equal(task.type,'project');assert.equal(task.project,'hosting-team');assert.equal(task.steps.length,6);assert.equal(seen.size,6);
-  for(const role of ['Researcher','Coding agent','Testing agent','Review agent','Improvement agent'])assert.ok(READ_TOOLS.every(name=>seen.get(role)?.includes(name)),role+' must receive real read tools.');
-  for(const [role,tools] of seen)assert.ok(MUTATION_TOOLS.every(name=>role==='Improvement agent'?tools.includes(name):!tools.includes(name)),role+' mutation contract');
+  for(const role of ['Orchestrator','Researcher','Coding agent','Testing agent','Review agent','Improvement agent'])assert.ok(READ_TOOLS.every(name=>seen.get(role)?.includes(name)),role+' must receive real read tools.');
+  for(const [role,tools] of seen)assert.ok(MUTATION_TOOLS.every(name=>tools.includes(name)),role+' mutation contract');
   assertNeedsSetup(task.actions.find(action=>action.tool==='cloudflare_zone_status'));
   assert.equal(await readFile(path.join(f.root,'projects/hosting-team/README.md'),'utf8'),'# Hosting fixture\nCloudflare credentials are required before deployment.\n');
   assert.equal(task.actions.some(action=>MUTATION_TOOLS.includes(action.tool)&&action.success),false);assert.equal(f.cloudflareCalls.length,0);

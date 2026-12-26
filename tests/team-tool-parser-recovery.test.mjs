@@ -99,15 +99,43 @@ test('a malformed Orchestrator tool turn recovers before all six real roles and 
   assert.equal(task.steps[0].recovery?.reason,'tool_call_parse_error');assert.equal(task.steps[0].recovery.status,'recovered');assert.equal(task.steps[0].recovery.originalError,PARSE_ERROR);
   const roles=f.calls.map(c=>c.role).filter((role,index,list)=>role!==list[index-1]);assert.deepEqual(roles,ROLES);
   const planner=f.calls.filter(c=>c.role==='Orchestrator').map(c=>c.body);assert.equal(planner.length,2);
-  assert.equal((planner[0].tools||[]).length,0,'The actual planning role advertises no executable tools.');
-  assert.equal((planner[1].tools||[]).length,0,'Recovering a no-tool planning role must not grant tools.');
+  assert.ok(planner[0].tools.some(tool=>tool.function.name==='site_read'),'Planning has task tools from its first turn');
+  assert.deepEqual(planner[1].tools,planner[0].tools,'Parser recovery preserves the task capability set');
   const plannerSystem=planner[0].messages.find(m=>m.role==='system').content;
-  assert.doesNotMatch(plannerSystem,/Use site_grep|PROJECT:\s*Produce functioning code/i,'A planning prompt must not order unavailable tools or code edits.');
+  assert.match(plannerSystem,/PLANNING: Make a concise/);
   assert.equal(planner[0].think,false,'Planning starts with thinking disabled so it can hand off promptly.');assert.equal(planner[1].think,false);assert.deepEqual(planner[1].tools,planner[0].tools);assert.equal(planner[1].model,MODEL);
   assert.ok(!JSON.stringify(planner[1].messages).includes('Abandoned malformed planner draft.'));
   assert.ok(!result.saved.content.includes('Abandoned malformed planner draft.'));
   assert.match(await readFile(path.join(f.root,'projects','parser-team','index.html'),'utf8'),/Verified recovered team edit/);
   assert.equal(task.actions.filter(a=>a.tool==='site_write'&&a.success).length,1);assert.equal(f.cloudCalls.length,0);
+});
+
+test('all six project roles can perform actual scoped edits with identical task tools',async t=>{
+ const f=await fixture(t,({role,body,project,finish})=>{
+  const file=role.toLowerCase().replaceAll(' ','-')+'.txt',results=body.messages.filter(message=>message.role==='tool');
+  if(!results.length)return finish('',[{function:{name:'site_write',arguments:{project,file,content:'Verified '+role+' source contribution.'}}}]);
+  if(results.length===1)return finish('',[{function:{name:'site_read',arguments:{project,file}}}]);
+  finish(role+': saved and read back the actual contribution.');
+ });
+ const result=await f.chat({content:'Build a complete website project named shared-tools with testing and review using six agents.',systemInstructions:''});
+ const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.status,'completed',JSON.stringify(task.validation));
+ const first=f.calls[0].body.tools;assert.ok(first.some(tool=>tool.function.name==='site_write'));
+ for(const call of f.calls){assert.deepEqual(call.body.tools,first);const names=call.body.tools.map(tool=>tool.function.name);assert.equal(new Set(names).size,names.length);assert.ok(!names.includes('site_task'));assert.ok(!names.includes('search_web'));}
+ assert.deepEqual(task.actions.filter(action=>action.tool==='site_write'&&action.success).map(action=>action.agentRole),['orchestrator','researcher','coder','tester','reviewer','improver']);
+ for(const role of ROLES)assert.equal(await readFile(path.join(f.root,'projects/shared-tools',role.toLowerCase().replaceAll(' ','-')+'.txt'),'utf8'),'Verified '+role+' source contribution.');
+ assert.equal(f.cloudCalls.length,0);
+});
+
+test('enabled execution, web, desktop and hosting capabilities are available to every role from its first request',async t=>{
+ const f=await fixture(t,({finish})=>finish('Tool-contract inspection only; no execution or deployment was performed.'));
+ await mkdir(path.join(f.root,'projects/capability-contract'),{recursive:true});await writeFile(path.join(f.root,'projects/capability-contract/index.html'),'<title>Contract fixture</title><h1>Existing local source</h1>');
+ const result=await f.chat({content:'Use six agents to build a complete website project named capability-contract and deploy the website to Cloudflare Pages.',systemInstructions:'',run:true,web:true,computer:true,publish:true,vision:true});
+ assert.ok(result.saved.team?.id,result.response.text);
+ const firstTurns=ROLES.map(role=>f.calls.find(call=>call.role===role));assert.ok(firstTurns.every(Boolean));const tools=firstTurns[0].body.tools,names=tools.map(tool=>tool.function.name);
+ for(const call of firstTurns)assert.deepEqual(call.body.tools,tools);
+ for(const name of ['site_write','site_task','site_install','search_web','read_web_page','research_scrape','python_run','browser_automate','desktop_snapshot','desktop_click','vision_audit','python_build'])assert.ok(names.includes(name),name);
+ assert.ok(names.some(name=>name.startsWith('cloudflare_')));assert.equal(new Set(names).size,names.length);assert.equal(f.cloudCalls.length,0);
+ const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.actions.length,0,'Tool availability is not execution');assert.notEqual(task.status,'completed','A deployment without evidence remains incomplete');
 });
 
 test('team project arguments recover assigned CSS paths without granting access to another project',async t=>{
@@ -176,7 +204,7 @@ test('self-improvement project argument correction preserves the canonical sourc
   assert.equal(f.cloudCalls.length,0);
 });
 
-test('a no-tool Orchestrator rejects parsed unadvertised calls and recovers as plain text before all six roles',async t=>{
+test('a tool-enabled Orchestrator executes real inspections before handing off to later roles',async t=>{
   const f=await fixture(t,({role,roleAttempt,body,project,finish})=>{
     if(role==='Orchestrator'&&roleAttempt===1)return finish('',[
       {function:{name:'site_files',arguments:{project}}},
@@ -188,19 +216,16 @@ test('a no-tool Orchestrator rejects parsed unadvertised calls and recovers as p
   const result=await f.chat({content:'Build a complete website project named plain-planner with a homepage, testing and review.',systemInstructions:''});
   assert.equal(result.saved.team?.status,'completed',result.response.text);
   const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,planner=f.calls.filter(c=>c.role==='Orchestrator').map(c=>c.body);
-  assert.equal(planner.length,2);assert.ok(planner.every(body=>(body.tools||[]).length===0));assert.equal(planner[1].think,false);
-  assert.equal(task.steps[0].recovery?.reason,'tool_call_parse_error');assert.equal(task.steps[0].recovery.status,'recovered');assert.match(task.steps[0].recovery.originalError,/MODEL_UNADVERTISED_TOOL_CALL/);
-  assert.match(task.steps[0].recovery.originalError,/site_files/);assert.match(task.steps[0].recovery.originalError,/site_read/);
-  assert.equal(task.steps[0].calls,0,'Rejected calls must not enter the tool executor or its budget.');
-  assert.ok(!task.actions.some(a=>a.agentRole==='orchestrator'),'No invented failed action should stand in for the rejected model output.');
-  assert.ok(!planner[1].messages.some(m=>m.role==='tool'),'A rejected call has no fabricated tool result.');
+  assert.equal(planner.length,2);assert.ok(planner.every(body=>body.tools.some(tool=>tool.function.name==='site_files')));
+  assert.equal(task.steps[0].calls,2);assert.equal(task.steps[0].planning.toolsEnabled,true);assert.equal(task.steps[0].recovery,undefined);
+  assert.equal(task.actions.filter(action=>action.agentRole==='orchestrator'&&action.success).length,2);assert.equal(planner[1].messages.filter(message=>message.role==='tool').length,2);
   assert.deepEqual(f.calls.map(c=>c.role).filter((role,index,list)=>role!==list[index-1]),ROLES);assert.ok(task.steps.every(s=>s.status==='completed'));
   assert.match(await readFile(path.join(f.root,'projects','plain-planner','index.html'),'utf8'),/Verified capability-aware team edit/);assert.equal(f.cloudCalls.length,0);
 });
 
 test('repeated parsed unadvertised calls fail a no-tool role after one retry and preserve both tool names',async t=>{
   const f=await fixture(t,({index,project,finish})=>finish('',[{function:{name:index===1?'site_files':'site_read',arguments:{project,file:'index.html'}}}]));
-  const result=await f.chat({content:'Build a complete website project named denied-planner with a homepage, testing and review.',systemInstructions:''});
+  const result=await f.chat({content:'Use six agents to analyze the proposed architecture without creating or changing any files.',systemInstructions:''});
   assert.equal(result.saved.team?.status,'failed',result.response.text);assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.role==='Orchestrator'));
   const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,step=task.steps[0];
   assert.equal(step.status,'failed');assert.equal(step.calls,0);assert.equal(step.recovery?.status,'exhausted');assert.match(step.recovery.originalError,/MODEL_UNADVERTISED_TOOL_CALL.*site_files/);assert.match(step.recovery.retryError,/MODEL_UNADVERTISED_TOOL_CALL.*site_read/);
