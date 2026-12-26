@@ -1,4 +1,4 @@
-import {test} from 'node:test';import assert from 'node:assert/strict';import path from 'node:path';import {tmpdir} from 'node:os';import {mkdtemp,mkdir,readFile,writeFile,rm,lstat} from 'node:fs/promises';
+import {test} from 'node:test';import assert from 'node:assert/strict';import path from 'node:path';import {tmpdir} from 'node:os';import {mkdtemp,mkdir,readFile,writeFile,rm,rmdir,symlink,unlink,lstat} from 'node:fs/promises';
 import {createLocalFiles} from '../tools/local-files.mjs';import {createLocalEditController} from '../tools/local-edit-controller.mjs';
 async function fixture(t){
  const root=await mkdtemp(path.join(tmpdir(),'vanta-original-controller-')),home=path.join(root,'app'),originals=path.join(root,'originals');await mkdir(originals,{recursive:true});
@@ -32,6 +32,30 @@ test('selected originals edit their actual file, retain canonical evidence and c
  assert.equal(action.kind,'write');assert.equal(action.file,file);assert.equal(action.savedTo,file);assert.equal(action.relativeFile,'settings.json');assert.equal(action.agentRole,'coder');
  const validation=await f.controller.validate({localFiles:[item.id],actions:[action]});assert.equal(validation.passed,true,JSON.stringify(validation));assert.equal(validation.functionalityVerified,false);assert.ok(validation.checks.some(check=>check.includes('syntax OK')));
  assert.equal(await lstat(path.join(f.home,'projects')).catch(()=>null),null);
+});
+
+test('missing protected configuration reports observed examples without opening or creating a secret',async t=>{
+ const f=await fixture(t);await mkdir(path.join(f.originals,'app'));const example=path.join(f.originals,'app/.env.example');await writeFile(example,'EXAMPLE_CONTENT_NOT_IN_METADATA');
+ const folder=(await f.registry.select([f.originals])).items[0];
+ for(const name of ['local_file_open','local_file_read','local_file_inspect','local_file_list']){
+  const result=await f.execute(name,{id:folder.id,file:'app/.env'},[folder.id]);
+  assert.equal(result.success,false);assert.equal(result.code,'LOCAL_FILE_MISSING');assert.equal(result.exists,false);assert.equal(result.read,false);assert.equal(result.content,null);assert.equal(result.written,false);assert.equal(result.nearestExistingDirectory.relative,'app');assert.doesNotMatch(JSON.stringify(result),/EXAMPLE_CONTENT_NOT_IN_METADATA/);
+  assert.deepEqual(result.configurationExamples,[{file:'app/.env.example',nextTool:{name:'local_file_open',arguments:{id:folder.id,file:'app/.env.example'}},contentsRead:false}]);
+  const next=result.configurationExamples[0].nextTool;assert.equal((await f.execute(next.name,next.arguments,[folder.id])).content,'EXAMPLE_CONTENT_NOT_IN_METADATA');
+ }
+ assert.equal(await lstat(path.join(f.originals,'app/.env')).catch(error=>{if(error.code==='ENOENT')return null;throw error;}),null);
+ const denied=await f.execute('local_file_write',{id:folder.id,file:'app/.env',content:'invented',expectedSha256:null},[folder.id]);assert.equal(denied.code,'LOCAL_CREDENTIAL_SELECTION_REQUIRED');assert.equal(denied.written,false);
+ const noExample=await f.execute('local_file_open',{id:folder.id,file:'.env.local'},[folder.id]);assert.equal(noExample.code,'LOCAL_FILE_MISSING');assert.deepEqual(noExample.configurationExamples,[]);
+});
+
+test('protected presence checks do not descend into private folders, follow leaf links or accept stale absence',async t=>{
+ const f=await fixture(t),folder=(await f.registry.select([f.originals])).items[0];
+ const nested=await f.execute('local_file_open',{id:folder.id,file:'.ssh/id_ed25519'},[folder.id]);assert.equal(nested.code,'LOCAL_CREDENTIAL_SELECTION_REQUIRED');assert.equal(nested.exists,undefined);
+ await mkdir(path.join(f.originals,'.env'));const directory=await f.execute('local_file_open',{id:folder.id,file:'.env'},[folder.id]);assert.equal(directory.code,'LOCAL_CREDENTIAL_SELECTION_REQUIRED');await rmdir(path.join(f.originals,'.env'));
+ const linked=path.join(f.originals,'.env');await symlink(f.root,linked,process.platform==='win32'?'junction':'dir');const link=await f.execute('local_file_open',{id:folder.id,file:'.env'},[folder.id]);assert.equal(link.code,'LOCAL_CREDENTIAL_SELECTION_REQUIRED');if(process.platform==='win32')await rmdir(linked);else await unlink(linked);
+ const list=f.registry.files;f.registry.files=async(...args)=>{const result=await list(...args);await writeFile(path.join(f.originals,'.env'),'CREATED_DURING_PRESENCE_CHECK');return result;};
+ await assert.rejects(f.execute('local_file_open',{id:folder.id,file:'.env'},[folder.id]),error=>error.code==='LOCAL_INSPECTION_CHANGED');
+ assert.equal(await readFile(path.join(f.originals,'.env'),'utf8'),'CREATED_DURING_PRESENCE_CHECK');
 });
 
 test('unselected IDs and read-only tasks cannot change originals',async t=>{

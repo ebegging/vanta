@@ -176,6 +176,26 @@ test('planner can hand off permitted work after a denied credential read without
  assert.equal(task.actions.filter(action=>action.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED').length,1);assert.equal(f.seen.filter(item=>item.role==='Orchestrator').length,2);assert.ok(task.actions.some(action=>action.tool==='local_file_write'&&action.success));assert.match(await readFile(f.original,'utf8'),/reviewedImplementation/);assert.equal(await readFile(path.join(f.external,'.env'),'utf8'),'private fixture contents');
 });
 const rejectedReplacement='export const unreviewedProposalMustNeverBeReplayed = true;\n';
+
+for(const team of [false,true])test((team?'planner team':'direct chat')+' follows the observed configuration example when the requested env file is absent',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:input=>{
+  const {role,messages,selected}=input;
+  if(role===(team?'Orchestrator':'Direct')){
+   if(!messages.length)return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'.env'}}}]};
+   const missing=JSON.parse(messages[0].content);assert.equal(missing.code,'LOCAL_FILE_MISSING');assert.equal(missing.exists,false);assert.equal(missing.content,null);assert.equal(missing.configurationExamples[0].file,'.env.example');
+   if(messages.length===1)return {calls:[{function:missing.configurationExamples[0].nextTool}]};
+   assert.equal(JSON.parse(messages.at(-1).content).content,'MODE=example\n');
+   return {calls:[],content:'The .env file is absent. Its example documents MODE. Proceed with the independent source change; runtime configuration remains incomplete.'};
+  }
+  return freshFixtureEdit(input)||{calls:[],content:'Verified the independent change; no runtime credential values were requested or invented.'};
+ }});
+ await writeFile(path.join(f.external,'.env.example'),'MODE=example\n');
+ let value;
+ if(team){value=await createOriginalTask(f,{objective:handoffObjective});assert.equal(value.status,'completed',value.error);assert.ok(value.actions.some(action=>action.tool==='local_file_write'&&action.success));}
+ else{const id=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;const result=await chat(f,id,'Explain the selected folder configuration.',{systemInstructions:'Use a single agent for this request.'});assert.equal(result.task,null);value=result.message;assert.equal(value.responseState,'completed');}
+ assert.deepEqual(f.mockErrors,[]);assert.equal(f.seen.filter(item=>item.role===(team?'Orchestrator':'Direct')).length,3);assert.equal(value.actions.filter(action=>action.code==='LOCAL_FILE_MISSING').length,1);assert.equal(value.actions.filter(action=>action.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED').length,0);
+ assert.ok(!(await readdir(f.external)).includes('.env'));assert.equal(await readFile(path.join(f.external,'.env.example'),'utf8'),'MODE=example\n');
+});
 function freshFixtureEdit({role,messages,selected},editingRole='Coding agent',selectionId=selected.id){
   if(role!==editingRole)return null;
   if(messages.length===0)return {calls:[{function:{name:'local_file_open',arguments:{id:selectionId,file:'main.js'}}}]};
