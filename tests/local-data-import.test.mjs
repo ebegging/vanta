@@ -6,6 +6,7 @@ import {mkdtemp,mkdir,readFile,writeFile,readdir,lstat,rm,link} from 'node:fs/pr
 import {createHash} from 'node:crypto';
 import {createLocalFiles} from '../tools/local-files.mjs';
 import {createDataImportTool,DATA_IMPORT_TOOL} from '../tools/local-data-import.mjs';
+import {createLocalEditController} from '../tools/local-edit-controller.mjs';
 
 async function fixture(t){
  const root=await mkdtemp(path.join(tmpdir(),'vanta-data-import-')),originals=path.join(root,'originals');
@@ -14,6 +15,27 @@ async function fixture(t){
  t.after(async()=>{assert.equal(path.dirname(root).toLowerCase(),path.resolve(tmpdir()).toLowerCase());assert.match(path.basename(root),/^vanta-data-import-/);assert.equal((await lstat(root)).isSymbolicLink(),false);await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
  return {root,originals,registry,tool,item,execute:(args,extra={})=>tool.execute({id:item.id,...args},{ids:[item.id],...extra})};
 }
+
+test('configuration import failures preserve exact errors and return source-opening guidance without invented records',async t=>{
+ const f=await fixture(t),text='{"enabled":false,"provider":{"name":"example","timeout":5000}}';await writeFile(path.join(f.originals,'config.example.json'),text);
+ const controller=createLocalEditController({localFiles:async()=>f.registry});
+ for(const recordsPath of [undefined,'$','records','data']){
+  const args={id:f.item.id,action:'inspect',file:'config.example.json',...(recordsPath!==undefined?{recordsPath}:{})};
+  const result=await controller.execute({function:{name:'local_file_data_import',arguments:args}},{ids:[f.item.id],readOnly:true});
+  assert.equal(result.success,false);assert.equal(result.code,'LOCAL_DATA_FORMAT');assert.equal(result.imported,false);assert.equal(result.written,false);assert.ok(result.error);
+  assert.deepEqual(result.sourceShape,{rootKind:'object',recordArrays:[],scanComplete:true,metadataOnly:true});assert.deepEqual(result.nextTool,{name:'local_file_open',arguments:{id:f.item.id,file:'config.example.json'}});assert.match(result.guidance,/Configuration/);assert.equal(controller.action('local_file_data_import',args,result).code,'LOCAL_DATA_FORMAT');
+ }
+ assert.equal(await readFile(path.join(f.originals,'config.example.json'),'utf8'),text);assert.deepEqual(await readdir(f.originals),['config.example.json']);
+ await writeFile(path.join(f.originals,'.env.example'),'MODE=fixture\n');const result=await controller.execute({function:{name:'local_file_data_import',arguments:{id:f.item.id,action:'inspect',file:'.env.example'}}},{ids:[f.item.id]});assert.equal(result.success,false);assert.equal(result.code,'LOCAL_DATA_SOURCE_FORMAT');assert.equal(result.nextTool.name,'local_file_open');
+});
+
+test('record-path hints come from actual structure and do not automatically choose or import an array',async t=>{
+ const f=await fixture(t);await writeFile(path.join(f.originals,'data.json'),JSON.stringify({data:{products:[{id:'item',nested:[{value:1}]}]},settings:{enabled:true},'unsupported.key':[{id:'other'}]}));
+ await assert.rejects(f.execute({action:'inspect',file:'data.json',recordsPath:'invented'}),error=>{
+  assert.deepEqual(error.sourceShape.recordArrays,[{recordsPath:'data.products',recordCount:1}]);assert.equal(error.sourceShape.scanComplete,false);assert.equal(error.sourceShape.metadataOnly,true);assert.equal(error.nextTool.name,'local_file_open');assert.ok(!JSON.stringify(error.sourceShape).includes('nested'));return true;
+ });
+ assert.equal((await f.execute({action:'inspect',file:'data.json',recordsPath:'data.products'})).recordCount,1);assert.deepEqual(await readdir(f.originals),['data.json']);
+});
 
 test('CSV imports full quoted and multiline values, preserves original bytes, and records static provenance',async t=>{
  const f=await fixture(t),csv='\uFEFFsku,title,note,stock,price\r\n0001,"A, B","Line 1\r\nLine 2 ""quoted""",unknown,12.00\r\n0002,C,,false,0\r\n';

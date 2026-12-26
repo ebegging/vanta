@@ -1,7 +1,7 @@
 import path from 'node:path';
 import {stat} from 'node:fs/promises';
 
-export const DATA_IMPORT_TOOL={type:'function',function:{name:'local_file_data_import',description:'Inspect a selected UTF-8 JSON/CSV export, or import all of its records into an explicitly named JSON output in a selected folder. Preserves source values and records provenance; does not contact a service, infer stock, or provide live data. The source is never overwritten. Use inspect first; import needs edit permission and expectedSha256 for the output (null only for a new output).',parameters:{type:'object',additionalProperties:false,required:['id','action'],properties:{id:{type:'string',description:'Selected source file/folder ID.'},file:{type:'string',description:'Actual relative .json or .csv source path; omit for an individually selected file.'},action:{type:'string',enum:['inspect','import']},format:{type:'string',enum:['auto','json','csv'],description:'Defaults to the .json/.csv extension; an explicit format must match that extension.'},recordsPath:{type:'string',description:'For a JSON object, the exact dotted object-property path to an array of records, for example data.products. Omit when the JSON root is already an array.'},outputId:{type:'string',description:'Selected output folder ID; defaults to id. Required when the source selection is an individual file.'},output:{type:'string',description:'Explicit relative .json output filename inside the output folder. Must differ from the source.'},expectedSha256:{type:['string','null'],description:'Current output SHA-256 from local_file_read; null creates only a new output.'}}}}};
+export const DATA_IMPORT_TOOL={type:'function',function:{name:'local_file_data_import',description:'Inspect a selected UTF-8 JSON/CSV record dataset (an array of record objects), or import all of its records into an explicitly named JSON output in a selected folder. Preserves source values and records provenance; does not contact a service, infer stock, or provide live data. The source is never overwritten. For configuration JSON, manifests and .env.example use local_file_open, not this record importer. Use inspect first; import needs edit permission and expectedSha256 for the output (null only for a new output).',parameters:{type:'object',additionalProperties:false,required:['id','action'],properties:{id:{type:'string',description:'Selected source file/folder ID.'},file:{type:'string',description:'Actual relative .json or .csv source path; omit for an individually selected file.'},action:{type:'string',enum:['inspect','import']},format:{type:'string',enum:['auto','json','csv'],description:'Defaults to the .json/.csv extension; an explicit format must match that extension.'},recordsPath:{type:'string',description:'For a JSON object, the exact dotted object-property path to an array of records, for example data.products. Omit when the JSON root is already an array.'},outputId:{type:'string',description:'Selected output folder ID; defaults to id. Required when the source selection is an individual file.'},output:{type:'string',description:'Explicit relative .json output filename inside the output folder. Must differ from the source.'},expectedSha256:{type:['string','null'],description:'Current output SHA-256 from local_file_read; null creates only a new output.'}}}}};
 
 const forbidden=new Set(['__proto__','prototype','constructor']);
 const fields=new Set(Object.keys(DATA_IMPORT_TOOL.function.parameters.properties));
@@ -55,16 +55,36 @@ function jsonRecords(text,recordsPath){
  });}catch(error){if(error.code==='LOCAL_DATA_FORMAT')throw error;throw fail('The selected JSON export is not valid JSON. No records were imported.');}
  rejectDuplicateJsonKeys(text);
  checkJsonValues(document);
+ const root=document;
+ const shapeFailure=message=>Object.assign(fail(message),{sourceShape:describeRecordPaths(root)});
  if(recordsPath!==undefined){
-  if(typeof recordsPath!=='string'||!recordsPath||recordsPath.split('.').some(part=>!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(part)||forbidden.has(part)))throw fail('recordsPath must be an exact dotted object-property path without prototype-related segments.');
+  if(typeof recordsPath!=='string'||!recordsPath||recordsPath.split('.').some(part=>!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(part)||forbidden.has(part)))throw shapeFailure('recordsPath must be an exact dotted object-property path without prototype-related segments.');
   for(const part of recordsPath.split('.')){
-   if(!isObject(document)||!Object.hasOwn(document,part))throw fail('The specified recordsPath does not identify an existing array in this JSON export.');
+   if(!isObject(document)||!Object.hasOwn(document,part))throw shapeFailure('The specified recordsPath does not identify an existing array in this JSON export.');
    document=document[part];
   }
  }
- if(!Array.isArray(document))throw fail('JSON must contain an array of record objects. For an object-wrapped export, supply its exact recordsPath.');
- if(document.some(record=>!isObject(record)))throw fail('Every JSON record must be an object; primitive values and array rows are not imported.');
+ if(!Array.isArray(document))throw shapeFailure('JSON must contain an array of record objects. For an object-wrapped export, supply its exact recordsPath.');
+ if(document.some(record=>!isObject(record)))throw shapeFailure('Every JSON record must be an object; primitive values and array rows are not imported.');
  return document;
+}
+
+// Shape metadata only: never include configuration values or guess a records
+// path. Arrays inside records are not independent export roots.
+function describeRecordPaths(root){
+ const pending=[{value:root,parts:[]}],recordArrays=[];let visited=0,scanComplete=true;
+ while(pending.length){
+  if(visited++>=2048||recordArrays.length>=16){scanComplete=false;break;}
+  const {value,parts}=pending.pop();
+  if(Array.isArray(value)){if(value.every(isObject))recordArrays.push({recordsPath:parts.length?parts.join('.'):null,recordCount:value.length});continue;}
+  if(!isObject(value))continue;
+  for(const [key,child] of Object.entries(value)){
+   if(child===null||typeof child!=='object')continue;
+   if(parts.length>=16||key.length>128||!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(key)||forbidden.has(key)||pending.length>=2048){scanComplete=false;continue;}
+   pending.push({value:child,parts:[...parts,key]});
+  }
+ }
+ return {rootKind:kind(root),recordArrays,scanComplete,metadataOnly:true};
 }
 
 function csvRecords(input){
@@ -148,7 +168,13 @@ export function createDataImportTool({localFiles}={}){
   }
   signal?.throwIfAborted();
   const current=await registry.read(args.id,args.file??'');
-  const parsed=format==='json'?{records:jsonRecords(current.content,args.recordsPath)}:csvRecords(current.content),records=parsed.records;
+  let parsed;
+  try{parsed=format==='json'?{records:jsonRecords(current.content,args.recordsPath)}:csvRecords(current.content);}
+  catch(error){
+   if(error.code==='LOCAL_DATA_FORMAT')Object.assign(error,{nextTool:{name:'local_file_open',arguments:{id:args.id,file:current.file}},guidance:'This record import did not run. Configuration, manifests and environment templates are source files: use local_file_open to read them, then an authorized editing role for changes. For a real record export, use only an exact recordArrays.recordsPath actually returned in sourceShape; never guess $, records or data. An empty complete recordArrays inventory means no supported record-array path was found. No source or output was changed.'});
+   throw error;
+  }
+  const records=parsed.records;
   let description;
   try{description=describe(records,parsed.headers);}catch(error){if(error instanceof RangeError)throw fail('The JSON nesting is too deep to serialize safely. No output was written.');throw error;}
   const source={selectionId:args.id,file:current.file,path:current.path,sha256:current.sha256,format,recordsPath:args.recordsPath??null};

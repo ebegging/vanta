@@ -4677,6 +4677,10 @@ function knowledgeIndexIntent(content){const text=selectedOriginalUserText(conte
 function selectedOriginalEditIntent(content){
   const text=selectedOriginalUserText(content);
   if(!text||promptAuthoringRequest(text)||selectedOriginalNoEdits(text))return false;
+  // Explicit application outcomes are change requests even when the program
+  // comes before the verb. Review-only requests still override this inference.
+  const outcome=/^(?:please[,!\s]+)?i\s+(?:want|need)\s+(?:this|that|the|my|our|these|those)\s+(?:[a-z0-9_-]+\s+){0,5}(?:app(?:lication)?|program|bot|script|tool|project|service|website|dashboard)\s+to\s+(.+)/i.exec(text);
+  if(outcome&&!/^(?:(?:be|get)\s+)?(?:review(?:ed)?|inspect(?:ed)?|analy[sz](?:e|ed)?|audit(?:ed)?|explain(?:ed)?|summari[sz](?:e|ed)?|document(?:ed)?|report(?:ed)?|be understood)\b/i.test(outcome[1])&&!/\b(?:just|only)\s+(?:explain|review|inspect|analy[sz]e|describe)|\b(?:tell me|explain)\s+(?:if|whether|how)|\b(?:plan|proposal)\s+(?:only|first)\b/i.test(text))return true;
   if(/^(?:please\s+)?(?:use|ask|have)\s+(?:cline|openhands|(?:lm studio\s+)?bionic)\s+(?:to\s+)?(?:edit|modify|fix|repair|refactor|implement|build|create|write|update|add)\b/i.test(text))return true;
   const prefix='(?:(?:please|now|ok|okay)[,!\\s]+)*(?:(?:can|could|would|will) you\\s+(?:please\\s+)?|i (?:want|need)(?: you)?(?: to)?\\s+|help me(?: to)?\\s+|you (?:should|need to)\\s+)?';
   const commands=new RegExp('(?:^|[.!?;\\n]\\s*|\\b(?:and(?:\\s+then)?|then|also)\\s+)'+prefix+'(edit|modify|change|update|replace|rename|patch|fix|repair|debug|refactor|rewrite|implement|integrate|import|add|remove|delete|build|create|make|develop|save|write|install|package|compile)\\b([^.!?;\\n]*)','gi');

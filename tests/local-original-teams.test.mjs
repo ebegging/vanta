@@ -392,6 +392,26 @@ async function chat(f,id,content,options={}){
 }
 function noSourceEdits(calls){for(const call of calls)assert.ok(!(call.payload.tools||[]).some(tool=>['local_file_write','local_file_patch','file_write','python_build','python_ci_generate'].includes(tool.function.name)),call.role+' must not receive source-editing tools');}
 
+test('desired application behavior grants Coding edits and continuation retains the same verified scope',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:input=>{
+  if(input.role==='Researcher'&&!input.messages.length)return {calls:[{function:{name:'local_file_patch',arguments:{id:input.selected.id,file:'main.js',search:'original = true',replacement:'original = false'}}}]};
+  return scopePlan(input);
+ }}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
+ for(const content of ['I want this inventory bot to send updates automatically help me do that. Use six agents.','continue the work']){
+  const result=await chat(f,session,content);assert.ok(result.task);assert.equal(result.task.readOnly,false);assert.equal(result.task.requiresImplementation,true);assert.equal(result.task.status,'completed');assert.ok(result.task.actions.some(action=>action.agentRole==='coder'&&action.tool==='local_file_write'&&action.success));assert.equal(result.task.steps.find(step=>step.id==='researcher').handoff.pending,false);assert.ok(result.task.actions.some(action=>action.code==='LOCAL_ROLE_EDIT_HANDOFF'&&action.success===false));
+ }
+ const before=await readFile(f.original),start=f.seen.length;
+ const stopped=await chat(f,session,'Do not modify the original files.');assert.equal(stopped.task.readOnly,true);noSourceEdits(f.seen.slice(start));assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);
+});
+
+test('desired outcomes retain explicit review-only constraints and feasibility questions stay read-only',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:scopePlan}),before=await readFile(f.original);
+ for(const content of ['I want this inventory bot to send updates automatically. Just explain how. Use six agents.','I want this app to be reviewed. Use six agents.','Could this bot send updates automatically? Use six agents.','I want my app to send updates automatically. Do not modify the original files. Use six agents.']){
+  const session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id,start=f.seen.length,result=await chat(f,session,content);assert.ok(result.task);assert.equal(result.task.readOnly,true,content);noSourceEdits(f.seen.slice(start));
+ }
+ assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);
+});
+
 test('selected-original data requests and repeated continue messages retain their real objective without mandatory edits',async t=>{
   const f=await fixture(t,{folder:true,modelPlan:scopePlan}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id,original=await readFile(f.original);
   const objective='Use six agents to inspect the selected application and identify what offline data is available. Preserve originals unchanged.';

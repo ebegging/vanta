@@ -28,6 +28,24 @@ function emptyMembers(names){
  return Buffer.concat([...locals,central,end]);
 }
 
+test('a model listing an exact file receives explicit format inspection without a directory attempt',async t=>{
+ const f=await fixture(t);await writeFile(path.join(f.originals,'.env.example'),'MODE=example\n');const item=(await f.registry.select([f.originals])).items[0];
+ const result=await f.execute('local_file_list',{id:item.id,file:'.env.example'},[item.id],{readOnly:true,availableTools:['local_file_list','local_file_inspect','local_file_open']});
+ assert.equal(result.success,true);assert.equal(result.resultType,'file_metadata');assert.equal(result.executedTool,'local_file_inspect');assert.equal(result.directoryListed,false);assert.equal(result.read,false);assert.equal(result.content,null);assert.equal(result.contentAvailable,false);assert.equal(result.textCompatible,true);
+ assert.equal(f.listCalls(),0);assert.equal(f.readCalls(),0);assert.equal(f.mutationCalls(),0);
+ assert.deepEqual(result.toolCorrection,{requestedTool:'local_file_list',executedTool:'local_file_inspect',reason:'file_not_directory'});
+ const receipt=f.controller.action('local_file_list',{id:item.id,file:'.env.example'},result);assert.equal(receipt.directoryListed,false);assert.equal(receipt.executedTool,'local_file_inspect');assert.deepEqual(receipt.toolCorrection,result.toolCorrection);
+ const opened=await f.execute('local_file_open',{id:item.id,file:'.env.example'},[item.id]);assert.equal(opened.content,'MODE=example\n');
+});
+
+test('file-kind routing never grants an unavailable tool or changes missing and protected path errors',async t=>{
+ const f=await fixture(t);await writeFile(path.join(f.originals,'source.txt'),'actual source');await writeFile(path.join(f.originals,'.env'),'PRIVATE=fixture');const item=(await f.registry.select([f.originals])).items[0];
+ const legacy=await f.execute('local_file_list',{id:item.id,file:'source.txt'},[item.id],{availableTools:['local_file_list']});assert.equal(legacy.success,false);assert.equal(legacy.code,'LOCAL_FILE_KIND_MISMATCH');
+ const missing=await f.execute('local_file_list',{id:item.id,file:'not-created'},[item.id],{availableTools:['local_file_list','local_file_inspect']});assert.equal(missing.success,false);assert.equal(missing.code,'LOCAL_DIRECTORY_MISSING');assert.equal(missing.exists,false);
+ await assert.rejects(f.execute('local_file_list',{id:item.id,file:'.env'},[item.id],{availableTools:['local_file_list','local_file_inspect']}),/Credential|private-key/);
+ assert.equal(f.readCalls(),0);assert.equal(f.mutationCalls(),0);
+});
+
 test('new model definitions expose typed opening while legacy strict reading stays available internally',()=>{
  const open=LOCAL_MODEL_EDIT_TOOLS.find(tool=>tool.function.name==='local_file_open');assert.ok(open);
  assert.deepEqual(open.function.parameters.required,['id']);assert.equal(open.function.parameters.properties.start.minimum,1);assert.equal(open.function.parameters.properties.count.minimum,1);
