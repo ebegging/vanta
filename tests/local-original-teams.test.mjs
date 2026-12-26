@@ -167,6 +167,13 @@ test('every role can read and edit the selected original using the same task too
  const actual=await readFile(f.original,'utf8');assert.equal(actual.split('reviewedImplementation_').length-1,6);assert.deepEqual(task.pendingToolActions,[]);assert.ok(!task.steps.some(step=>step.handoff));
 });
 
+test('all original-file roles retain independent concurrent read receipts without modifying originals',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>({calls:messages.length?[]:['a','b'].map(suffix=>role.toLowerCase().replaceAll(' ','-')+'-'+suffix+'.js').map(file=>({id:file,function:{name:'local_file_open',arguments:{id:selected.id,file}}})),content:role+': reviewed the actual originals.'})});
+ for(const role of roles)for(const suffix of ['a','b'])await writeFile(path.join(f.external,role.toLowerCase().replaceAll(' ','-')+'-'+suffix+'.js'),'export const inspected = true;\n');const before=await readFile(f.original);
+ const task=await createOriginalTask(f,{objective:'Inspect and review selected originals. Do not modify any original files.',readOnly:true});assert.deepEqual(f.mockErrors,[]);
+ assert.equal(task.actions.length,12);assert.ok(task.actions.every(action=>action.success&&action.tool==='local_file_open'));assert.equal(task.activity.events.filter(event=>event.parallel&&event.status==='completed').length,12);assert.deepEqual(await readFile(f.original),before);
+});
+
 test('a shared editing tool still rejects stale writes from Researcher and retains the failure',async t=>{
  const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>({calls:role==='Researcher'&&!messages.length?[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}}]:[],content:role+': recorded the actual result.'})}),before=await readFile(f.original);
  const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.notEqual(task.status,'completed');const action=task.actions.find(action=>action.tool==='local_file_write');assert.equal(action.success,false);assert.notEqual(action.code,'LOCAL_ROLE_EDIT_HANDOFF');assert.deepEqual(await readFile(f.original),before);

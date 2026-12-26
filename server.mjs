@@ -1695,6 +1695,39 @@ async function readWebPage(rawUrl, signal) {
   return { title: plainXml(title).slice(0, 160), url: page.url, text: stripHtml(page.text, WEB_PAGE_CHARS) };
 }
 
+const PARALLEL_TOOL_GUIDANCE='MULTIPLE TOOLS: When independent observations are needed, emit several tool calls in one response. Vanta runs independent file inspections and web lookups concurrently, up to four at once, and returns each result in request order. Edits, commands, browser/desktop actions and other state-changing tools form ordered barriers. Wait for results before proposing actions that depend on them; never guess an unread result.';
+let parallelReadSupport;
+async function parallelToolReads(calls,{tools,signal,context,originalRecovery,ids=[],assignedProject=null,projects,computer=false,workspace,web=false}={}){
+  if(calls.length<2)return {has:()=>false,event:()=>null,start:async()=>{},run:async(_call,execute)=>await execute()};
+  const {createParallelReadBatch}=await(parallelReadSupport??=import('./tools/parallel-tool-reads.mjs'));
+  const batchId=randomUUID();
+  return createParallelReadBatch(calls,{signal,
+    eligible:call=>{
+      const name=call?.function?.name,args=parseToolArguments(call?.function?.arguments);
+      if(!tools?.some(tool=>tool.function.name===name))return false;
+      if(name.startsWith('local_file_')&&(!ids.includes(args.id)||originalRecovery?.tracker.hasMissingDirectory({tool:name,args})||originalRecovery?.tracker.hasFormatCapability({tool:name,args})))return false;
+      if(['file_list','file_read'].includes(name)&&!computer)return false;
+      if(['search_web','read_web_page'].includes(name)&&!web)return false;
+      // Project inference may depend on a previous inventory. Explicit project
+      // calls can overlap; inferred bindings keep the normal ordered path.
+      if(name.startsWith('site_')&&!/^[a-z0-9][a-z0-9-]{0,49}$/.test(args.project||''))return false;
+      return true;
+    },
+    onStart:(call,{size})=>{const name=call.function.name,args=parseToolArguments(call.function.arguments),event=activityBegin(context,{tool:name,label:activityToolLabel(name,args)+' · parallel',path:activityToolPath(args),phase:'tool'});if(event){event.parallel={batchId,size};publishActivity(context);}return event;},
+    onFinish:(call,event,value,error)=>activityToolResult(context,event,parseToolArguments(call.function.arguments),(['search_web','read_web_page'].includes(call.function.name)?value?.value:value)||{},error),
+    execute:async call=>{
+      signal?.throwIfAborted();const name=call.function.name;let args=parseToolArguments(call.function.arguments);
+      if(name.startsWith('local_file_'))return await(await localEditController()).execute(call,{ids,readOnly:true,run:false,signal,availableTools:tools.map(tool=>tool.function.name)});
+      if(['file_list','file_read'].includes(name))return await executeComputerTool(call,{workspace,signal,readOnly:true,runEnabled:false,teamProject:assignedProject});
+      if(['search_web','read_web_page'].includes(name))return await executeWebTool(call,signal);
+      const resolved=await resolveSiteFileArguments(name,args,assignedProject?{assignedProject}:{projects});args=resolved.args;
+      if(resolved.problem)return resolved.problem;
+      if(assignedProject&&args.project!==assignedProject)throw Error('Only the assigned project is accessible in team mode.');
+      const value=resolved.problem||await executeAgentTool({...call,function:{...call.function,arguments:args}},{webEnabled:web,publishEnabled:false,runEnabled:false,signal,onStatus:()=>{}});
+      if(resolved.correction)value.argumentCorrection=resolved.correction;return value;
+    }
+  });
+}
 function parseToolArguments(value) {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   try { const parsed = JSON.parse(value); return parsed && typeof parsed === 'object' ? parsed : {}; }
@@ -5238,7 +5271,7 @@ async function generate(req, res, session, regenerate) {
         RESPONSE_STYLE,
         TEST_REPAIR_GUIDANCE,
         PATCH_GUIDANCE,
-        FILE_READ_GUIDANCE,
+        FILE_READ_GUIDANCE,PARALLEL_TOOL_GUIDANCE,
         PROJECT_TOOL_GUIDANCE,
         ...(activeProjectType==='website'?['LOCAL WEBSITE ASSETS: Local previews load same-origin resources only. Compile Tailwind locally and vendor required scripts/icons with pinned versions and licenses; use local relative asset paths. Inspect site_check browserAudit network failures and source locations. Do not dismiss ERR_BLOCKED_BY_CLIENT as harmless or change colors to satisfy an unmeasured contrast estimate.']:[]),
         STARTUP_GUARD_GUIDANCE,
@@ -5406,9 +5439,10 @@ async function generate(req, res, session, regenerate) {
           break;
         }
         request.messages.push({ role: 'assistant', content: turn.content, thinking: turn.thinking, tool_calls: turn.toolCalls });
+        const parallelReads=await parallelToolReads(turn.toolCalls,{tools:request.tools,signal:controller.signal,context:activityContext,originalRecovery,ids:localIds,projects:verifiedToolProjects,computer:computerEnabled,workspace:computerWorkspaceSetting,web:webEnabled});
         let workDecision=null;
         for (const call of turn.toolCalls) {
-          if (controller.signal.aborted) break;
+          if (controller.signal.aborted&&!parallelReads.has(call)) break;
           const name = String(call?.function?.name || 'unknown');
           let args = parseToolArguments(call?.function?.arguments);
           const isSite = name.startsWith('site_');
@@ -5416,8 +5450,9 @@ async function generate(req, res, session, regenerate) {
           const isComputer = COMPUTER_TOOL_NAMES.has(name);
           let tool;
           let commandAttempted=false;
-          if(await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:localIds,tools:request.tools,request,owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})})){workDecision=null;break;}
-          const activityEvent=activityBegin(activityContext,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
+          if(!parallelReads.has(call)&&await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:localIds,tools:request.tools,request,owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})})){workDecision=null;break;}
+          await parallelReads.start(call);
+          const activityEvent=parallelReads.event(call)||activityBegin(activityContext,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
           try {
             if(!request.tools?.some(definition=>definition.function.name===name))throw new Error('This tool is not enabled for the current permissions.');
             totalToolCalls++;
@@ -5438,7 +5473,7 @@ async function generate(req, res, session, regenerate) {
             } else if(isLocal){
               if(!selectedOriginals)throw Error('Select original files and enable Agent and Computer first.');
               if(['local_file_android','local_file_data_import'].includes(name)&&!request.tools.find(tool=>tool.function.name===name)?.function.parameters.properties.action.enum.includes(args.action||'inspect'))throw Error('This action is not enabled for the current task scope.');
-              const editor=await localEditController(),value=await editor.execute(call,{ids:localIds,readOnly:promptAuthoring||selectedRequest?.readOnly===true,run:runEnabled,signal:controller.signal,availableTools:request.tools.map(item=>item.function.name)});
+              const editor=await localEditController(),value=await parallelReads.run(call,()=>editor.execute(call,{ids:localIds,readOnly:promptAuthoring||selectedRequest?.readOnly===true,run:runEnabled,signal:controller.signal,availableTools:request.tools.map(item=>item.function.name)}));
               tool={name,value,sources:[]};assistant.actions.push(editor.action(name,args,value));streamEvent(res,{type:'agent_actions',actions:assistant.actions});
             } else if(CLOUDFLARE_TOOL_NAMES.has(name)){
               const value=await executeCloudflareTool(call,{signal:controller.signal,publishEnabled,runEnabled,workspace:computerWorkspaceSetting,objective:hostingContext});
@@ -5446,8 +5481,8 @@ async function generate(req, res, session, regenerate) {
             } else if (isSite||name==='codex_status') {
               if (!agentEnabled) throw new Error('Enable Agent mode first.');
               commandAttempted=BUILD_COMMANDS.has(name);
-              const value = projectArguments?.problem||await executeAgentTool({...call,function:{...call.function,arguments:args}}, {webEnabled,publishEnabled,runEnabled,signal:controller.signal,defaultProjectType:activeProjectType,objective:assistant.workflow?.objective||content,
-                onStatus: text => streamEvent(res,{type:'web_status',text})});
+              const value = await parallelReads.run(call,async()=>projectArguments?.problem||await executeAgentTool({...call,function:{...call.function,arguments:args}}, {webEnabled,publishEnabled,runEnabled,signal:controller.signal,defaultProjectType:activeProjectType,objective:assistant.workflow?.objective||content,
+                onStatus: text => streamEvent(res,{type:'web_status',text})}));
               if(projectArguments?.correction)value.argumentCorrection=projectArguments.correction;
               rememberSiteProject(verifiedToolProjects,name,value);
               tool={name,value,sources:[]};
@@ -5465,7 +5500,7 @@ async function generate(req, res, session, regenerate) {
             } else if (isComputer) {
               if(!computerEnabled)throw Error('Enable Computer permission first.');
               commandAttempted=name==='python_run';
-              const value=await executeComputerTool(call,{workspace:computerWorkspaceSetting,signal:controller.signal,sessionId:session.id,researchRequested,researchLocalOnly:cloudMode==='local'||localOnlyIntent(content),runEnabled,readOnly:promptAuthoring||selectedRequest?.readOnly===true,model,localFiles:localItems,knowledgeIndexRequested:!promptAuthoring&&knowledgeIndexIntent(selectedRequest?.objective||content),integrationProject:verifiedToolProjects.size===1?[...verifiedToolProjects][0]:null,onStatus:text=>streamEvent(res,{type:'web_status',text}),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(model)});
+              const value=await parallelReads.run(call,async()=>executeComputerTool(call,{workspace:computerWorkspaceSetting,signal:controller.signal,sessionId:session.id,researchRequested,researchLocalOnly:cloudMode==='local'||localOnlyIntent(content),runEnabled,readOnly:promptAuthoring||selectedRequest?.readOnly===true,model,localFiles:localItems,knowledgeIndexRequested:!promptAuthoring&&knowledgeIndexIntent(selectedRequest?.objective||content),integrationProject:verifiedToolProjects.size===1?[...verifiedToolProjects][0]:null,onStatus:text=>streamEvent(res,{type:'web_status',text}),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(model)}));
               rememberSiteProject(verifiedToolProjects,name,value);
               recordWorkflowTool(assistant.workflow,name,args,value);
               tool={name,value,sources:[]};
@@ -5487,7 +5522,7 @@ async function generate(req, res, session, regenerate) {
             } else {
               if (!webEnabled) throw new Error('Web access disabled.');
               assistant.webUsed=true;
-              tool = await executeWebTool(call, controller.signal);
+              tool = await parallelReads.run(call,()=>executeWebTool(call, controller.signal));
             }
           } catch (error) {
             if(commandAttempted)error.commandAttempted=true;
@@ -5497,19 +5532,19 @@ async function generate(req, res, session, regenerate) {
             if(isLocal){const editor=await localEditController();assistant.actions.push(editor.action(name,args,{success:false,error:String(error.message)}));streamEvent(res,{type:'agent_actions',actions:assistant.actions});}
             if(isSite||name==='codex_status'){const failedResult=error.commandResult;assistant.actions.push({tool:name,kind:BUILD_COMMANDS.has(name)?'command':'read',success:false,project:args.project||null,file:args.file||null,script:args.script||null,exitCode:failedResult?.exitCode??null,error:String(error.message).slice(0,1500),...commandLogFields(failedResult),...pythonBuildActionFields(failedResult),...(failedResult?.artifacts?.length?{artifacts:failedResult.artifacts,savedTo:failedResult.artifacts[0].path||failedResult.artifacts[0].savedTo}:{}),...(failedResult?.testReport?{testReport:failedResult.testReport}:{})});streamEvent(res,{type:'agent_actions',actions:assistant.actions});}
             if(isComputer){assistant.actions.push({tool:name,kind:name==='file_write'?'write':name==='python_run'?'command':LOCAL_PATH_TOOL_NAMES.has(name)?'read':'computer',success:false,file:args.file||args.path||null,error:String(error.message).slice(0,1500),...(name==='python_run'?pythonExecutionFields({...error.commandResult,success:false,error:error.message},args.code):{}),...computerActionFields(error.commandResult)});streamEvent(res,{type:'agent_actions',actions:assistant.actions});}
-            if (controller.signal.aborted) break;
+            if (controller.signal.aborted&&!parallelReads.has(call)) break;
             tool={name,value:{...(error.commandResult||{}),success:false,error:error.message || 'Tool failed.'},sources:[]};
             streamEvent(res,{type:'web_status',text:`Tool error: ${String(error.message).slice(0,110)}`});
           }
           if(RESEARCH_TOOL_NAMES.has(name))tool.value=researchOutcome(name,tool.value);
-          activityToolResult(activityContext,activityEvent,args,tool?.value);
+          if(!parallelReads.has(call))activityToolResult(activityContext,activityEvent,args,tool?.value);
           if(name==='research_read'||RESEARCH_EVIDENCE_NAMES.has(name)||name==='research_scrape'){assistant.actions.push(researchReadAction(args,tool.value,name));streamEvent(res,{type:'agent_actions',actions:assistant.actions});}
           for (const source of tool.sources) {
             if (assistant.sources.length >= 20) break;
             if (!assistant.sources.some(s=>s.url===source.url)) assistant.sources.push(source);
           }
           if (tool.sources.length) streamEvent(res,{type:'sources',sources:assistant.sources});
-          if(isLocal&&originalRecovery){
+          if(isLocal&&originalRecovery&&!controller.signal.aborted){
             const originalAction=assistant.actions.at(-1);
             tool.value=await recoverOriginalTool(originalRecovery,{name,args,value:tool.value,ids:localIds,tools:request.tools,signal:controller.signal,context:activityContext,record:async action=>{assistant.actions.push(action);streamEvent(res,{type:'agent_actions',actions:assistant.actions});}});
             if(tool.value.automaticRecovery&&originalAction?.tool===name){originalAction.automaticRecovery=tool.value.automaticRecovery;streamEvent(res,{type:'agent_actions',actions:assistant.actions});}
@@ -5520,8 +5555,8 @@ async function generate(req, res, session, regenerate) {
           if(observed?.reset){workDecision=null;if(assistant.workProgress?.status==='replanning')Object.assign(assistant.workProgress,{status:'resumed',message:'New local evidence or a successful file change was recorded after replanning.'});}else if(['recover','stalled'].includes(observed?.state))workDecision=observed;
           routing.consecutiveToolErrors=RESEARCH_TOOL_NAMES.has(name)&&['rate_limited','access_denied','needs_capture'].includes(tool.value?.status)?0:tool.value?.recoverable===true&&['needs_target','needs_snapshot','needs_context','needs_correction','needs_setup','needs_input','needs_build'].includes(tool.value?.status)?0:tool.value?.error||tool.value?.success===false?routing.consecutiveToolErrors+1:0;
         }
-        if(workDecision){await handleLocalWorkProgress(request,workDecision,{owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})});workTracker.recoveryApplied();}
-        if(agentEnabled&&routing.consecutiveToolErrors>=2){
+        if(workDecision&&!controller.signal.aborted){await handleLocalWorkProgress(request,workDecision,{owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})});workTracker.recoveryApplied();}
+        if(agentEnabled&&!controller.signal.aborted&&routing.consecutiveToolErrors>=2){
           const escalation=await automaticTeamRequest(session,content||goal?.objective,goal,body,{escalated:true,actions:assistant.actions,selectedRequest});
           if(escalation){await runChatTeam(session,assistant,escalation,{...body,model},controller.signal,res,stats,originalRecovery);completed=!controller.signal.aborted;break;}
         }
@@ -5608,7 +5643,7 @@ TEAM_SOURCE_FILES.push('tools/codex-usage-client.mjs','tools/codex-usage-policy.
 TEAM_SOURCE_FILES.push('tools/research-documents.mjs');
 TEAM_SOURCE_FILES.push('tools/research-evidence.mjs','tools/research-request-gate.mjs');
 TEAM_SOURCE_FILES.push('tools/local-work-progress.mjs','tools/local-path-navigation.mjs');
-TEAM_SOURCE_FILES.push('tools/json-snapshot-store.mjs');
+TEAM_SOURCE_FILES.push('tools/json-snapshot-store.mjs','tools/parallel-tool-reads.mjs');
 TEAM_SOURCE_FILES.push('tools/local-file-drop.mjs');
 TEAM_SOURCE_FILES.push('tools/native-picker.mjs');
 TEAM_SOURCE_FILES.push('tools/local-file-inspector.mjs','tools/local-archive-inventory.py');
@@ -5958,7 +5993,7 @@ function localTeamPrompt(task,role,stageNotes){
     reviewer:task.readOnly?'Inspect actual originals and report specific defects without edits.':'Review actual source and prior observations. Verify suspected defects independently; use task-authorized tools to fix a confirmed issue when needed and verify your change.',
     improver:task.readOnly?'Refine findings and proposed checks without changing originals.':'Fix the highest priority review issues directly in the originals and report actual saved paths and remaining unverified behavior.'
   }[role.id]||role.purpose;
-  const system=[RESPONSE_STYLE,WEB_EVIDENCE_RULE,FILE_READ_GUIDANCE,PYTHON_PIPELINE_GUIDANCE,
+  const system=[RESPONSE_STYLE,WEB_EVIDENCE_RULE,FILE_READ_GUIDANCE,PARALLEL_TOOL_GUIDANCE,PYTHON_PIPELINE_GUIDANCE,
     'You are one role in Vanta Agent Teams. This task works on the user-selected original files and folders in place. No projects/ copy, import, starter, manifest or replacement workspace is created.',
     'Every role has the same task-authorized tool set. Role names define focus, not tool permissions. Use tools only when needed, inspect current state, and do not repeat completed actions. Complete practical work and report actual actions, saved paths and evidence; syntax/hash checks alone do not verify application behavior.',
     localSelectedInstructions(task.localFiles),
@@ -5994,7 +6029,7 @@ function teamPrompt(task, role, stageNotes) {
   const hasEditTools=exposedTools.some(name=>['site_write','site_patch','file_write'].includes(name));
   const prefix = [
     RESPONSE_STYLE,
-    FILE_READ_GUIDANCE,
+    FILE_READ_GUIDANCE,PARALLEL_TOOL_GUIDANCE,
     ...(pythonPipelineDefinitions.length?[PYTHON_PIPELINE_GUIDANCE]:[]),
     WEB_EVIDENCE_RULE,
     ...(hasEditTools?[TEST_REPAIR_GUIDANCE,PATCH_GUIDANCE,STARTUP_GUARD_GUIDANCE,DESKTOP_VERIFY_GUIDANCE]:[]),
@@ -6314,15 +6349,17 @@ async function agentRole(task, role, stageNotes) {
     step.stats=accumulateStats(step.stats||{inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,tokensPerSecond:0,totalSeconds:0},turn.stats);
     if (!turn.toolCalls.length || round === limit) { output += turn.content || ''; break; }
     messages.push({ role: 'assistant', content: turn.content, thinking:turn.thinking, tool_calls: turn.toolCalls });
+    const parallelReads=await parallelToolReads(turn.toolCalls,{tools,signal,context:{owner:task,role:role.id,signal,publish:()=>{}},originalRecovery,ids:task.localFiles?.map(item=>item.id),assignedProject:task.type==='local-edit'?null:task.project,computer:task.computer,workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):task.project?path.join(projectsDir,task.project):null):null,web:task.web});
     let workDecision=null,roleHandoff=null;
     for (const call of turn.toolCalls) {
-      if (signal.aborted) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });
+      if (signal.aborted&&!parallelReads.has(call)) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });
       const name = String(call?.function?.name || 'unknown');
       let args = parseToolArguments(call?.function?.arguments);
       let result;
       const context={owner:task,role:role.id,signal,publish:()=>{}};
-      if(await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:task.localFiles?.map(item=>item.id),tools,request,owner:task,context,signal,publish:progress=>teamEvent(task,progress.message,role.id)})){workDecision=null;break;}
-      const activityEvent=activityBegin(context,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
+      if(!parallelReads.has(call)&&await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:task.localFiles?.map(item=>item.id),tools,request,owner:task,context,signal,publish:progress=>teamEvent(task,progress.message,role.id)})){workDecision=null;break;}
+      await parallelReads.start(call);
+      const activityEvent=parallelReads.event(call)||activityBegin(context,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
       try {
         if (!tools.some(item => item.function.name === name)) {
           roleHandoff=await localRoleEditHandoff(task,role,name,args,signal);
@@ -6336,7 +6373,7 @@ async function agentRole(task, role, stageNotes) {
         if(PYTHON_PIPELINE_NAMES.has(name))result=await executePythonPipeline(name,args,{task,runEnabled:task.run,readOnly:task.readOnly,executionOnly:task.readOnly&&task.executionRequested,signal,onStatus:text=>teamEvent(task,text,role.id)});
         else if(task.type==='local-edit'&&localEditDefinitions.some(item=>item.function.name===name)){
           if(['local_file_android','local_file_data_import'].includes(name)&&!tools.find(tool=>tool.function.name===name)?.function.parameters.properties.action.enum.includes(args.action||'inspect'))throw Error('This action is not enabled for this role and task scope.');
-          result=await (await localEditController()).execute(call,{ids:task.localFiles.map(item=>item.id),readOnly:task.readOnly,run:task.run,signal,availableTools:tools.map(item=>item.function.name)});
+          result=await parallelReads.run(call,async()=>(await localEditController()).execute(call,{ids:task.localFiles.map(item=>item.id),readOnly:task.readOnly,run:task.run,signal,availableTools:tools.map(item=>item.function.name)}));
         }
         else if(projectArguments?.problem)result=projectArguments.problem;
         else if(name==='codex_status')result=await codexContinuationStatus();
@@ -6344,8 +6381,8 @@ async function agentRole(task, role, stageNotes) {
           if (name !== 'site_list' && args.project !== task.project) throw new Error('Only the assigned project is accessible in team mode.');
           if (task.type === 'self-improve' && ['site_write','site_patch'].includes(name) && !TEAM_SOURCE_FILES.includes(args.file))
             throw new Error('Self-improvement edits may only touch the allowlisted Vanta source files.');
-          result = await executeAgentTool({...call,function:{...call.function,arguments:args}}, { webEnabled: task.web, publishEnabled: task.publish===true, runEnabled: task.run,
-            signal, teamTaskId:task.id,onStatus: () => {} });
+          result = await parallelReads.run(call,()=>executeAgentTool({...call,function:{...call.function,arguments:args}}, { webEnabled: task.web, publishEnabled: task.publish===true, runEnabled: task.run,
+            signal, teamTaskId:task.id,onStatus: () => {} }));
         } else if(CLOUDFLARE_TOOL_NAMES.has(name)){
           if(task.type==='local-edit'){
             if(args.project)throw Error('Selected-original deployment uses the selected folder, not a projects/ alias. Omit project.');
@@ -6353,7 +6390,7 @@ async function agentRole(task, role, stageNotes) {
           }else if(args.project&&args.project!==task.project)throw Error('Only the assigned local project may be deployed by this team.');
           result=await executeCloudflareTool(call,{signal,publishEnabled:task.publish===true&&!task.readOnly,runEnabled:task.run,workspace:task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project),objective:task.objective});
         } else if(COMPUTER_TOOL_NAMES.has(name)||name==='captcha_research') {
-          result=await executeComputerTool(call,{workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project)):null,signal,sessionId:'team:'+task.id,nocaSessionId:task.sourceChat?.sessionId||'team:'+task.id,teamTaskId:task.id,teamProject:task.type==='project'?task.project:null,researchRequested:task.web&&captchaResearchIntent(task.objective),researchLocalOnly:task.cloudMode==='local'||localOnlyIntent(task.objective),runEnabled:task.run,readOnly:task.readOnly,model:task.model,localFiles:task.localFiles||[],knowledgeIndexRequested:knowledgeIndexIntent(task.objective),onStatus:text=>teamEvent(task,text,role.id),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(task.model)});
+          result=await parallelReads.run(call,async()=>executeComputerTool(call,{workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project)):null,signal,sessionId:'team:'+task.id,nocaSessionId:task.sourceChat?.sessionId||'team:'+task.id,teamTaskId:task.id,teamProject:task.type==='project'?task.project:null,researchRequested:task.web&&captchaResearchIntent(task.objective),researchLocalOnly:task.cloudMode==='local'||localOnlyIntent(task.objective),runEnabled:task.run,readOnly:task.readOnly,model:task.model,localFiles:task.localFiles||[],knowledgeIndexRequested:knowledgeIndexIntent(task.objective),onStatus:text=>teamEvent(task,text,role.id),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(task.model)}));
           await teamEvent(task,`${name}: ${result.message||result.status||'completed'}`,role.id);
         } else if(RESEARCH_TOOL_NAMES.has(name)||name==='vision_audit') {
           if(args.project !== task.project) throw Error('Research and visual tools are project-scoped.');
@@ -6362,7 +6399,7 @@ async function agentRole(task, role, stageNotes) {
           if(name==='vision_audit'){const allowed=devServers.get(task.project)?.url || siteServers.get(task.project)?.url;if(!allowed || new URL(args.url).origin!==new URL(allowed).origin)throw Error('Vision Agent may only inspect its assigned project preview.');}
           result=await executeResearchVisionTool(call,signal);
         } else if (task.web && ['search_web','read_web_page'].includes(name) ) {
-          const tool = await executeWebTool(call, signal); result = tool.value;
+          const tool = await parallelReads.run(call,()=>executeWebTool(call, signal)); result = tool.value;
           task.webUsed=true;for(const source of tool.sources||[])if(task.sources.length<20&&!task.sources.some(item=>item.url===source.url))task.sources.push(source);
         } else throw new Error('Tool not authorized for this role.');
         if(projectArguments?.correction)result.argumentCorrection=projectArguments.correction;
@@ -6373,7 +6410,7 @@ async function agentRole(task, role, stageNotes) {
         await teamEvent(task, `${name} error: ${result.error}`, role.id);
       }
       if(RESEARCH_TOOL_NAMES.has(name))result=researchOutcome(name,result);
-      activityToolResult(context,activityEvent,args,result);
+      if(!parallelReads.has(call))activityToolResult(context,activityEvent,args,result);
       step.calls=toolCalls;
       if(PYTHON_PIPELINE_NAMES.has(name)){task.actions??=[];task.actions.push({...pythonPipelineAction(name,args,result),agentRole:role.id});}
       else if(name==='research_read'||RESEARCH_EVIDENCE_NAMES.has(name)||name==='research_scrape'){task.actions??=[];task.actions.push({...researchReadAction(args,result,name),agentRole:role.id});}
@@ -6385,7 +6422,7 @@ async function agentRole(task, role, stageNotes) {
         task.actions??=[];task.actions.push(action);
       }
       if(['coding_agent_start','coding_agent_status','coding_agent_resume'].includes(name))await captureCodingJobEvidence(task,result,{ownerId:task.sourceChat?.sessionId||'team:'+task.id,localFiles:task.localFiles||[],project:task.project,role:role.id});
-      if(originalRecovery&&localEditDefinitions.some(item=>item.function.name===name)){
+      if(originalRecovery&&!signal.aborted&&localEditDefinitions.some(item=>item.function.name===name)){
         const originalAction=task.actions?.at(-1);
         result=await recoverOriginalTool(originalRecovery,{name,args,value:result,ids:task.localFiles.map(item=>item.id),tools,signal,context,record:async action=>{task.actions??=[];task.actions.push({...action,agentRole:role.id});await teamEvent(task,'Read-only recovery: '+action.tool,role.id);}});
         if(result.automaticRecovery&&originalAction?.tool===name)originalAction.automaticRecovery=result.automaticRecovery;
@@ -6409,7 +6446,7 @@ async function agentRole(task, role, stageNotes) {
       routing.consecutiveToolErrors=RESEARCH_TOOL_NAMES.has(name)&&['rate_limited','access_denied','needs_capture'].includes(result?.status)?0:result?.recoverable===true&&['needs_target','needs_snapshot','needs_context','needs_correction','needs_setup','needs_input','needs_build'].includes(result?.status)?0:result?.error||result?.success===false?routing.consecutiveToolErrors+1:0;
     }
     if(roleHandoff)break;
-    if(workDecision){await handleLocalWorkProgress(request,workDecision,{owner:task,context:{owner:task,role:role.id,signal,publish:()=>{}},signal,publish:progress=>teamEvent(task,progress.message,role.id)});step.workProgress=task.workProgress;workTracker.recoveryApplied();}
+    if(workDecision&&!signal.aborted){await handleLocalWorkProgress(request,workDecision,{owner:task,context:{owner:task,role:role.id,signal,publish:()=>{}},signal,publish:progress=>teamEvent(task,progress.message,role.id)});step.workProgress=task.workProgress;workTracker.recoveryApplied();}
   }
   step.output = output.trim() || '(No written summary from the model.)';
   step.calls = toolCalls;

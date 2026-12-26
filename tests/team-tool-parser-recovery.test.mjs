@@ -21,11 +21,30 @@ const eventsFrom=text=>text.trim().split('\n').filter(Boolean).map(JSON.parse);
 
 // These tests execute only throwaway project files and loopback model fixtures.
 // A generated tool call is not a completed action until the normal executor runs it.
-async function fixture(t,respond){
+async function fixture(t,respond,{parallelGate=false,captureActivity=false}={}){
   const root=await mkdtemp(path.join(tmpdir(),'vanta-tool-parser-'));
   for(const file of ['server.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(sourceRoot,file),path.join(root,file));
   for(const dir of ['public','tools'])await cp(path.join(sourceRoot,dir),path.join(root,dir),{recursive:true});
-  const calls=[],cloudCalls=[];
+  if(parallelGate){
+    const file=path.join(root,'server.mjs'),text=await readFile(file,'utf8'),needle='async function siteRead(project, file, options={}) {';
+    assert.equal(text.split(needle).length,2);
+    // An actual executor rendezvous: sequential dispatch fails instead of merely
+    // appearing concurrent because two activity rows have similar timestamps.
+    const gate=`const fixtureReadGates=new Map();
+async function fixtureReadGate(file){
+ const match=file.match(/^parallel-(.+)-(a|b)\\.txt$/);if(!match)return;
+ let gate=fixtureReadGates.get(match[1]);if(!gate){gate={count:0};gate.promise=new Promise((resolve,reject)=>{gate.resolve=resolve;gate.timer=setTimeout(()=>reject(Error('Independent reads did not overlap')),5000);});fixtureReadGates.set(match[1],gate);}
+ if(++gate.count===2){clearTimeout(gate.timer);gate.resolve();}await gate.promise;
+ if(match[1]==='cancel'){let released=false;for(let i=0;i<250;i++){if(await stat(path.join(dataDir,'parallel-test-release')).then(()=>true,()=>false)){released=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}if(!released)throw Error('Fixture read was not released');}else if(match[2]==='a')await new Promise(resolve=>setTimeout(resolve,25));
+}
+`;
+    const webNeedle='async function executeWebTool(call, signal) {';assert.equal(text.split(webNeedle).length,2);
+    const webFixture=`
+ const fixtureArgs=parseToolArguments(call.function.arguments);if(call.function.name==='read_web_page'&&String(fixtureArgs.url).startsWith('https://parallel.example/')){const parts=new URL(fixtureArgs.url).pathname.split('/').filter(Boolean);await fixtureReadGate('parallel-'+parts[0]+'-'+parts[1]+'.txt');signal.throwIfAborted();return {name:'read_web_page',value:{title:'Fixture page',url:fixtureArgs.url,text:'Actual fixture web receipt'},sources:[{title:'Fixture page',url:fixtureArgs.url}]};}
+`;
+    await writeFile(file,gate+text.replace(needle,needle+'\n  await fixtureReadGate(file);').replace(webNeedle,webNeedle+webFixture));
+  }
+  const calls=[],cloudCalls=[],wireEvents=[];
   const model=http.createServer(async(req,res)=>{
     res.setHeader('content-type','application/json');
     if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:MODEL,capabilities:['completion','thinking','tools']}]}));
@@ -64,7 +83,7 @@ async function fixture(t,respond){
     assert.equal((await lstat(absolute)).isSymbolicLink(),false);
     await rm(absolute,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   });
-  async function api(route,method='GET',body){const r=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
+  async function api(route,method='GET',body){const r=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});let text='';if(captureActivity&&route.endsWith('/messages')){let pending='';const decoder=new TextDecoder();for await(const chunk of r.body){const part=decoder.decode(chunk,{stream:true});text+=part;pending+=part;const lines=pending.split('\n');pending=lines.pop();for(const line of lines)if(line.trim())wireEvents.push(JSON.parse(line));}}else text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
   await until(async()=>{if(child.exitCode!==null)throw Error(logs);try{return (await api('/api/teams')).status===200;}catch{return false;}},'Fixture failed to start: '+logs);
   async function create(){const r=await api('/api/sessions','POST',{model:MODEL});assert.equal(r.status,201,r.text);return r.data.session.id;}
   async function message(id,options={}){
@@ -75,7 +94,7 @@ async function fixture(t,respond){
     assert.equal(saved.id,done.message.id);assert.equal(saved.content,done.message.content);
     return {saved,done,events,response:r};
   }
-  return {root,base,calls,cloudCalls,api,create,message,chat:async options=>message(await create(),options)};
+  return {root,base,calls,cloudCalls,wireEvents,api,create,message,chat:async options=>message(await create(),options)};
 }
 
 function assertRecovered(result,originalError=PARSE_ERROR){
@@ -124,6 +143,57 @@ test('all six project roles can perform actual scoped edits with identical task 
  assert.deepEqual(task.actions.filter(action=>action.tool==='site_write'&&action.success).map(action=>action.agentRole),['orchestrator','researcher','coder','tester','reviewer','improver']);
  for(const role of ROLES)assert.equal(await readFile(path.join(f.root,'projects/shared-tools',role.toLowerCase().replaceAll(' ','-')+'.txt'),'utf8'),'Verified '+role+' source contribution.');
  assert.equal(f.cloudCalls.length,0);
+});
+
+for(const team of [false,true])test((team?'all six roles':'direct chat')+' overlaps actual independent reads and preserves write/read barriers and receipt order',async t=>{
+ const f=await fixture(t,({role,body,finish})=>{
+  const prefix=role.toLowerCase().replaceAll(' ','-'),results=body.messages.filter(message=>message.role==='tool');
+  if(!results.length)return finish('',[
+   {id:'read-a',function:{name:'site_read',arguments:{project:'parallel-tools',file:'parallel-'+prefix+'-a.txt'}}},
+   {id:'read-b',function:{name:'site_read',arguments:{project:'parallel-tools',file:'parallel-'+prefix+'-b.txt'}}},
+   {id:'write-state',function:{name:'site_write',arguments:{project:'parallel-tools',file:'state.txt',content:role+' verified change'}}},
+   {id:'read-state',function:{name:'site_read',arguments:{project:'parallel-tools',file:'state.txt'}}}
+  ]);
+  assert.deepEqual(results.map(result=>result.tool_call_id),['read-a','read-b','write-state','read-state']);
+  assert.match(results[0].content,/Actual A/);assert.match(results[1].content,/Actual B/);assert.ok(results[3].content.includes(role+' verified change'));
+  finish(role+': verified actual reads and saved change.');
+ },{parallelGate:true});
+ const project=path.join(f.root,'projects/parallel-tools');await mkdir(project,{recursive:true});await writeFile(path.join(project,'index.html'),'<title>Fixture</title><h1>Existing project</h1>');
+ for(const role of team?ROLES:['Direct']){const prefix=role.toLowerCase().replaceAll(' ','-');for(const suffix of ['a','b'])await writeFile(path.join(project,'parallel-'+prefix+'-'+suffix+'.txt'),'Actual '+suffix.toUpperCase());}
+ const result=await f.chat({content:'Implement the required changes in existing project parallel-tools'+(team?' using six agents.':'.'),systemInstructions:team?'Use six agents.':'Use a single agent for this request.'});
+ const owner=team?(await f.api('/api/teams/'+result.saved.team.id)).data.task:result.saved;
+ assert.ok(owner.actions.every(action=>action.success),JSON.stringify(owner.actions));assert.equal(owner.actions.filter(action=>action.tool==='site_write').length,team?6:1);
+ for(const role of team?['orchestrator','researcher','coder','tester','reviewer','improver']:[null]){
+  const events=owner.activity.events.filter(event=>event.parallel&&(!role||event.role===role));assert.equal(events.length,2);assert.equal(events[0].parallel.batchId,events[1].parallel.batchId);assert.equal(events[0].parallel.size,2);assert.ok(events.every(event=>event.status==='completed'));
+  assert.ok(Date.parse(events[1].endedAt)<Date.parse(events[0].endedAt),'Faster second read finishes first while protocol results stay ordered');
+ }
+ assert.equal(f.cloudCalls.length,0);
+});
+
+test('different read tools overlap while preserving web source citations',async t=>{
+ const f=await fixture(t,({body,finish})=>{if(!body.messages.some(message=>message.role==='tool'))return finish('',[{id:'source',function:{name:'site_read',arguments:{project:'parallel-mixed',file:'parallel-mixed-a.txt'}}},{id:'web',function:{name:'read_web_page',arguments:{url:'https://parallel.example/mixed/b'}}}]);finish('Inspected the actual fixture source and page.');},{parallelGate:true});
+ const project=path.join(f.root,'projects/parallel-mixed');await mkdir(project,{recursive:true});await writeFile(path.join(project,'parallel-mixed-a.txt'),'Actual A');
+ const result=await f.chat({web:true});assert.equal(result.saved.actions[0].success,true);assert.ok(result.saved.sources.some(source=>source.url==='https://parallel.example/mixed/b'));assert.equal(result.saved.activity.events.filter(event=>event.parallel&&event.status==='completed').length,2);
+});
+
+test('analysis-only teams can overlap enabled web tools without inventing a project workspace',async t=>{
+ const f=await fixture(t,({role,body,finish})=>{if(!body.messages.some(message=>message.role==='tool'))return finish('',['a','b'].map(suffix=>({id:suffix,function:{name:'read_web_page',arguments:{url:'https://parallel.example/'+role.toLowerCase().replaceAll(' ','-')+'/'+suffix}}})));finish(role+': analyzed the returned fixture pages.');},{parallelGate:true});
+ const result=await f.chat({content:'Use six agents for analysis only. Compare the documented approaches without creating or changing any files.',systemInstructions:'Use six agents for analysis.',web:true});
+ const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.type,'analysis');assert.equal(task.status,'completed',JSON.stringify(task.events));assert.equal(task.activity.events.filter(event=>event.parallel&&event.status==='completed').length,12);assert.equal(task.sources.length,12);
+});
+
+test('a parallel read failure retains the successful sibling and its real failure receipt',async t=>{
+ const f=await fixture(t,({body,finish})=>{if(!body.messages.some(message=>message.role==='tool'))return finish('',['a','b'].map(suffix=>({id:suffix,function:{name:'site_read',arguments:{project:'parallel-errors',file:'parallel-error-'+suffix+'.txt'}}})));finish('The second read failed; only the first file was read.');},{parallelGate:true});
+ const project=path.join(f.root,'projects/parallel-errors');await mkdir(project,{recursive:true});await writeFile(path.join(project,'parallel-error-a.txt'),'Actual A');
+ const result=await f.chat();assert.equal(result.saved.actions.length,2);assert.equal(result.saved.actions[0].success,true);assert.equal(result.saved.actions[1].success,false);assert.match(result.saved.actions[1].error,/not exist|not found/i);assert.equal(result.saved.activity.events.filter(event=>event.parallel&&event.status==='failed').length,1);
+});
+
+test('Stop drains concurrent read receipts and never executes the later write',async t=>{
+ const f=await fixture(t,({finish})=>finish('',[...['a','b'].map(suffix=>({id:suffix,function:{name:'site_read',arguments:{project:'parallel-stop',file:'parallel-cancel-'+suffix+'.txt'}}})),{id:'never-write',function:{name:'site_write',arguments:{project:'parallel-stop',file:'never.txt',content:'must not run'}}}]),{parallelGate:true,captureActivity:true});
+ const project=path.join(f.root,'projects/parallel-stop');await mkdir(project,{recursive:true});for(const suffix of ['a','b'])await writeFile(path.join(project,'parallel-cancel-'+suffix+'.txt'),'Actual '+suffix);
+ const id=await f.create(),pending=f.message(id);await until(()=>f.wireEvents.some(part=>part.type==='activity'&&part.activity.events.filter(event=>event.parallel&&event.status==='started').length===2),'Parallel reads never started');
+ assert.equal((await f.api('/api/sessions/'+id+'/stop','POST',{})).data.stopped,true);await writeFile(path.join(f.root,'data/parallel-test-release'),'release owned fixture reads');const result=await pending;
+ assert.equal(result.saved.responseState,'stopped');assert.equal(result.saved.actions.length,2);assert.ok(result.saved.actions.every(action=>action.tool==='site_read'&&action.success));assert.equal(f.calls.length,1);await assert.rejects(readFile(path.join(project,'never.txt')),{code:'ENOENT'});
 });
 
 test('enabled execution, web, desktop and hosting capabilities are available to every role from its first request',async t=>{
