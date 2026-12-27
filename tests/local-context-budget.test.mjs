@@ -6,7 +6,8 @@ import vm from 'node:vm';
 import {compactLocalWorkMessages} from '../tools/local-work-progress.mjs';
 import {createLocalToolRecovery} from '../tools/local-tool-recovery.mjs';
 
-const source=await readFile(new URL('../server.mjs',import.meta.url),'utf8');
+// Source checkouts may use CRLF on Windows; fixture boundaries use LF.
+const source=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/\r\n/g,'\n');
 function section(start,end){const from=source.indexOf(start),to=source.indexOf(end,from);assert.ok(from>=0&&to>from,start);return source.slice(from,to);}
 function fixture({speculative=false,respond,checkpointError,metadata={contextLimit:262144,metadataStatus:'known'}}={}){
   const observed={requests:[],snapshots:[],checkpoints:[],events:[],released:0,speculativeCalls:0};

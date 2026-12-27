@@ -204,6 +204,18 @@ test('failed Computer Python execution cannot be cleared by another snippet and 
   const fixed=await chat('python-fixed');assert.equal(fixed.status,'completed',JSON.stringify(fixed.validation));assert.deepEqual(fixed.pendingToolActions,[]);assert.equal(fixed.actions[0].success,false);assert.equal(fixed.actions[2].success,true);assert.equal(fixed.actions[0].codeSha256,fixed.actions[2].codeSha256);
 });
 
+test('an outer Python success with a failed child blocks six-role completion',pythonOptions,async t=>{
+  const f=await fixture(t);await f.project('child-failure',{'main.py':'pass\n'});
+  const source='import subprocess, sys\nsubprocess.run([sys.executable,"-c","raise SystemExit(7)"])\nprint("VALIDATED")\n';
+  f.setPlan((role,results)=>role!=='Coding agent'||results.length?[]:[call('python_run',{code:source})]);
+  const session=(await f.api('/api/sessions',{model:'qwen3:14b'})).data.session;
+  const response=await f.api('/api/sessions/'+session.id+'/messages',{content:'Build and improve the existing Python project child-failure and run its check.',model:'qwen3:14b',agent:true,computer:true,run:true,web:false,cloudMode:'local'});
+  const done=response.text.trim().split('\n').map(JSON.parse).findLast(event=>event.type==='done');assert.ok(done?.message.team?.id);
+  const task=(await f.api('/api/teams/'+done.message.team.id)).data.task;
+  assert.equal(task.status,'needs_fixes');assert.equal(task.validation.passed,false);
+  const action=task.actions.find(a=>a.tool==='python_run');assert.equal(action.success,false);assert.equal(action.exitCode,0);assert.equal(action.childProcesses[0].exitCode,7);assert.equal(action.code,'PYTHON_SUBPROCESS_FAILED');assert.ok(task.pendingToolActions.some(a=>a.tool==='python_run'));
+});
+
 test('a managed application that crashes after the initial running probe blocks final team completion',pythonOptions,async t=>{
   const f=await fixture(t);await f.project('late-crash',{'main.py':'import time\ntime.sleep(2.7)\nraise RuntimeError("controlled late crash")\n'});
   f.setPlan(async(role,results)=>{if(role==='Testing agent')await wait(1600);return role==='Coding agent'&&!results.length?[call('site_task',{project:'late-crash',script:'start'})]:[];});

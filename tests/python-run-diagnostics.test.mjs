@@ -16,7 +16,8 @@ const normalized=text=>String(text||'').replaceAll('\r\n','\n');
 async function port(){const socket=net.createServer();await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));const value=socket.address().port;await new Promise(resolve=>socket.close(resolve));return value;}
 async function fixture(t){
  const root=await mkdtemp(path.join(tmpdir(),'vanta-python-diagnostics-'));
- for(const file of ['server.mjs','package.json','public','tools','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(source,file),path.join(root,file),{recursive:true});
+ const executable=process.env.VANTA_TEST_EXE;
+ if(!executable)for(const file of ['server.mjs','package.json','public','tools','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(source,file),path.join(root,file),{recursive:true});
  let code='',inferences=0;
  const model=http.createServer(async(req,res)=>{
   res.setHeader('content-type','application/json');
@@ -31,14 +32,20 @@ async function fixture(t){
  await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve));const base='http://127.0.0.1:'+await port();
  const env={...process.env,VANTA_HOME:root,VANTA_SOURCE_ROOT:root,VANTA_PUBLIC_ROOT:path.join(root,'public'),VANTA_NODE_BINARY:process.execPath,PORT:new URL(base).port,OPEN_BROWSER:'0',OLLAMA_BASE:'http://127.0.0.1:'+model.address().port,OPENAI_API_KEY:''};
  for(const key of ['VANTA_RUNNING_EXE','VANTA_BUILD_ID','VANTA_RUNTIME_ROOT','VANTA_OPENAI_TEST_BASE','VANTA_BROWSER_WORKER','VANTA_DESKTOP_WORKER'])delete env[key];
- const child=spawn(process.execPath,[path.join(root,'server.mjs')],{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});let logs='';child.stdout.on('data',chunk=>logs+=chunk);child.stderr.on('data',chunk=>logs+=chunk);
+ if(executable)for(const key of ['VANTA_SOURCE_ROOT','VANTA_PUBLIC_ROOT','VANTA_NODE_BINARY'])delete env[key];
+ const child=spawn(executable||process.execPath,executable?[]:[path.join(root,'server.mjs')],{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});let logs='';child.stdout.on('data',chunk=>logs+=chunk);child.stderr.on('data',chunk=>logs+=chunk);
  t.after(async()=>{
-  if(child.exitCode===null){child.kill('SIGTERM');await Promise.race([new Promise(resolve=>child.once('exit',resolve)),wait(3000)]);}
+  if(child.exitCode===null){
+   if(executable){const instance=JSON.parse(await readFile(path.join(root,'.vanta-runtime/instance.json'),'utf8'));const response=await fetch(base+'/api/instance/shutdown',{method:'POST',headers:{authorization:'Bearer '+instance.controlToken,'content-type':'application/json'},body:'{}'});assert.equal(response.status,200);}
+   else child.kill('SIGTERM');
+   await Promise.race([new Promise(resolve=>child.once('exit',resolve)),wait(5000)]);assert.ok(child.exitCode!==null||child.signalCode!==null,'Owned fixture process must exit before cleanup');
+  }
   model.closeAllConnections();await new Promise(resolve=>model.close(resolve));
   assert.equal(path.dirname(path.resolve(root)).toLowerCase(),path.resolve(tmpdir()).toLowerCase());assert.ok(path.basename(root).startsWith('vanta-python-diagnostics-'));assert.equal((await lstat(root)).isSymbolicLink(),false);await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
  });
  async function api(route,body){const r=await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
- let ready=false;for(let attempt=0;attempt<100;attempt++){if(child.exitCode!==null)throw Error(logs);try{if((await api('/api/teams')).status===200){ready=true;break;}}catch{}await wait(50);}assert.ok(ready,logs);
+ let ready=false;const deadline=Date.now()+(executable?120000:10000);while(Date.now()<deadline){if(child.exitCode!==null)throw Error(logs);try{if((await api('/api/teams')).status===200){ready=true;break;}}catch{}await wait(50);}assert.ok(ready,logs);
+ if(process.env.VANTA_TEST_BUILD_ID)assert.equal((await api('/api/instance')).data.buildId,process.env.VANTA_TEST_BUILD_ID);
  async function run(sourceCode){
   code=sourceCode;inferences=0;const created=await api('/api/sessions',{model:'qwen3:14b'});assert.equal(created.status,201,created.text);const id=created.data.session.id;
   const response=await api('/api/sessions/'+id+'/messages',{content:'Inspect this isolated Python process result.',model:'qwen3:14b',agent:true,computer:true,web:false,run:false,publish:false,cloudMode:'local',systemInstructions:'Use a single agent for this request.'});assert.equal(response.status,200,response.text);
@@ -55,7 +62,7 @@ test('a real Python assertion preserves traceback, source identity and failure a
  const {action,inferences}=await f.run(code);
  assert.equal(action.success,false);assert.equal(action.exitCode,1);assert.match(action.stderr,/Traceback/);assert.match(action.stderr,/AssertionError: fixture modal title was not ready/);
  assert.match(action.error,/fixture modal title was not ready/);assert.match(action.diagnostics,/AssertionError/);
- assert.equal(action.codeSha256,sha(code));assert.ok(action.workspaceIntent);assert.equal(typeof action.workspace,'string');assert.match(action.command,/-I -X utf8 -u -$/);assert.equal(action.outputTruncated,false);assert.equal(inferences,2);
+ assert.equal(action.codeSha256,sha(code));assert.ok(action.workspaceIntent);assert.equal(typeof action.workspace,'string');assert.match(action.command,/-I -X utf8 -u .*python-run-worker\.py/);assert.equal(action.outputTruncated,false);assert.equal(inferences,2);
 });
 
 test('a Python process that reports its failure only on stdout retains that explanation',async t=>{
@@ -82,4 +89,37 @@ test('a failed Python process is executed once and its side effect is not replay
  const f=await fixture(t);const code='from pathlib import Path\nwith Path("python-execution-count.txt").open("a", encoding="utf-8") as out:\n out.write("ran\\n")\nassert False, "failure after recorded side effect"\n';
  const {action,saved,inferences}=await f.run(code);
  assert.equal(action.success,false);assert.equal(saved.actions.filter(item=>item.tool==='python_run').length,1);assert.equal(inferences,2);assert.equal(normalized(await readFile(path.join(f.root,'projects/python-execution-count.txt'),'utf8')),'ran\n');assert.match(action.error,/failure after recorded side effect/);
+});
+
+test('observed subprocess failure cannot be hidden by exit zero or printed validation',async t=>{
+ const f=await fixture(t),code='import subprocess, sys\nfrom pathlib import Path\nwith Path("child-counter.txt").open("a") as out: out.write("once\\n")\nr = subprocess.run([sys.executable,"-c","raise SystemExit(7)"], capture_output=True)\nprint("=== VALIDATED ===")\n';
+ const {action,inferences}=await f.run(code);
+ assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.status,'failed');assert.equal(action.code,'PYTHON_SUBPROCESS_FAILED');assert.equal(action.childFailureCount,1);assert.equal(action.childProcesses[0].exitCode,7);assert.equal(action.processReceiptComplete,true);assert.equal(action.taskVerified,false);assert.match(action.stdout,/VALIDATED/);assert.match(action.error,/exited with code 0.*child command/s);assert.equal(inferences,2);
+ assert.equal(normalized(await readFile(path.join(f.root,'projects/child-counter.txt'),'utf8')),'once\n');
+ const receipt=JSON.parse(await readFile(path.join(f.root,action.processReceipt),'utf8'));assert.equal(receipt.processes[0].exitCode,7);
+});
+
+test('communicate and caught check errors retain actual child exits without changing script behavior',async t=>{
+ const f=await fixture(t),code='import subprocess, sys\np = subprocess.Popen([sys.executable,"-c","raise SystemExit(9)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)\np.communicate()\ntry:\n subprocess.run([sys.executable,"-c","raise SystemExit(2)"],check=True)\nexcept subprocess.CalledProcessError:\n print("caught as originally written")\n';
+ const {action}=await f.run(code);assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.childFailureCount,2);assert.deepEqual(action.childProcesses.map(p=>p.exitCode),[9,2]);assert.match(action.stdout,/caught as originally written/);
+});
+
+test('caught child spawn failure remains visible even when the wrapper succeeds',async t=>{
+ const f=await fixture(t),{action}=await f.run('import subprocess\ntry:\n subprocess.run(["vanta-nonexistent-command-fixture"])\nexcept OSError:\n print("wrapper continued")\n');
+ assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.childProcesses[0].status,'spawn_failed');assert.equal(action.childProcesses[0].exitCode,null);assert.equal(action.childFailureCount,1);
+});
+
+test('successful child exit is preserved and error-looking output does not invent a failure',async t=>{
+ const f=await fixture(t),{action}=await f.run(`import subprocess, sys
+subprocess.run([sys.executable,"-c","print('Error word in fixture text')"],check=True)
+`);
+ assert.equal(action.success,true,JSON.stringify(action));assert.equal(action.exitCode,0);assert.equal(action.childProcesses[0].exitCode,0);assert.equal(action.childFailureCount,0);assert.equal(action.processReceiptComplete,true);assert.equal(action.taskVerified,false);assert.match(action.stdout,/Error word/);assert.ok(!action.error);
+});
+
+test('missing time import gives a concrete correction without rerunning side effects',async t=>{
+ const f=await fixture(t),{action}=await f.run('time.sleep(0)\n');assert.equal(action.success,false);assert.match(action.stderr,/NameError/);assert.match(action.guidance,/Import the time module/);
+});
+
+test('unverified child-process receipt cannot become an unexplained green success',async t=>{
+ const f=await fixture(t),{action}=await f.run('import os\nos._exit(0)\n');assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.code,'PYTHON_PROCESS_RECEIPT_MISSING');assert.equal(action.processReceiptComplete,false);
 });
