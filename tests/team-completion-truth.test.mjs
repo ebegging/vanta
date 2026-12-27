@@ -86,6 +86,12 @@ test('team retains missing-input diagnostics and cannot complete after help inst
   assert.equal(task.actions[1].informational,true);assert.equal(await lstat(path.join(folder,'ran.txt')).catch(()=>null),null);
 });
 
+test('all six roles receive project archive and Node tools; a failed package remains an actual blocker',async t=>{
+ const f=await fixture(t);await f.project('archive-team',{'main.js':'console.log("fixture");\n','already.zip':'existing artifact'},'application');const roles=new Set();
+ f.setPlan((role,results,payload)=>{roles.add(role);for(const name of ['site_task','site_package','site_archive_list'])assert.ok(payload.tools.some(item=>item.function.name===name),role+' missing '+name);return role==='Coding agent'&&!results.length?[call('site_package',{project:'archive-team',file:'already.zip'})]:[];});
+ const task=await f.task('archive-team','Inspect the existing project and package its source as a local ZIP.');assert.equal(roles.size,6);assert.equal(task.status,'needs_fixes');assert.ok(task.pendingToolActions.some(action=>action.tool==='site_package'));assert.equal(await readFile(path.join(f.root,'projects/archive-team/already.zip'),'utf8'),'existing artifact');
+});
+
 test('a real successful same-command run with supplied input resolves the historical team blocker',pythonOptions,async t=>{
   const f=await fixture(t),folder=await f.project('input-fixed',{'main.py':main});
   f.setPlan((role,results)=>role!=='Coding agent'?[]:results.length===0?[call('site_task',{project:'input-fixed',script:'run'})]:results.length===1?[call('site_task',{project:'input-fixed',script:'run',args:['--site','selected.json']})]:[]);
