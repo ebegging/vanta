@@ -1,4 +1,5 @@
 import {planningHandoffProgress} from './tools/team-planning-progress.mjs';
+import {resolvePythonEnvironment} from './tools/python-environment.mjs';
 import {isolatedBrowserTaskUrl,ISOLATED_BROWSER_TASK_GUIDANCE,createBrowserToolCatalog,createBrowserObservationMemory,BROWSER_RECALL_TOOL,fullBrowserGameRequested,unfinishedBrowserGame} from './tools/browser-task-context.mjs';
 import http from 'node:http';
 import { readFile, mkdir, writeFile, rename, readdir, lstat, stat, open, realpath, unlink } from 'node:fs/promises';
@@ -2360,7 +2361,7 @@ async function computerWrite(workspace,file,content,teamTaskId=null){
 function pythonExecutionFields(result,code){
   const fields=Object.fromEntries(['workspace','command','exitCode','signal','status','code','stdout','stderr','stdoutTruncated','stderrTruncated','outputTruncated','outputComplete','error','diagnostics','guidance','childProcesses','childProcessCount','childFailureCount','expectedNonzeroChildCount','commandResolutionCount','unverifiedChildCount','childProcessesTruncated','processReceipt','processReceiptComplete','taskVerified'].filter(key=>result?.[key]!==undefined).map(key=>[key,result[key]]));
   if(typeof code==='string')Object.assign(fields,{codeSha256:createHash('sha256').update(code).digest('hex'),workspaceIntent:'workspace:'+(result?.workspace||'selected')});
-  for(const key of ['interpreter','importErrors','importObservationScope','importDiagnostics'])if(result?.[key]!==undefined)fields[key]=result[key];
+  for(const key of ['interpreter','importErrors','importObservationScope','importDiagnostics','pythonEnvironment'])if(result?.[key]!==undefined)fields[key]=result[key];
   if(result?.success===false){
     const output=String(result.stderr||'').trim()||String(result.stdout||'').trim();
     fields.error=result.error||`Python exited ${result.signal?'with signal '+result.signal:'with code '+String(result.exitCode??'unknown')}.`+(output?'\n'+commandFailureDiagnostic(output):' No diagnostic output was written to stderr or stdout.');
@@ -2372,14 +2373,14 @@ function pythonExecutionFields(result,code){
 }
 async function pythonRun(workspace,code,signal){
   if(typeof code!=='string'||!code.trim()||Buffer.byteLength(code,'utf8')>120000)throw Error('Python source must be non-empty text under 120 KB.');
-  const command=process.platform==='win32'?'py.exe':'python3';
+  const environment=await resolvePythonEnvironment({home:root,workspace:workspace.folder}),command=environment.command;
   const receiptRelative='.vanta-runtime/python-processes/'+randomUUID()+'.json',receiptFile=path.join(root,...receiptRelative.split('/'));
   await mkdir(path.dirname(receiptFile),{recursive:true});signal?.throwIfAborted();
-  const argv=[...(process.platform==='win32'?['-3']:[]),'-I','-X','utf8','-u',path.join(sourceRoot,'tools/python-run-worker.py'),receiptFile];
+  const argv=[...environment.args,'-I','-X','utf8','-u',path.join(sourceRoot,'tools/python-run-worker.py'),receiptFile];
   const child=spawn(command,argv,{cwd:workspace.folder,windowsHide:true,stdio:['pipe','pipe','pipe'],shell:false,detached:process.platform!=='win32'});
   let stdout='',stderr='',finished=false,stdoutTruncated=false,stderrTruncated=false;
   child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
-  const snapshot=(exitCode=child.exitCode,processSignal=child.signalCode)=>({workspace:workspace.label,command:command+' '+argv.join(' '),exitCode,signal:processSignal||null,success:exitCode===0&&!processSignal,status:exitCode===0&&!processSignal?'completed':'failed',stdout,stderr,stdoutTruncated,stderrTruncated,outputTruncated:stdoutTruncated||stderrTruncated,outputComplete:true});
+  const snapshot=(exitCode=child.exitCode,processSignal=child.signalCode)=>({workspace:workspace.label,command:command+' '+argv.join(' '),pythonEnvironment:environment.source,exitCode,signal:processSignal||null,success:exitCode===0&&!processSignal,status:exitCode===0&&!processSignal?'completed':'failed',stdout,stderr,stdoutTruncated,stderrTruncated,outputTruncated:stdoutTruncated||stderrTruncated,outputComplete:true});
   return await new Promise((resolve,reject)=>{
     let timer;
     const append=(target,chunk,stream)=>{const next=target()+String(chunk);if(next.length>20000){if(stream==='stdout')stdoutTruncated=true;else stderrTruncated=true;}return next.slice(-20000);};

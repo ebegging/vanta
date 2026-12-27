@@ -6,7 +6,7 @@ import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {spawn,execFileSync} from 'node:child_process';
 import {mkdtemp,mkdir,cp,readFile,writeFile,lstat,rm} from 'node:fs/promises';
 
 const source=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -14,10 +14,11 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const sha=text=>createHash('sha256').update(text).digest('hex');
 const normalized=text=>String(text||'').replaceAll('\r\n','\n');
 async function port(){const socket=net.createServer();await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));const value=socket.address().port;await new Promise(resolve=>socket.close(resolve));return value;}
-async function fixture(t){
+async function fixture(t,{prepare}={}){
  const root=await mkdtemp(path.join(tmpdir(),'vanta-python-diagnostics-'));
  const executable=process.env.VANTA_TEST_EXE;
  if(!executable)for(const file of ['server.mjs','package.json','public','tools','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(source,file),path.join(root,file),{recursive:true});
+ await prepare?.(root);
  let code='',inferences=0;
  const model=http.createServer(async(req,res)=>{
   res.setHeader('content-type','application/json');
@@ -63,6 +64,18 @@ test('a real Python assertion preserves traceback, source identity and failure a
  assert.equal(action.success,false);assert.equal(action.exitCode,1);assert.match(action.stderr,/Traceback/);assert.match(action.stderr,/AssertionError: fixture modal title was not ready/);
  assert.match(action.error,/fixture modal title was not ready/);assert.match(action.diagnostics,/AssertionError/);
  assert.equal(action.codeSha256,sha(code));assert.ok(action.workspaceIntent);assert.equal(typeof action.workspace,'string');assert.match(action.command,/-I -X utf8 -u .*python-run-worker\.py/);assert.equal(action.outputTruncated,false);assert.equal(inferences,2);
+});
+
+test('python_run uses the configured workspace environment and imports its installed module',async t=>{
+ let python;
+ const f=await fixture(t,{prepare:async root=>{
+  const venv=path.join(root,'worker-env');execFileSync(process.platform==='win32'?'py.exe':'python3',[...(process.platform==='win32'?['-3']:[]),'-m','venv','--without-pip',venv],{windowsHide:true,timeout:60000});
+  python=path.join(venv,process.platform==='win32'?'Scripts/python.exe':'bin/python');
+  const site=execFileSync(python,['-I','-c','import sysconfig; print(sysconfig.get_paths()["purelib"])'],{encoding:'utf8',windowsHide:true}).trim();await writeFile(path.join(site,'vanta_runtime_fixture.py'),'READY = "workspace-package"\n');
+  await mkdir(path.join(root,'data'),{recursive:true});await mkdir(path.join(root,'projects'),{recursive:true});await writeFile(path.join(root,'data/python-environments.json'),JSON.stringify({schema:1,workspaces:[{folder:path.join(root,'projects'),executable:python}]}));
+ }});
+ const {action}=await f.run('import vanta_runtime_fixture\nassert vanta_runtime_fixture.READY == "workspace-package"\nprint(vanta_runtime_fixture.READY)\n');
+ assert.equal(action.success,true,action.error);assert.equal(action.exitCode,0);assert.equal(action.pythonEnvironment,'workspace');assert.equal(path.resolve(action.interpreter.executable),path.resolve(python));assert.match(action.stdout,/workspace-package/);assert.deepEqual(action.importErrors,[]);
 });
 
 test('a Python process that reports its failure only on stdout retains that explanation',async t=>{
