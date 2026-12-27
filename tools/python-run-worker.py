@@ -158,7 +158,17 @@ def execute(source, receipt):
 
         def communicate(self, *args, **kwargs):
             try:
-                return super().communicate(*args, **kwargs)
+                output = super().communicate(*args, **kwargs)
+                # Preserve diagnostics even when the caller discards captured
+                # output. Do not redirect streams or alter subprocess behavior.
+                with lock:
+                    for name, value in zip(("stdout", "stderr"), output):
+                        if value is not None:
+                            text = value if isinstance(value, str) else value.decode(self.encoding or "utf-8", errors="replace")
+                            self._vanta_record[name] = text[-12000:]
+                            self._vanta_record[name + "Truncated"] = len(text) > 12000
+                    self._vanta_record["outputObservationScope"] = "communicate-returned-pipes"
+                return output
             finally:
                 observe(self)
 

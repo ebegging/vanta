@@ -109,6 +109,17 @@ async function fixture(t,{capabilities=['completion','tools','vision'],browserSt
 
 const platform={skip:process.platform!=='win32'};
 
+test('native controls sent to isolated automation return the correct workflow without navigation or input',platform,async t=>{
+ const f=await fixture(t),prompt='Recover a mismatched browser surface fixture.';let observed;
+ f.plans.set(prompt,({results})=>{
+  if(!results.length)return call('browser_screen');
+  if(results.length===1){observed=results[0];return call('browser_automate',{url:'http://127.0.0.1:19999/never-navigate',browserSessionId:observed.observationId,steps:[{kind:'click',ref:observed.controls[0].ref}]});}
+  if(results.length===2){const result=results[1];assert.equal(result.code,'BROWSER_CONTROL_SURFACE_MISMATCH');assert.equal(result.completedSteps,0);assert.equal(result.pageRequestSent,false);assert.deepEqual(result.nextTool,{name:'browser_screen',arguments:{windowId:101}});return call(result.nextTool.name,result.nextTool.arguments);}
+  if(results.length===3){const fresh=results[2];return call('desktop_click',{windowId:fresh.windowId,observationId:fresh.observationId,ref:fresh.controls[0].ref});}
+ });
+ const result=await f.chat(prompt);const actions=result.saved.actions;assert.equal(actions.find(a=>a.tool==='browser_automate').code,'BROWSER_CONTROL_SURFACE_MISMATCH');assert.equal(actions.find(a=>a.tool==='desktop_click').success,true);assert.equal((await f.effects()).length,1);
+});
+
 test('browser screen maps native controls into screenshot pixels and sends actual images to the selected model',platform,async t=>{
  const f=await fixture(t),prompt='Inspect the current browser fixture.';
  let first;

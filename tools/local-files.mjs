@@ -1,4 +1,4 @@
-import {readFile,writeFile,mkdir,rename,unlink,realpath,stat,lstat,readdir,open} from 'node:fs/promises';
+import {readFile,writeFile,mkdir,rename,link,unlink,realpath,stat,lstat,readdir,open} from 'node:fs/promises';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
@@ -152,8 +152,8 @@ export function createLocalFiles({home,platform=process.platform,pickImpl,reveal
    const latest=await readFile(target.full).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
    if(old===null?latest!==null:latest===null||sha(latest)!==sha(old))return conflict();
    const info=await stat(target.full).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
-   if(info?.nlink>1){const handle=await open(target.full,'r+');try{await handle.writeFile(bytes);await handle.truncate(bytes.length);await handle.sync();}finally{await handle.close();}}
-   else{const temporary=target.full+'.vanta-'+randomUUID()+'.tmp';try{await writeFile(temporary,bytes,{flag:'wx',mode:info?.mode});await rename(temporary,target.full);}finally{await unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}}
+   if(old!==null&&info?.nlink>1){const handle=await open(target.full,'r+');try{await handle.writeFile(bytes);await handle.truncate(bytes.length);await handle.sync();}finally{await handle.close();}}
+   else{const temporary=target.full+'.vanta-'+randomUUID()+'.tmp';try{await writeFile(temporary,bytes,{flag:'wx',mode:info?.mode});if(old===null){try{await link(temporary,target.full);}catch(error){if(error.code==='EEXIST')return conflict();throw error;}}else await rename(temporary,target.full);}finally{await unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}}
    const item=items.find(item=>item.id===id);if(item.kind==='file'){item.identity=identity(await stat(target.full,{bigint:true}));await save();}
    return {success:true,written:true,selectionId:id,file:target.relative,path:target.full,savedTo:target.full,original:true,bytes:bytes.length,sha256:sha(bytes)};
   });

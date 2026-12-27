@@ -129,6 +129,18 @@ test('communicate and caught check errors retain actual child exits without chan
  const {action}=await f.run(code);assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.childFailureCount,2);assert.deepEqual(action.childProcesses.map(p=>p.exitCode),[9,2]);assert.match(action.stdout,/caught as originally written/);
 });
 
+test('discarded captured child traceback reaches the model, saved action and error detail without a rerun',async t=>{
+ const f=await fixture(t),{action,inferences}=await f.run('import subprocess, sys\nr = subprocess.run([sys.executable,"-c","print(config[\'targetUrl\'])"],capture_output=True,text=True)\nassert r.returncode == 1\nprint("wrapper continued")\n');
+ assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.childFailureCount,1);assert.match(action.childProcesses[0].stderr,/NameError: name .config. is not defined/);assert.match(action.error,/NameError: name .config. is not defined/);assert.match(action.diagnostics,/Traceback/);assert.match(action.guidance,/actual failing source/);assert.equal(inferences,2);
+});
+
+test('captured child diagnostics disclose truncation without changing returned bytes or successful status',async t=>{
+ const f=await fixture(t),{action}=await f.run('import subprocess, sys\nfor _ in range(3):\n r = subprocess.run([sys.executable,"-c","import sys; sys.stderr.write(\'X\'*15000)"],capture_output=True)\n assert isinstance(r.stderr, bytes) and len(r.stderr) == 15000\n');
+ assert.equal(action.success,true);assert.equal(action.childProcesses[0].stderr.length,6000);assert.equal(action.childProcesses[0].stderrTruncated,true);assert.equal(action.childProcesses[0].exitCode,0);assert.equal(action.error,undefined);
+ assert.equal(action.childProcesses.reduce((sum,child)=>sum+(child.stderr||'').length+(child.stdout||'').length,0),12000);assert.equal(action.childProcesses[2].stderr,'');assert.equal(action.childProcesses[2].stderrTruncated,true);
+ const receipt=JSON.parse(await readFile(path.join(f.root,action.processReceipt),'utf8'));assert.equal(receipt.processes[2].stderr.length,12000);
+});
+
 test('caught child spawn failure remains visible even when the wrapper succeeds',async t=>{
  const f=await fixture(t),{action}=await f.run('import subprocess\ntry:\n subprocess.run(["vanta-nonexistent-command-fixture"])\nexcept OSError:\n print("wrapper continued")\n');
  assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.childProcesses[0].status,'spawn_failed');assert.equal(action.childProcesses[0].exitCode,null);assert.equal(action.childFailureCount,1);

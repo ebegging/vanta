@@ -100,6 +100,22 @@ test('full writes return current context before overwriting an unread or externa
  const unread=await f.execute('local_file_write',{id:item.id,content:'Proposed.'},[item.id]);assert.equal(unread.status,'needs_context');assert.equal(unread.content,'First.');assert.equal(unread.written,false);
  const current=await f.execute('local_file_read',{id:item.id},[item.id]);await writeFile(file,'Outside edit.');
  const stale=await f.execute('local_file_write',{id:item.id,content:'Proposed.',expectedSha256:current.sha256},[item.id]);assert.equal(stale.success,false);assert.equal(stale.content,'Outside edit.');assert.equal(await readFile(file,'utf8'),'Outside edit.');
+ assert.equal(unread.code,'LOCAL_FILE_WRITE_PRECONDITION');assert.equal(stale.code,'LOCAL_FILE_VERSION_CONFLICT');assert.equal(stale.nextTool.name,'local_file_open');assert.equal(stale.expectedSha256,stale.sha256);
+});
+
+test('omitted write precondition creates once and subsequent writes require the actual current hash',async t=>{
+ const f=await fixture(t),folder=(await f.registry.select([f.originals])).items[0],args={id:folder.id,file:'new/config.json',content:'{"value":1}\n'};
+ const created=await f.execute('local_file_write',args,[folder.id]);assert.equal(created.success,true);assert.equal(created.written,true);
+ const refused=await f.execute('local_file_write',{...args,content:'{"value":2}\n'},[folder.id]);assert.equal(refused.success,false);assert.equal(refused.code,'LOCAL_FILE_WRITE_PRECONDITION');assert.equal(await readFile(created.path,'utf8'),args.content);
+ const fresh=await f.execute(refused.nextTool.name,refused.nextTool.arguments,[folder.id]);
+ const updated=await f.execute('local_file_write',{...args,content:'{"value":2}\n',expectedSha256:fresh.sha256},[folder.id]);assert.equal(updated.success,true);assert.equal(await readFile(created.path,'utf8'),'{"value":2}\n');
+});
+
+test('exclusive creation preserves a file created by another writer during validation',async t=>{
+ const f=await fixture(t),folder=(await f.registry.select([f.originals])).items[0],file=path.join(f.originals,'race.json');
+ const controller=createLocalEditController({localFiles:async()=>f.registry,validateText:async()=>{await writeFile(file,'{"outside":true}');return null;}});
+ const result=await controller.execute({function:{name:'local_file_write',arguments:{id:folder.id,file:'race.json',content:'{"proposed":true}'}}},{ids:[folder.id]});
+ assert.equal(result.success,false);assert.equal(result.written,false);assert.equal(await readFile(file,'utf8'),'{"outside":true}');
 });
 
 test('a selected folder permits an explicitly new child while a deleted individual file is never recreated',async t=>{
