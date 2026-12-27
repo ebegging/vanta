@@ -3,11 +3,13 @@ import {readFile,mkdir,writeFile,rename,readdir,stat,realpath} from 'node:fs/pro
 import {spawn} from 'node:child_process';
 import {randomUUID,createHash} from 'node:crypto';
 import {checkpointDocument,checkpointSafety,verifyCheckpointFiles} from './coding-job-recovery.mjs';
+import {createChangeReports} from './change-reports.mjs';
 const ENGINES=['cline','openhands','bionic'];
 const activeStates=new Set(['queued','running','cancelling']);
 const scrub=value=>String(value||'').replace(/\bBearer\s+[^\s"',;]+/gi,'Bearer [redacted]').replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g,'[redacted]');
 export function localHarnessEndpoint(value){const url=new URL(value||'http://127.0.0.1:11434/v1');if(!['http:','https:'].includes(url.protocol)||!['127.0.0.1','[::1]'].includes(url.hostname)||url.username||url.password||url.search||url.hash||!['/v1','/v1/'].includes(url.pathname))throw Error('Coding harness inference requires a numeric loopback /v1 endpoint.');return url.href.replace(/\/$/,'');}
 export function createCodingHarnesses({home,nodeBinary=process.execPath,configPath=path.join(home,'data','coding-harnesses.json'),spawnProcess=spawn,acquireSlot=async()=>()=>{},prepareJob=async input=>({input}),builtinWorkers={},watchdog={},now=()=>new Date().toISOString()}={}){
+ const changes=createChangeReports({directory:path.join(home,'data','change-reports')});
  const directory=path.join(home,'data','coding-harness-jobs'),jobs=new Map(),processes=new Map(),controllers=new Map(),tasks=new Map(),probes=new Map(),terminations=new WeakMap(),writes=new Map(),resumeReservations=new Set(),pendingCleanups=new Map();let closed=false;
  const positive=(value,fallback)=>Number.isFinite(value)&&value>0?value:fallback;
  const limits={idleTimeoutMs:positive(watchdog.idleTimeoutMs,300000),toolIdleTimeoutMs:positive(watchdog.toolIdleTimeoutMs,900000),pollIntervalMs:positive(watchdog.pollIntervalMs,1000)};
@@ -47,6 +49,7 @@ export function createCodingHarnesses({home,nodeBinary=process.execPath,configPa
  async function launch(item,entry,input,controller,onEvent){let release,dispose,child,exited,watchTimer,eventWork=Promise.resolve(),exitObserved=false,releaseTransferred=false;try{
   const releaseSlot=await acquireSlot(controller.signal,input);let released=false;release=()=>{if(!released){released=true;releaseSlot();}};controller.signal.throwIfAborted();const prepared=await prepareJob(input,{signal:controller.signal,job:publicJob(item)});dispose=prepared?.dispose;if(dispose!==undefined&&typeof dispose!=='function')throw Error('Invalid coding job cleanup hook.');if(!prepared?.input||typeof prepared.input!=='object')throw Error('Coding job preparation returned no worker input.');input=prepared.input;localHarnessEndpoint(input.baseUrl);controller.signal.throwIfAborted();
   if(input.recovery)await verifyCheckpointFiles(input.recovery.checkpoint,item.workspace);
+  try{item.changeReport=await changes.begin([item.workspace]);}catch(error){item.changeReport={status:'unavailable',error:'Change capture failed: '+scrub(error.message)};}
   const stateDir=path.join(directory,item.id);await mkdir(path.join(stateDir,'temp'),{recursive:true});const requestPath=path.join(stateDir,'request.json');await writeFile(requestPath,JSON.stringify({...input,stateDir,id:item.id,...(entry.runtimeConfig?{runtimeConfig:entry.runtimeConfig}:{})}),{flag:'wx'});
   const args=[...(entry.args||[]),entry.worker,requestPath];child=spawnProcess(entry.executable||nodeBinary,args,{cwd:item.workspace,env:environment(stateDir),windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});processes.set(item.id,child);item.status='running';item.workerPid=child.pid||null;
   exited=new Promise(resolve=>{child.once('error',error=>{item.workerError=scrub(error.message);if(!child.pid){exitObserved=true;resolve({code:null,error});}});child.once('close',(code,signal)=>{exitObserved=true;resolve({code,signal});});});
@@ -104,7 +107,7 @@ export function createCodingHarnesses({home,nodeBinary=process.execPath,configPa
    // Transfer ownership before notifying observers: a retry can finish during the persistence below.
    // Map membership is not ownership; the retry may already have removed its completed entry.
    releaseTransferred=true;pendingCleanups.set(item.id,{dispose,release});await emit(item,{type:'status',status:item.status,message:item.error},onEvent);await persist(item);
-  }finally{if(!releaseTransferred){controllers.delete(item.id);if(release)release();}}}}
+  }finally{try{if(item.changeReport?.id)try{item.changeReport=await changes.finish(item.changeReport.id,{owner:{error:item.error,actions:[]},pendingJobs:releaseTransferred?[item.id]:[]});await persist(item);}catch(error){item.changeReport={...item.changeReport,status:'unavailable',error:scrub(error.message)};await persist(item);}}finally{if(!releaseTransferred){controllers.delete(item.id);if(release)release();}}}}}
  async function retryCleanup(id){const entry=pendingCleanups.get(id);if(!entry)return;if(!entry.promise)entry.promise=(async()=>{await entry.dispose();pendingCleanups.delete(id);controllers.delete(id);entry.release?.();const item=jobs.get(id);item.status=item.failureCode==='HARNESS_STALLED'?'stalled':'failed';item.success=false;item.cleanupRecoveredAt=now();await persist(item);})().catch(error=>{entry.promise=null;throw error;});await entry.promise;}
  async function start(input,{signal,runEnabled=false,readOnly=false,onEvent}={},resumeSource=null){await ready;try{
   if(closed)throw Error('Coding harness service is closing.');if(!ENGINES.includes(input?.engine))throw Error('Choose cline, openhands or bionic.');if(input.engine==='bionic'&&(!runEnabled||readOnly))throw Object.assign(Error('Bionic requires Run permission and a writable role.'),{code:'HARNESS_RUN_REQUIRED'});if(!path.isAbsolute(input.workspace||''))throw Error('Choose an absolute existing workspace.');const workspace=await realpath(input.workspace);if(!(await stat(workspace)).isDirectory())throw Error('The coding workspace must be a folder.');

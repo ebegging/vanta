@@ -6,6 +6,10 @@ import {spawn} from 'node:child_process';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,rm} from 'node:fs/promises';
 import {createCodingHarnesses,localHarnessEndpoint} from '../tools/coding-harness.mjs';
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+test('delegated worker reports actual edits even when it exits with failure',async t=>{
+ const f=await fixture(t),started=await f.service.start({...f.request,objective:'lie'}),job=await finished(f.service,started.job.id);assert.equal(job.status,'failed');assert.equal(job.changeReport.status,'complete');
+ const stored=JSON.parse(await readFile(path.join(f.home,'data/change-reports',job.changeReport.id+'.json'),'utf8'));assert.equal(stored.changes.length,1);assert.equal(stored.changes[0].status,'created');assert.equal(path.basename(stored.changes[0].path),'result.txt');assert.equal(stored.evidence.taskError,job.error);assert.deepEqual(stored.evidence.commands,[]);
+});
 async function fixture(t,extra={}){
  const home=await mkdtemp(path.join(os.tmpdir(),'vanta-harness-')),workspace=path.join(home,'workspace');await mkdir(workspace);await mkdir(path.join(home,'data'));
  const worker=path.join(home,'worker.mjs');await writeFile(worker,`import fs from 'node:fs/promises';import path from 'node:path';const out=o=>process.stdout.write(JSON.stringify(o)+'\\n');if(process.argv[2]==='--probe'){out({ready:true,version:'fixture'});}else{const input=JSON.parse(await fs.readFile(process.argv[2],'utf8'));out({type:'progress',message:'working'});if(input.objective==='hang'){setInterval(()=>{},1000);}else if(input.objective==='no receipt'){}else if(input.objective==='fail'){out({type:'result',success:false,error:'real fixture failure'});process.exitCode=1;}else{await fs.writeFile(path.join(input.workspace,'result.txt'),JSON.stringify({run:input.runEnabled,readOnly:input.readOnly,hasCloudKey:!!process.env.OPENAI_API_KEY}));out({type:'result',success:true,summary:'fixture result',artifacts:[{path:'result.txt'},{path:'../outside.txt'}]});if(input.objective==='lie')process.exitCode=3;if(input.objective==='double')out({type:'result',success:true});}}`);

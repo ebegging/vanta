@@ -20,7 +20,7 @@ const buildId=createHash('sha256').update(JSON.stringify(sources)+runtimeSha256)
 const manifest={name:'Vanta Unified',format:1,buildId,runtimeSha256,sources};
 const manifestPath=path.join(buildDir,'source-manifest.json');await writeFile(manifestPath,JSON.stringify(manifest,null,2));
 assets['source-manifest.json']=manifestPath;assets['runtime.pack.gz']=runtime;
-for(const name of ['index.html','integrations.js','integrations.css','integration-setup.js','integration-setup.css','noca.js','app.js','teams.js','research.js','activity.js','activity.css','project-hub.js','project-hub.css','codex-continuation.js','codex-continuation.css','styles.css','favicon.svg'])assets[name]=path.join(root,'public',name);
+for(const name of ['index.html','integrations.js','integrations.css','integration-setup.js','integration-setup.css','noca.js','app.js','teams.js','research.js','activity.js','activity.css','change-reports.js','change-reports.css','project-hub.js','project-hub.css','codex-continuation.js','codex-continuation.css','styles.css','favicon.svg'])assets[name]=path.join(root,'public',name);
 const config={main:path.join(root,'tools','unified-bootstrap.mjs'),mainFormat:'module',output,disableExperimentalSEAWarning:true,useCodeCache:false,execArgvExtension:'none',assets};
 const configPath=path.join(buildDir,'sea-config.json');await writeFile(configPath,JSON.stringify(config,null,2));
 if(!args.includes('--prepare-only'))execFileSync(node,['--build-sea='+configPath],{stdio:'inherit',windowsHide:true});

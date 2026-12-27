@@ -1,0 +1,7 @@
+.vanta-change-report{margin:16px 0;padding:14px 16px;border:1px solid #515267;border-radius:12px;background:#1c2028;color:#e8e9f1;min-width:0;max-width:100%;font-size:14px;line-height:1.6}
+.vanta-change-report summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+.change-report-body{padding-top:12px;min-width:0}.change-report-body p{white-space:pre-wrap;overflow-wrap:anywhere}
+.change-report-toolbar{display:flex;gap:10px;flex-wrap:wrap}.change-report-toolbar button{padding:7px 12px}
+.change-report-file{border-top:1px solid #454959;padding:10px 0}.change-report-file summary{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline}.change-report-file summary code{flex:1;min-width:140px;white-space:normal;overflow-wrap:anywhere}.change-report-file summary span{white-space:nowrap;color:#c7cee3}
+.change-report-body pre{max-width:100%;max-height:480px;overflow:auto;white-space:pre;background:#10151d;color:#e5e9f0;border-radius:6px;padding:12px;font:12px/1.6 Consolas,monospace}
+.change-report-diff span{display:block;min-height:1.6em;white-space:pre}.change-report-diff span[data-kind="+"]{background:#153e31;color:#b4ffd9}.change-report-diff span[data-kind="-"]{background:#482729;color:#ffd2cf}.change-report-hashes{font:11px/1.6 Consolas,monospace;color:#c7cee3}

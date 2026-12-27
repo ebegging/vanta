@@ -55,7 +55,7 @@ export async function recordCodingArtifacts(container,result,options={}){
  container.codingJobs??=[];
  let entry=container.codingJobs.find(item=>item.id===job.id);
  if(!entry){entry={id:job.id,engine:job.engine,evidenceRecorded:false};container.codingJobs.push(entry);}
- Object.assign(entry,{status:job.status,success:job.success,workspace:job.workspace,error:job.error||null});
+ Object.assign(entry,{status:job.status,success:job.success,workspace:job.workspace,error:job.error||null,changeReport:job.changeReport||null});
  if(entry.evidenceRecorded||job.status!=='completed')return {actions:[],failures:[]};
  const evidence=await verifyCodingArtifacts(job,options);container.actions??=[];
  for(const action of evidence.actions){const recorded={...action,...(options.role?{agentRole:options.role}:{})};container.actions.push(recorded);options.onArtifact?.(recorded);}

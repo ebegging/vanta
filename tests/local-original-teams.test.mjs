@@ -12,6 +12,17 @@ import {mkdtemp,mkdir,cp,readFile,writeFile,readdir,rm,realpath} from 'node:fs/p
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const temporaryParent=path.join(os.tmpdir(),'vanta-original-team-tests');
 const roles=['Orchestrator','Researcher','Coding agent','Testing agent','Review agent','Improvement agent'];
+
+for(const team of [false,true])test('change report API records '+(team?'six-role':'direct chat')+' edits from actual before/after contents',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:input=>freshFixtureEdit(input,input.role)||{calls:[],content:input.role+': recorded edit.'}});
+ for(const asset of ['change-reports.js','change-reports.css']){const response=await f.api('/'+asset);assert.equal(response.status,200,response.text);assert.equal(response.text,await readFile(path.join(sourceRoot,'public',asset),'utf8'));}
+ let owner;
+ if(team){const task=await createOriginalTask(f);for(let i=0;i<100;i++){owner=(await f.api('/api/teams/'+task.id)).data.task;if(owner.changeReport?.status==='complete')break;await pause(30);}}
+ else{const session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session;owner=(await chat(f,session.id,'Add one source comment to the selected file.',{systemInstructions:'Use a single agent for this request.'})).message;}
+ assert.deepEqual(f.mockErrors,[]);assert.ok(owner.changeReport?.id,JSON.stringify(owner));assert.equal(owner.changeReport.status,'complete');
+ const response=await f.api('/api/change-reports/'+owner.changeReport.id);assert.equal(response.status,200,response.text);const report=response.data;assert.equal(report.changes.length,1);assert.equal(report.changes[0].path,f.original);assert.equal(report.changes[0].status,'modified');assert.ok(report.added>0);assert.equal(report.before,undefined);assert.equal(report.evidence.taskError,null);
+ const saved=JSON.parse(await readFile(path.join(f.root,'data/change-reports',report.id+'.json'),'utf8'));assert.equal(saved.before.files[f.original].text,'export const original = true;\n');
+});
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function port(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const value=server.address().port;await new Promise(resolve=>server.close(resolve));return value;}
 function fixtureCleanupTarget(full){

@@ -17,6 +17,7 @@ import { isSea, getAsset } from 'node:sea';
 import os from 'node:os';
 import { createRequire, isBuiltin } from 'node:module';
 import { createJsonSnapshotStore } from './tools/json-snapshot-store.mjs';
+import { createChangeReports } from './tools/change-reports.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = process.env.VANTA_HOME ? path.resolve(process.env.VANTA_HOME) : (isSea() ? path.dirname(process.execPath) : path.dirname(fileURLToPath(import.meta.url)));
@@ -24,6 +25,29 @@ const sourceRoot = process.env.VANTA_SOURCE_ROOT ? path.resolve(process.env.VANT
 const nodeBinary = process.env.VANTA_NODE_BINARY || 'node';
 const publicDir = process.env.VANTA_PUBLIC_ROOT ? path.resolve(process.env.VANTA_PUBLIC_ROOT) : path.join(root, 'public');
 const dataDir = path.join(root, 'data');
+const changeReports = createChangeReports({directory:path.join(dataDir,'change-reports')});
+const changeReportRoots = new WeakMap();
+async function beginChangeReport(owner,roots){
+  const known=changeReportRoots.get(owner)||[];
+  roots=roots.filter(file=>!known.some(parent=>{const rel=path.relative(parent,file);return !rel||!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep);}));
+  if(owner.changeReport?.id&&!roots.length)return;
+  try{owner.changeReport=owner.changeReport?.id?await changeReports.addRoots(owner.changeReport.id,roots):await changeReports.begin(roots);changeReportRoots.set(owner,[...known,...roots]);}
+  catch(error){owner.changeReport={...owner.changeReport,status:'unavailable',error:'Change capture failed: '+error.message};}
+}
+async function finishChangeReport(owner){
+  if(!owner.changeReport?.id||owner.changeReport.status==='unavailable')return;
+  try{owner.changeReport=await changeReports.finish(owner.changeReport.id,{owner,pendingJobs:(owner.codingJobs||[]).filter(job=>['queued','running','cancelling'].includes(job.status)).map(job=>job.id)});}
+  catch(error){owner.changeReport={...owner.changeReport,status:'unavailable',error:'Change comparison failed: '+error.message};}
+}
+async function changeReportToolScope(owner,name,args){
+  // Capture newly addressed projects before executing their first tool, including creation.
+  if(!owner.changeReport?.id||owner.changeReport.status==='unavailable')return;
+  if((name.startsWith('site_')||PYTHON_PIPELINE_NAMES.has(name)||name==='coding_agent_start')&&/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(args.project||''))await beginChangeReport(owner,[path.join(projectsDir,args.project)]);
+  if(name==='file_write'&&typeof args.file==='string'&&!path.isAbsolute(args.file)){
+    const file=path.resolve(projectsDir,args.file.replaceAll('\\','/').replace(/^projects\//,'')),rel=path.relative(projectsDir,file);
+    if(rel&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep))await beginChangeReport(owner,[file]);
+  }
+}
 const dataFile = path.join(dataDir, 'sessions.json');
 const host = '127.0.0.1';
 let port = Number(process.env.PORT || 4185);
@@ -5403,6 +5427,7 @@ async function generate(req, res, session, regenerate) {
       return;
     }
     const projectContext=agentEnabled&&!selectedOriginals?await requestProjectContext(session,content,assistant.workflow):{projects:[]};
+    if(agentEnabled||computerEnabled)await beginChangeReport(assistant,[...localItems.map(item=>item.path),...(projectContext.projects||[]).map(project=>path.join(projectsDir,project)),...(!selectedOriginals&&path.isAbsolute(computerWorkspaceSetting)?[computerWorkspaceSetting]:[])]);
     const activeProjectType=agentEnabled&&!selectedOriginals?(projectContext.projectType||requestedProjectType('auto',assistant.workflow?.objective||content)):'application';
     const messages = session.messages.filter(message => !message.regenerationAttempt).map(({ role, content }) => ({ role, content }));
     {
@@ -5646,6 +5671,7 @@ async function generate(req, res, session, regenerate) {
             totalToolCalls++;
             const projectArguments=isSite?await resolveSiteFileArguments(name,args,{projects:verifiedToolProjects}):null;
             if(projectArguments)args=projectArguments.args;
+            await changeReportToolScope(assistant,name,args);
             const label = isSite ? `${name.replace('site_','').replaceAll('_',' ')}: ${String(args.project || args.url || '').slice(0,75)}`
               : isComputer ? `Computer: ${name.replaceAll('_',' ')}${args.file ? ` · ${String(args.file).slice(0,70)}` : args.url ? ` · ${String(args.url).slice(0,70)}` : ''}`
               : name === 'search_web' ? `Searching: ${String(args.query || '').slice(0,90)}` : `Reading: ${String(args.url || '').slice(0,90)}`;
@@ -5808,6 +5834,7 @@ async function generate(req, res, session, regenerate) {
     } else if (!completed) {
       session.model = previousModel;
     }
+    await finishChangeReport(assistant);
     activityFinish(activityContext,assistant.responseState==='completed'&&assistant.team?assistant.team.status:assistant.responseState);
     session.updatedAt = new Date().toISOString();
     try { await save(); }
@@ -5846,6 +5873,7 @@ TEAM_SOURCE_FILES.push('tools/project-types.mjs');
 TEAM_SOURCE_FILES.push('tools/noca-client.mjs','tools/noca-tools.mjs','public/noca.js');
 TEAM_SOURCE_FILES.push('tools/local-provider.mjs','tools/local-integrations.mjs','tools/coding-harness.mjs','tools/coding-artifacts.mjs','tools/knowledge-services.mjs','tools/lmstudio-runtime.mjs','tools/bionic-agent.mjs','tools/ollama-compatible-bridge.mjs','public/integrations.js','public/integrations.css');
 TEAM_SOURCE_FILES.push('tools/model-default.mjs');
+TEAM_SOURCE_FILES.push('tools/change-reports.mjs','public/change-reports.js','public/change-reports.css');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -5921,7 +5949,7 @@ async function prepareImprovementWorkspace(task) {
 }
 function teamSummary(task) {
   return { id: task.id, objective: task.objective, type: task.type, localFiles:task.localFiles||[], projectType:task.type==='self-improve'?'application':task.projectType||'application', project: task.project, model: task.model, profile:task.performance?.profile || DEFAULT_PROFILE,
-    web: task.web, run: task.run, vision:task.vision, status: task.status, currentRole: task.currentRole || null,
+    web: task.web, run: task.run, vision:task.vision, status: task.status, currentRole: task.currentRole || null,changeReport:task.changeReport||null,
     createdAt: task.createdAt, updatedAt: task.updatedAt, validation: task.validation?.passed ?? null,
     changedFiles: task.proposal?.changes?.length || 0,cloudMode:task.cloudMode||'local',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,automatic:task.automatic===true,reason:task.reason||null,sourceChat:task.sourceChat||null,readOnly:task.readOnly===true,computer:task.computer===true,publish:task.publish===true,
     completionAuditVersion:task.completionAuditVersion||null,completionAudit:task.completionAudit?Object.fromEntries(Object.entries(task.completionAudit).filter(([key])=>key!=='originalResult')):null,pendingToolActions:task.pendingToolActions||[],error:task.error||(['failed','interrupted'].includes(task.status)?task.steps.find(step=>step.status==='failed')?.output:null)||null };
@@ -5962,7 +5990,7 @@ async function runChatTeam(session,assistant,plan,body,signal,res,stats,original
     if(serialized!==lastSnapshot){lastSnapshot=serialized;streamEvent(res,{type:'team',team:assistant.team});const route=task.steps.findLast(step=>step.routing)?.routing;if(route){assistant.routing=route;assistant.model=route.model;assistant.provider=route.provider;streamEvent(res,{type:'routing',routing:route});}streamEvent(res,{type:'web_status',text:task.status==='queued'?'Six-role team queued':task.currentRole?`Automatic team · ${task.steps.find(step=>step.id===task.currentRole)?.name||task.currentRole}`:`Six-role team · ${task.status}`});}
   };
   sync();
-  while(['queued','running'].includes(task.status)){
+  while(['queued','running'].includes(task.status)||teamJobs.has(task.id)){
     if(signal.aborted&&!cancelRequested){cancelRequested=true;cancelAt=Date.now();await cancelTeam(task).catch(()=>{});}
     if(cancelRequested&&Date.now()-cancelAt>10000)break;
     await new Promise(resolve=>setTimeout(resolve,150));sync();
@@ -6573,6 +6601,7 @@ async function agentRole(task, role, stageNotes) {
         if(!roleHandoff){
         const projectArguments=name.startsWith('site_')?await resolveSiteFileArguments(name,args,{assignedProject:task.project}):null;
         if(projectArguments)args=projectArguments.args;
+        await changeReportToolScope(task,name,args);
         if(PYTHON_PIPELINE_NAMES.has(name))result=await executePythonPipeline(name,args,{task,runEnabled:task.run,readOnly:task.readOnly,executionOnly:task.readOnly&&task.executionRequested,signal,onStatus:text=>teamEvent(task,text,role.id)});
         else if(task.type==='local-edit'&&localEditDefinitions.some(item=>item.function.name===name)){
           if(['local_file_android','local_file_data_import'].includes(name)&&!tools.find(tool=>tool.function.name===name)?.function.parameters.properties.action.enum.includes(args.action||'inspect'))throw Error('This action is not enabled for this role and task scope.');
@@ -6686,6 +6715,7 @@ async function runTeam(task) {
   const context={owner:task,signal:controller.signal,publish:()=>{}};
   try {
     controller.signal.throwIfAborted();
+    if(task.type!=='analysis')await beginChangeReport(task,task.type==='local-edit'?task.localFiles.map(item=>item.path):[path.join(projectsDir,task.project)]);
     if(task.type==='local-edit'){
       await localEditController();
       task.localFiles=await (await localFileRegistry()).get(task.localFiles.map(item=>item.id));
@@ -6789,6 +6819,7 @@ async function runTeam(task) {
     task.currentRole=null;
     await teamEvent(task, `${task.status}: ${String(error.message).slice(0,250)}`);
   } finally {
+    await finishChangeReport(task);
     activityFinish(context,task.status);
     task.currentRole = null;
     closeInteractiveBrowser('team:'+task.id);
@@ -7056,6 +7087,8 @@ const staticFiles = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/activity.js': ['activity.js', 'text/javascript; charset=utf-8'],
+  '/change-reports.js': ['change-reports.js', 'text/javascript; charset=utf-8'],
+  '/change-reports.css': ['change-reports.css', 'text/css; charset=utf-8'],
   '/noca.js': ['noca.js', 'text/javascript; charset=utf-8'],
   '/integrations.js': ['integrations.js', 'text/javascript; charset=utf-8'],
   '/integrations.css': ['integrations.css', 'text/css; charset=utf-8'],
@@ -7287,6 +7320,16 @@ server.on('request',async (req, res) => {
       const bytes=await readFile(full);
       if(bytes.length>5_000_000)return fail(res,413,'Computer screenshot is too large.');
       res.writeHead(200,{'Content-Type':computerShotMatch[2].toLowerCase()==='jpg'?'image/jpeg':'image/png','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Length':bytes.length});res.end(bytes);return;
+    }
+    const changeReportMatch=pathname.match(/^\/api\/change-reports\/([a-f0-9-]{36})$/i);
+    if(req.method==='GET'&&changeReportMatch){
+      let report=await changeReports.view(changeReportMatch[1]);
+      if(report.pendingJobs.length||report.delegatedJobs.length){
+        const service=await codingHarnesses(),jobs=await Promise.all([...new Set([...report.pendingJobs,...report.delegatedJobs])].map(id=>service.job(id).then(value=>value?.job||value||{id,status:'unverified'}).catch(()=>({id,status:'unverified'}))));
+        report.delegatedReports=jobs.map(job=>({id:job.id,status:job.status,changeReport:job.changeReport?.id!==report.id?job.changeReport||null:null}));
+        if(report.pendingJobs.length&&jobs.every(job=>['completed','failed','cancelled','stalled'].includes(job.status))){await changeReports.finish(report.id);report={...await changeReports.view(report.id),delegatedReports:report.delegatedReports};}
+      }
+      return json(res,200,report);
     }
     if (req.method === 'GET' && pathname === '/api/status') return await status(res);
     if (req.method === 'GET' && pathname === '/api/models/default') return json(res,200,await modelDefaultState());

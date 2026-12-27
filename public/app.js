@@ -1552,6 +1552,7 @@ window.VantaSelfUpdate = (() => {
     body._vantaRenderedContent=message.content||'';body._vantaRenderedStreaming=message._streaming===true;
     article.append(body);
     if (role === 'assistant') { updateResponseTiming(article, message); updateResponseError(article, message); updateResponseRecovery(article, message); updateRoutingPanel(article, message); updateTeamPanel(article, message); updateWebProgress(article, message); updateSourcePanel(article, message); updateAgentPanel(article, message); updateWorkflowPanel(article, message); updateActivityPanel(article,message,activityHost); }
+    if(role==='assistant')window.VantaChanges?.update(article,message);
     if (!message._streaming && (message.content || message.error)) {
       const tools = document.createElement('div'); tools.className = 'message-tools';
       if (message.content) {

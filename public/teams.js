@@ -270,6 +270,7 @@
     if(window.VantaComputerActivity){const view=window.VantaComputerActivity.create(task.actions||[]);if(view){view.open=computerOpen;ids.detail.append(view);}}
     if(window.VantaResearchActivity){const view=window.VantaResearchActivity.create(task.actions||[]);if(view)ids.detail.append(view);}
     if(window.VantaLocalFiles){const files=window.VantaLocalFiles.resultLinks(task.actions||[],{taskId:task.id});if(files)ids.detail.append(files);}
+    window.VantaChanges?.update(ids.detail,task);
     const auditWarnings=(task.actions||[]).flatMap(action=>Array.isArray(action.warnings)?action.warnings:[]);
     if(auditWarnings.length){
       const review=el('details','team-validation warn');review.append(el('summary','','Visual audit · contrast review remains'));
