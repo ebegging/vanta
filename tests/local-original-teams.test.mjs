@@ -544,6 +544,17 @@ test('desired outcomes retain explicit review-only constraints and feasibility q
  }
  assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);
 });
+test('delegated six-role fixes retain editing and run tools while protecting named unrelated files',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:scopePlan}),protectedFile=path.join(f.external,'main.test.js'),protectedText='// Preserve this existing test fixture.\n';await writeFile(protectedFile,protectedText);
+ for(const lead of ['Use all six roles to fix','Have your agents repair','Ask the agent team to update']){
+  const start=f.seen.length,task=await createOriginalTask(f,{objective:lead+' the bug in main.js. Inspect the existing source, make the smallest edit, then RUN the existing tests. Do not modify main.test.js. Do not create unrelated projects.',run:true,computer:true});
+  assert.equal(task.readOnly,false,lead);assert.equal(task.requiresImplementation,true,lead);assert.equal(task.status,'completed',task.result);
+  for(const call of f.seen.slice(start)){const names=(call.payload.tools||[]).map(t=>t.function.name);assert.ok(names.includes('local_file_patch'),call.role);assert.ok(names.includes('python_run'),call.role);}
+  assert.equal(await readFile(protectedFile,'utf8'),protectedText);assert.ok(task.actions.some(a=>a.tool==='local_file_write'&&a.success));
+ }
+ const before=await readFile(f.original),start=f.seen.length,review=await createOriginalTask(f,{objective:'Use all six roles to fix the bug conceptually. Do not modify any original files; provide a review only.',run:true});
+ assert.equal(review.readOnly,true);noSourceEdits(f.seen.slice(start));assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);
+});
 
 test('selected-original data requests and repeated continue messages retain their real objective without mandatory edits',async t=>{
   const f=await fixture(t,{folder:true,modelPlan:scopePlan}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id,original=await readFile(f.original);
