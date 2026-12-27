@@ -5,7 +5,8 @@ import net from 'node:net';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
-import {spawn} from 'node:child_process';
+import {spawn,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {mkdtemp,mkdir,cp,readFile,writeFile,lstat,rm} from 'node:fs/promises';
 
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -15,7 +16,7 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const WINDOW={windowId:101,pid:4001,title:'Vanta controlled fixture',bounds:{left:100,top:80,width:600,height:400},className:'VantaFixture',processStartedAt:'1790000000000',processPath:'C:/fixture/controlled.exe'};
 const COMPUTER_NAMES=['desktop_windows','desktop_inspect','desktop_focus','desktop_snapshot','desktop_click','desktop_type','desktop_key','desktop_scroll','desktop_drag','desktop_launch'];
 async function freePort(){const s=net.createServer();await new Promise(resolve=>s.listen(0,'127.0.0.1',resolve));const p=s.address().port;await new Promise(resolve=>s.close(resolve));return p;}
-async function until(check,message){for(let i=0;i<200;i++){if(await check())return;await wait(25);}throw Error(message);}
+async function until(check,message,timeout=5000){const deadline=Date.now()+timeout;while(Date.now()<deadline){if(await check())return;await wait(25);}throw Error(message);}
 async function bodyJson(req){let raw='';for await(const bytes of req)raw+=bytes;return JSON.parse(raw||'{}');}
 const call=(name,args={})=>({function:{name,arguments:args}});
 
@@ -60,17 +61,28 @@ else:
 print(json.dumps({'ok':True,'result':result}))
 `;
 
-async function fixture(t,{capabilities=['completion','tools','vision']}={}){
+async function fixture(t,{capabilities=['completion','tools','vision'],nativeLauncher=false}={}){
   const root=await mkdtemp(path.join(tmpdir(),'vanta-computer-control-'));
+  const packaged=process.env.VANTA_TEST_EXE;
+  assert.ok(!packaged||nativeLauncher,'Packaged tests must use the embedded native worker, never an OS-input mock');
+  if(!packaged){
   for(const file of ['server.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(sourceRoot,file),path.join(root,file));
   for(const dir of ['tools','public'])await cp(path.join(sourceRoot,dir),path.join(root,dir),{recursive:true});
-  await writeFile(path.join(root,'tools/desktop-worker.py'),mockWorker);
+  if(!nativeLauncher)await writeFile(path.join(root,'tools/desktop-worker.py'),mockWorker);
+  }
+  if(nativeLauncher){
+    const bin=path.join(root,'fixture-bin');await mkdir(bin);const source=path.join(bin,'LaunchFixture.cs');
+    await writeFile(source,'internal static class LaunchFixture { static int Main(string[] args) { if(args.Length<2)return 9; var values=new string[args.Length-2]; System.Array.Copy(args,2,values,0,values.Length); System.IO.File.WriteAllLines(args[0],values); return int.Parse(args[1]); } }');
+    await promisify(execFile)(path.join(process.env.WINDIR,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),['/nologo','/target:winexe','/out:'+path.join(bin,'VantaLaunchFixture.exe'),source],{windowsHide:true,timeout:30000});
+  }
   const captured=[],plans=new Map(),cloudCalls=[];
   const mock=http.createServer(async(req,res)=>{
     res.setHeader('content-type','application/json');
     if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:MODEL,capabilities}]}));
     if(req.url==='/api/ps')return res.end('{"models":[]}');
-    if(req.url==='/api/show')return res.end(JSON.stringify({capabilities}));
+    // This fixture tests multi-step input, not unavailable model metadata. Report
+    // its explicit capacity so screenshot evidence is not forced into fallback.
+    if(req.url==='/api/show')return res.end(JSON.stringify({capabilities,model_info:{'fixture.context_length':262144}}));
     if(req.url!=='/api/chat'){res.statusCode=404;return res.end('{}');}
     const body=await bodyJson(req),userTexts=body.messages.filter(m=>m.role==='user').map(m=>m.content),prompt=[...plans.keys()].findLast(key=>userTexts.some(text=>typeof text==='string'&&text.includes(key)))||userTexts.at(-1)||'';
     const results=body.messages.filter(m=>m.role==='tool').map(m=>({name:m.tool_name,...JSON.parse(m.content)}));
@@ -85,11 +97,16 @@ async function fixture(t,{capabilities=['completion','tools','vision']}={}){
   const cloud=http.createServer(async(req,res)=>{cloudCalls.push({url:req.url,body:await bodyJson(req)});res.statusCode=500;res.end('{"error":"Unexpected cloud request"}');});
   await Promise.all([mock,cloud].map(s=>new Promise(resolve=>s.listen(0,'127.0.0.1',resolve))));
   const base='http://127.0.0.1:'+await freePort();
-  const child=spawn(process.execPath,[path.join(root,'server.mjs')],{cwd:root,env:{...process.env,VANTA_HOME:root,VANTA_SOURCE_ROOT:root,VANTA_PUBLIC_ROOT:path.join(root,'public'),VANTA_NODE_BINARY:process.execPath,VANTA_DESKTOP_WORKER:path.join(root,'tools/desktop-worker.py'),PORT:new URL(base).port,OPEN_BROWSER:'0',OLLAMA_BASE:'http://127.0.0.1:'+mock.address().port,VANTA_OPENAI_TEST_BASE:'http://127.0.0.1:'+cloud.address().port+'/v1',OPENAI_API_KEY:'fixture-only-key',VANTA_HEARTBEAT_MS:'50'},windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const env={...process.env,VANTA_HOME:root,VANTA_SOURCE_ROOT:root,VANTA_PUBLIC_ROOT:path.join(root,'public'),VANTA_NODE_BINARY:process.execPath,VANTA_DESKTOP_WORKER:path.join(root,'tools/desktop-worker.py'),PORT:new URL(base).port,OPEN_BROWSER:'0',OLLAMA_BASE:'http://127.0.0.1:'+mock.address().port,VANTA_OPENAI_TEST_BASE:'http://127.0.0.1:'+cloud.address().port+'/v1',OPENAI_API_KEY:'fixture-only-key',VANTA_HEARTBEAT_MS:'50'};
+  if(nativeLauncher){const searchPath=process.env.PATH||process.env.Path||'';for(const key of Object.keys(env))if(key.toUpperCase()==='PATH')delete env[key];env.Path=path.join(root,'fixture-bin')+path.delimiter+searchPath;}
+  if(packaged)for(const key of ['VANTA_SOURCE_ROOT','VANTA_PUBLIC_ROOT','VANTA_NODE_BINARY','VANTA_DESKTOP_WORKER','VANTA_RUNTIME_ROOT','VANTA_RUNNING_EXE','VANTA_BUILD_ID'])delete env[key];
+  const child=spawn(packaged||process.execPath,packaged?[]:[path.join(root,'server.mjs')],{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});
   let logs='';child.stdout.on('data',d=>logs+=d);child.stderr.on('data',d=>logs+=d);
   async function api(route,body,timeout=20000){const r=await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});const text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
-  await until(async()=>{if(child.exitCode!==null)throw Error(logs);try{return (await api('/api/instance')).status===200;}catch{return false;}},'Fixture did not start: '+logs);
+  await until(async()=>{if(child.exitCode!==null)throw Error(logs);try{return (await api('/api/instance')).status===200;}catch{return false;}},'Fixture did not start: '+logs,packaged?120000:10000);
+  if(process.env.VANTA_TEST_BUILD_ID)assert.equal((await api('/api/instance')).data.buildId,process.env.VANTA_TEST_BUILD_ID);
   t.after(async()=>{
+    if(packaged&&child.exitCode===null){const instance=JSON.parse(await readFile(path.join(root,'.vanta-runtime/instance.json'),'utf8'));const exit=new Promise(resolve=>child.once('exit',resolve));const response=await fetch(base+'/api/instance/shutdown',{method:'POST',headers:{authorization:'Bearer '+instance.controlToken,'content-type':'application/json'},body:'{}',signal:AbortSignal.timeout(5000)});assert.equal(response.status,200);await Promise.race([exit,wait(5000)]);assert.notEqual(child.exitCode,null,'Packaged fixture must exit before cleanup');}
     if(child.exitCode===null){const exit=new Promise(resolve=>child.once('exit',resolve));child.kill('SIGTERM');await Promise.race([exit,wait(5000)]);}
     for(const s of [mock,cloud]){s.closeAllConnections();await new Promise(resolve=>s.close(resolve));}
     const absolute=path.resolve(root);assert.equal(path.dirname(absolute).toLowerCase(),path.resolve(tmpdir()).toLowerCase());assert.ok(path.basename(absolute).startsWith('vanta-computer-control-'));assert.equal((await lstat(absolute)).isSymbolicLink(),false);
@@ -229,7 +246,8 @@ test('key chords, focus, scroll and drag use the current target and refresh thei
     const args=index===0?{}:index===1?{key:'CTRL+A'}:index===2?{x:120,y:80,deltaX:0,deltaY:480}:{fromX:10,fromY:10,toX:200,toY:100,durationMs:150};
     return call(names[index],{windowId:101,observationId,...args});
   });
-  await f.chat(prompt);const results=f.captured.at(-1).results;
+  const conversation=await f.chat(prompt);const results=f.captured.at(-1).results;
+  assert.equal(conversation.saved.responseState,'completed',conversation.saved.error);
   assert.ok(results.slice(2).every(r=>r.success===true&&r.status==='completed'&&r.observationId));
   assert.equal(new Set(results.slice(1).map(r=>r.observationId)).size,5);
   const effects=await f.effects();assert.deepEqual(effects.map(r=>r.action),['focus','key','scroll','drag']);
@@ -291,6 +309,31 @@ test('Stop kills an in-flight desktop worker and prevents its delayed effect and
   await until(()=>{try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}},'Stop must terminate the actual owned Python worker');
   assert.equal(await lstat(path.join(f.root,'late-worker-effect.txt')).catch(()=>null),null);
   assert.equal((await f.trace()).some(r=>r.action==='key'),false);assert.deepEqual(await f.effects(),[]);
+});
+
+test('native Windows worker regression suite passes without sending real UI input',{skip:process.platform!=='win32'},async()=>{
+ const result=await promisify(execFile)('py.exe',['-3','-m','unittest','discover','-s','tests','-p','test_desktop_worker.py'],{cwd:sourceRoot,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'},windowsHide:true,timeout:30000,maxBuffer:1000000});
+ assert.match(result.stderr,/Ran \d+ tests/);assert.match(result.stderr,/\bOK\b/);assert.doesNotMatch(result.stderr,/skipped=/);
+});
+
+test('native launcher resolves a bare installed name and preserves literal argument values',{skip:process.platform!=='win32'},async t=>{
+ const f=await fixture(t,{nativeLauncher:true}),prompt='Open the native fixture with its exact literal values.',receipt=path.join(f.root,'launch-receipt.txt');
+ f.plans.set(prompt,({results})=>{if(!results.length)return call('desktop_launch',{app:'VantaLaunchFixture',args:[receipt,'0','literal & value','$(literal)']});});
+ const result=await f.chat(prompt),observed=f.captured.at(-1).results[0];assert.equal(observed.success,true,JSON.stringify(observed));assert.equal(observed.launchResolution,'app_name');assert.equal(observed.resolvedAlias,'VantaLaunchFixture.exe');assert.equal(observed.exitCode,0);assert.equal(observed.stillRunning,false);
+ assert.deepEqual((await readFile(receipt,'utf8')).trim().split(/\r?\n/),['literal & value','$(literal)']);const action=result.saved.actions.find(a=>a.tool==='desktop_launch');assert.equal(action.success,true);assert.equal(action.executable,observed.executable);assert.equal(action.resolvedAlias,observed.resolvedAlias);assert.equal(f.cloudCalls.length,0);
+});
+
+test('native launcher retains a nonzero startup exit as failure in chat and saved actions',{skip:process.platform!=='win32'},async t=>{
+ const f=await fixture(t,{nativeLauncher:true}),prompt='Open the failing native fixture and report its actual outcome.',receipt=path.join(f.root,'failed-launch-receipt.txt');
+ f.plans.set(prompt,({results})=>{if(!results.length)return call('desktop_launch',{app:'VantaLaunchFixture',args:[receipt,'7','process-created']});});
+ const result=await f.chat(prompt),observed=f.captured.at(-1).results[0];assert.equal(observed.launched,true,JSON.stringify(observed));assert.equal(observed.success,false);assert.equal(observed.code,'DESKTOP_LAUNCH_EXIT');assert.equal(observed.exitCode,7);assert.equal(observed.stillRunning,false);assert.equal(observed.status,'failed');
+ const action=result.saved.actions.find(a=>a.tool==='desktop_launch');assert.equal(action.success,false);assert.equal(action.exitCode,7);assert.equal(action.code,'DESKTOP_LAUNCH_EXIT');assert.match(action.detail,/Startup failed/);assert.equal((await readFile(receipt,'utf8')).trim(),'process-created');
+});
+
+test('native launcher reports unresolved aliases and invalid command strings without execution',{skip:process.platform!=='win32'},async t=>{
+ const f=await fixture(t,{nativeLauncher:true}),prompt='Check the native fixture launch error diagnostics.';
+ f.plans.set(prompt,({results})=>{if(!results.length)return call('desktop_launch',{app:'VantaLaunchFixture --version'});if(results.length===1)return call('desktop_launch',{app:'VantaMissingLaunchFixture'});});
+ const result=await f.chat(prompt),actions=result.saved.actions.filter(a=>a.tool==='desktop_launch');assert.equal(actions.length,2);assert.ok(actions.every(a=>a.success===false));assert.deepEqual(actions.map(a=>a.code),['DESKTOP_APP_INVALID','DESKTOP_APP_NOT_FOUND']);assert.ok(actions.every(a=>a.completedActions===0));assert.match(actions[1].error,/local_fs_list/);
 });
 
 test('launching an existing app keeps literal arguments and reports actual worker evidence',{skip:process.platform!=='win32'},async t=>{

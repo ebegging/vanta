@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -782,24 +783,47 @@ def drag(request: dict) -> dict:
     return {"x": x, "y": y, "toX": to_x, "toY": to_y, "durationMs": duration, "completed": completed, "windowId": info["windowId"], "foregroundWindowId": foreground_id()}
 
 
-def launch_app(request: dict) -> dict:
-    check_cancel(request)
-    app, args = request.get("app"), request.get("args", [])
-    if not isinstance(app, str) or not app.strip() or len(app) > 1000 or "\x00" in app:
-        raise RuntimeError("Desktop launch needs an executable path or installed .exe alias.")
-    if not isinstance(args, list) or len(args) > 30 or any(not isinstance(arg, str) or len(arg) > 4000 or "\x00" in arg for arg in args):
-        raise RuntimeError("Application args must be a bounded array of literal strings.")
+class DesktopLaunchError(RuntimeError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+        self.status = "needs_context"
+
+
+def resolve_launch_app(app) -> dict:
+    """Resolve an exact executable name, never tokenize or evaluate a command."""
+    if not isinstance(app, str) or not app.strip() or len(app) > 1000 or any(ord(char) < 32 for char in app):
+        raise DesktopLaunchError("Desktop launch needs one executable path or installed app name. Put arguments in the separate args array.", "DESKTOP_APP_INVALID")
+    app = app.strip()
+    if app.startswith('"') and app.endswith('"'):
+        app = app[1:-1]
     target = Path(app)
+    resolution, alias = "absolute_path", None
     if not target.is_absolute():
-        if any(character in app for character in ("/", "\\", ":")) or not app.lower().endswith(".exe"):
-            raise RuntimeError("Use an absolute executable path or installed .exe alias, not a shell command.")
-        found = shutil.which(app)
+        simple = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", app)
+        exe_name = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]*\.exe", app, re.IGNORECASE)
+        if not (simple or exe_name) or target.suffix.lower() in (".bat", ".cmd", ".ps1", ".py", ".com", ".lnk"):
+            raise DesktopLaunchError("Use one installed app name such as Ollama, an exact .exe basename, or an absolute .exe path. Put flags and values in args; app cannot contain a shell command or relative path.", "DESKTOP_APP_INVALID")
+        alias = app if app.lower().endswith(".exe") else app + ".exe"
+        resolution = "path_alias" if alias == app else "app_name"
+        found = shutil.which(alias)
         if not found:
-            raise RuntimeError("That executable alias was not found. Supply the installed application's absolute .exe path.")
+            raise DesktopLaunchError("The exact executable alias " + alias + " was not found on PATH. Use desktop_windows for an already running app, or inspect its installation folder with local_fs_list and supply the actual absolute .exe path. No application was launched.", "DESKTOP_APP_NOT_FOUND")
         target = Path(found)
     if target.suffix.lower() != ".exe" or not target.is_file():
-        raise RuntimeError("The requested native .exe does not exist. No application was launched.")
+        raise DesktopLaunchError("The requested native .exe does not exist. Inspect its installation folder with local_fs_list and use the exact executable path. No application was launched.", "DESKTOP_APP_NOT_FOUND")
+    return {"requestedApp": app, "executable": str(target.resolve()), "resolvedAlias": alias, "launchResolution": resolution}
+
+
+def launch_app(request: dict) -> dict:
+    check_cancel(request)
+    args = request.get("args", [])
+    if not isinstance(args, list) or len(args) > 30 or any(not isinstance(arg, str) or len(arg) > 4000 or "\x00" in arg for arg in args):
+        raise DesktopLaunchError("Application args must be an array of separate literal strings.", "DESKTOP_APP_ARGS_INVALID")
+    resolved = resolve_launch_app(request.get("app"))
+    target = resolved["executable"]
     wait_ms = integer(request.get("waitMs", 1500), "Launch waitMs", 0, 3000)
+    check_cancel(request)
     process = subprocess.Popen([str(target), *args], shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     deadline, windows = time.monotonic() + wait_ms / 1000, []
     while True:
@@ -809,8 +833,10 @@ def launch_app(request: dict) -> dict:
             break
         time.sleep(0.05)
     code = process.poll()
-    return {"launched": True, "pid": process.pid, "executable": str(target), "windows": windows, "exitCode": code, "stillRunning": code is None,
-            "message": "Native process launched. Inspect its returned window or list windows to verify the application state."}
+    failed = code is not None and code != 0
+    return {**resolved, "success": not failed, "status": "failed" if failed else "launched", "launched": True, "pid": process.pid, "windows": windows, "exitCode": code, "stillRunning": code is None,
+            **({"code": "DESKTOP_LAUNCH_EXIT"} if failed else {}),
+            "message": ("The process was created but exited with code " + str(code) + ". Startup failed; no successful app or service state was verified. Inspect the application's diagnostics before retrying.") if failed else "Native process created. Inspect its returned window or list windows to verify the application state."}
 
 
 class GUID(ctypes.Structure):
@@ -1135,6 +1161,8 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         result = {"ok": False, "error": str(error)[:1000]}
+        if isinstance(error, DesktopLaunchError):
+            result["code"] = error.code
         if getattr(error, "status", None) == "needs_context":
             result.update(status="needs_context", recoverable=True, completedActions=0)
         if getattr(error, "uncertain", False):

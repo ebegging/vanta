@@ -363,6 +363,42 @@ class DesktopWorkerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):worker.launch_app({"app": "relative/path.exe"})
             launch.assert_not_called()
 
+    def test_native_launch_resolves_simple_installed_names_once(self):
+        with tempfile.TemporaryDirectory(prefix="vanta-desktop-unit-") as directory:
+            executable = Path(directory) / "ollama.exe";executable.write_bytes(b"unit fixture")
+            child = Mock(pid=100);child.poll.return_value = None
+            with patch.object(worker.shutil, "which", return_value=str(executable)) as lookup, patch.object(worker.subprocess, "Popen", return_value=child) as launch, patch.object(worker, "list_windows", return_value={"windows": []}):
+                result = worker.launch_app({"app": "Ollama", "args": ["--version"], "waitMs": 0})
+            lookup.assert_called_once_with("Ollama.exe")
+            self.assertTrue(result["success"]);self.assertEqual(result["launchResolution"], "app_name")
+            self.assertEqual(result["resolvedAlias"], "Ollama.exe");self.assertEqual(result["executable"], str(executable.resolve()))
+            self.assertEqual(launch.call_args.args[0], [str(executable.resolve()), "--version"])
+
+    def test_native_launch_nonzero_exit_is_failed_even_when_process_was_created(self):
+        with tempfile.TemporaryDirectory(prefix="vanta-desktop-unit-") as directory:
+            executable = Path(directory) / "Fixture app.exe";executable.write_bytes(b"unit fixture")
+            for code in (0, 1, 7):
+                child = Mock(pid=100);child.poll.return_value = code
+                with patch.object(worker.subprocess, "Popen", return_value=child) as launch, patch.object(worker, "list_windows", return_value={"windows": []}):
+                    result = worker.launch_app({"app": '"' + str(executable) + '"', "waitMs": 0})
+                self.assertEqual(launch.call_count, 1);self.assertTrue(result["launched"]);self.assertFalse(result["stillRunning"])
+                self.assertEqual(result["exitCode"], code);self.assertEqual(result["success"], code == 0)
+                if code:self.assertEqual(result["code"], "DESKTOP_LAUNCH_EXIT");self.assertEqual(result["status"], "failed")
+
+    def test_native_launch_rejects_commands_and_reports_unavailable_aliases_without_spawning(self):
+        for app in ("ollama serve", "ollama.exe --version", "cmd /c whoami", "echo & calc.exe", "https://example.com", "relative/path.exe", "script.cmd", "script.ps1", "app\n.exe"):
+            with self.subTest(app=app), patch.object(worker.subprocess, "Popen") as launch:
+                with self.assertRaises(worker.DesktopLaunchError) as error:worker.launch_app({"app": app})
+                self.assertEqual(error.exception.code, "DESKTOP_APP_INVALID");launch.assert_not_called()
+        with patch.object(worker.shutil, "which", return_value=None) as lookup, patch.object(worker.subprocess, "Popen") as launch:
+            with self.assertRaises(worker.DesktopLaunchError) as error:worker.launch_app({"app": "MissingFixture"})
+            self.assertEqual(error.exception.code, "DESKTOP_APP_NOT_FOUND");lookup.assert_called_once_with("MissingFixture.exe");launch.assert_not_called()
+
+    def test_native_launch_cancellation_after_resolution_never_spawns(self):
+        with patch.object(worker, "resolve_launch_app", return_value={"executable": "fixture.exe"}), patch.object(worker, "check_cancel", side_effect=[None, worker.DesktopCancelled()]), patch.object(worker.subprocess, "Popen") as launch:
+            with self.assertRaises(worker.DesktopCancelled):worker.launch_app({"app": "Fixture"})
+            launch.assert_not_called()
+
     def test_png_alpha_is_opaque_and_region_maps_physical_coordinates(self):
         def dib(_dc, _bitmap, _start, height, pixels, _info, _mode):
             ctypes.memmove(pixels, bytes([30, 20, 10, 0, 60, 50, 40, 0]), 8)
