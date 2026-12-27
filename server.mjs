@@ -6521,6 +6521,9 @@ async function agentRole(task, role, stageNotes) {
   let toolCalls = 0,planningRounds=0,planningFinalization=false;
   const planningResults=[];
   const workTracker=originalRecovery?.tracker||(await localWorkSupport()).createLocalWorkProgress();
+  // Each role starts a new model context and may revalidate its inputs. Keep
+  // shared typed failure/capability evidence, but not another role's read-loop counters.
+  workTracker.reset();
   const researchObservations=[];
   for (let round = 0; round <= limit; round++) {
     if (signal.aborted) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });

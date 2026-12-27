@@ -105,6 +105,18 @@ async function fixture(t,{folder=false,originalName='main.js',originalContent='e
   return {root,external,original,selected,seen,mockErrors,options,api,task,initialSession,metadataCalls:()=>metadataCalls,logs:()=>logs};
 }
 
+test('each team role can inspect its own inputs without inheriting another role read loop',async t=>{
+ const f=await fixture(t,{modelPlan:({role,messages,selected})=>({
+  calls:messages.length<2?[{function:{name:'local_file_open',arguments:{id:selected.id}}}]:[],
+  content:messages.length<2?'':role+': reviewed the original source; no edit or behavior test was requested.'
+ })});
+ const task=await createOriginalTask(f,{objective:'Review the selected original using all six roles. Do not edit any files.',readOnly:true});
+ assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);
+ for(const step of task.steps){assert.equal(step.status,'completed');assert.equal(step.calls,2);assert.notEqual(step.workProgress?.reason,'MODEL_WORK_STALLED');}
+ assert.equal(task.actions.length,12);assert.ok(task.actions.every(action=>action.success&&action.kind==='read'));
+ assert.equal(await readFile(f.original,'utf8'),'export const original = true;\n');
+});
+
 test('repeated successful research reads hand off and the next agent makes a verified original edit',async t=>{
  let researchCalls=0;
  const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected,payload})=>{
