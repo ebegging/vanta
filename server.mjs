@@ -1,3 +1,5 @@
+import {planningHandoffProgress} from './tools/team-planning-progress.mjs';
+import {isolatedBrowserTaskUrl,ISOLATED_BROWSER_TASK_GUIDANCE,createBrowserToolCatalog,createBrowserObservationMemory,BROWSER_RECALL_TOOL,fullBrowserGameRequested,unfinishedBrowserGame} from './tools/browser-task-context.mjs';
 import http from 'node:http';
 import { readFile, mkdir, writeFile, rename, readdir, lstat, stat, open, realpath, unlink } from 'node:fs/promises';
 import { createReadStream, readFileSync, unlinkSync } from 'node:fs';
@@ -4006,7 +4008,7 @@ async function recoverRepeatedTurn(request,signal,onPart,execute,{ollamaSampling
   const recoveryRequest=()=>{
     const retry={...request,messages:[...request.messages,{role:'system',content:'An earlier inference attempt in this response was aborted by the runtime for repetitive output. Its draft and incomplete tool calls were discarded and were not executed. Continue from the completed conversation and tool results above. Do not repeat completed actions. Produce a concise answer or the next necessary tool call; avoid repetitive reasoning and restating prior text.'}],options:{...request.options}};
     if(supportsThinkingOption(request.model)||request.think!==undefined)retry.think=false;
-    if(ollamaSampling)Object.assign(retry.options,{temperature:Math.max(0.5,Number(request.options?.temperature)||0.7),repeat_penalty:1.1,repeat_last_n:256,num_predict:-1});
+    if(ollamaSampling)Object.assign(retry.options,{temperature:Math.max(0.5,Number(request.options?.temperature)||0.7),repeat_penalty:1.1,repeat_last_n:256,num_predict:request._teamPlanning===true?(request.options?.num_predict||1536):-1});
     return retry;
   };
   const publish=async(status,message)=>{
@@ -4108,8 +4110,27 @@ async function continueLocalOutput(request,signal,onPart,execute){
     if(target)target.planning=planning;
     planning.policy=request._teamPlanningPolicy;planning.toolsEnabled=true;planning.status='planning';planning.attempts++;
     (planning.attemptSettings??=[]).push({attempt:planning.attempts,mode:planning.policy?.mode||'brief',thinking:request.think===true,maxTokens:request.options?.num_predict});
-    try{const turn=await continueLocalOutput({...request,_teamPlanning:false},signal,onPart,execute);accumulateStats(planning.stats,turn.stats);planning.status=turn.toolCalls?.length?'using_tools':'completed';return turn;}
-    catch(error){planning.status=signal?.aborted?'stopped':'failed';throw error;}
+    try{
+      const turn=await execute(request);
+      accumulateStats(planning.stats,turn.stats);planning.status=turn.toolCalls?.length?'using_tools':'completed';return turn;
+    }catch(error){
+      planning.status=signal?.aborted?'stopped':'failed';
+      if(signal?.aborted||error.code!=='MODEL_OUTPUT_LIMIT')throw error;
+      const partial=error.partialTurn||{};accumulateStats(planning.stats,partial.stats);
+      const checkpoint=await saveModelCheckpoint(request,'MODEL_PLAN_DRAFT',signal,partial);
+      (planning.drafts??=[]).push({attempt:planning.attempts,...checkpoint});
+      (planning.issues??=[]).push({attempt:planning.attempts,code:error.code,message:error.message,provisionalTools:partial.toolCalls?.length||0});
+      planning.handoff={status:'requested',reason:'planning_output_boundary',...checkpoint};
+      await onPart?.({continuation:{status:'finalizing_plan',segments:0,model:request.model,message:'Saved the unfinished planning segment. Producing a concise handoff from completed evidence; unfinished tool proposals were not executed.'}});
+      const finalRequest={...request,_teamPlanningFinalize:true};delete finalRequest.tools;
+      try{
+        const finalized=await continueLocalOutput(finalRequest,signal,onPart,execute);
+        return {...finalized,stats:accumulateStats({...finalized.stats},partial.stats)};
+      }catch(finalError){
+        if(finalError.partialTurn)finalError.partialTurn.stats=accumulateStats({...finalError.partialTurn.stats},partial.stats);
+        throw finalError;
+      }
+    }
   }
   if(request._teamPlanning===true){
     const target=request._preferenceTarget,planning=target?.planning??{status:'planning',attempts:0,recovered:false,stats:{inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,totalSeconds:0,tokensPerSecond:0}};
@@ -4123,12 +4144,13 @@ async function continueLocalOutput(request,signal,onPart,execute){
       if(target)target.recovery=recovery;
       await onPart?.({recovery});
     };
-    while(planning.attempts<2){
+    const startingAttempts=planning.attempts,callStats={inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,totalSeconds:0,tokensPerSecond:0};
+    while(planning.attempts<startingAttempts+2){
       signal?.throwIfAborted();
-      const retry=planning.attempts>0;
-      const deliberate=!retry&&planning.policy.mode==='deliberate';
-      const instruction=retry?'The previous planning draft did not finish. Return a NEW complete, concise handoff now, under 250 words. Keep the original objective and constraints. State the next inspections, intended implementation and verification, and unknowns. Do not continue a draft or reason at length. Do not call tools or claim any file was inspected, edited or tested.':deliberate?'This objective requires careful planning. Reason through dependencies, conflicting requirements, preservation constraints, reversible implementation order and evidence needed to verify the result. Do not invent source details. Resolve what can be decided from the objective and hand unknowns to Researcher; do not keep re-analyzing unknown files. Then deliver a complete handoff under 600 words with ordered phases, acceptance criteria and unresolved questions. No tools are available in this role. Do not claim inspections, changes or tests happened.':'Return a concise team handoff under 350 words: goal, ordered work, preservation constraints, verification and unknowns. This role only plans. Researcher will inspect real files next. Do not simulate the entire project, produce implementation code, call tools, or claim work has already been done. Finish this handoff now.';
-      const next={...request,think:!retry&&planning.policy.thinking===true,messages:[...request.messages,{role:'system',content:instruction}],options:{...request.options,num_predict:deliberate?4096:1536,temperature:0.2}};
+      const retry=planning.attempts>startingAttempts;
+      const deliberate=!retry&&!request._teamPlanningFinalize&&planning.policy.mode==='deliberate';
+      const instruction=planning.toolsEnabled?'Finish the planning phase now with a complete handoff under 350 words. Use only completed tool results as evidence; preserve the original objective and restrictions. Name verified paths, unresolved blockers, the next research or implementation step, and acceptance checks. All unfinished tool proposals were discarded. Do not inspect more files or claim the overall task is complete. Researcher and Coding agent will continue with their authorized tools.':retry?'The previous planning draft did not finish. Return a NEW complete, concise handoff now, under 250 words. Keep the original objective and constraints. State the next inspections, intended implementation and verification, and unknowns. Do not continue a draft or reason at length. Do not call tools or claim any file was inspected, edited or tested.':deliberate?'This objective requires careful planning. Reason through dependencies, conflicting requirements, preservation constraints, reversible implementation order and evidence needed to verify the result. Do not invent source details. Resolve what can be decided from the objective and hand unknowns to Researcher; do not keep re-analyzing unknown files. Then deliver a complete handoff under 600 words with ordered phases, acceptance criteria and unresolved questions. No tools are available in this role. Do not claim inspections, changes or tests happened.':'Return a concise team handoff under 350 words: goal, ordered work, preservation constraints, verification and unknowns. This role only plans. Researcher will inspect real files next. Do not simulate the entire project, produce implementation code, call tools, or claim work has already been done. Finish this handoff now.';
+      const next={...request,think:!retry&&!request._teamPlanningFinalize&&planning.policy.thinking===true,messages:[...request.messages,{role:'system',content:instruction}],options:{...request.options,num_predict:deliberate?4096:1536,temperature:0.2}};
       if(planning.policy.omitThinkingOption)delete next.think;
       delete next.tools;
       planning.attempts++;planning.status=retry?'finalizing':'planning';
@@ -4142,15 +4164,16 @@ async function continueLocalOutput(request,signal,onPart,execute){
           throw Object.assign(Error('MODEL_UNADVERTISED_TOOL_CALL: '+(target?.name||'Orchestrator')+' requested unadvertised tool(s): '+names+'. No tool was executed.'),{code:'MODEL_UNADVERTISED_TOOL_CALL',partialTurn:turn});
         }
         if(!String(turn.content||'').trim())throw Object.assign(Error('Planning returned no complete text handoff.'),{code:'MODEL_PLAN_INVALID',partialTurn:turn});
-        accumulateStats(planning.stats,turn.stats);
+        accumulateStats(planning.stats,turn.stats);accumulateStats(callStats,turn.stats);
+        if(planning.handoff)planning.handoff.status='completed';
         planning.status='completed';planning.recovered=retry;
         await publishParserRecovery('recovered','The planning role produced a complete plain-text handoff on retry. The rejected tool-call error is retained in recovery details.');
         await onPart?.({continuation:{status:'completed',segments:planning.attempts-1,model:request.model,message:'Adaptive plan completed ('+planning.policy.mode+(retry?', finalized on retry':'')+'). '+planning.policy.reason+' Handing off to the next agent; this plan does not imply completed implementation.'}});
-        return {...turn,thinking:retainedThinking+(turn.thinking||''),stats:planning.stats};
+        return {...turn,thinking:retainedThinking+(turn.thinking||''),stats:callStats};
       }catch(error){
         if(error.code==='MODEL_CONTEXT_BUDGET'&&error.dispatched===false){planning.attempts--;planning.attemptSettings.pop();throw error;}
-        const partial=error.partialTurn||{};accumulateStats(planning.stats,partial.stats);retainedThinking+=partial.thinking||'';
-        const retained={content:partial.content||'',thinking:retainedThinking,toolCalls:[],stats:{...planning.stats}};
+        const partial=error.partialTurn||{};accumulateStats(planning.stats,partial.stats);accumulateStats(callStats,partial.stats);retainedThinking+=partial.thinking||'';
+        const retained={content:partial.content||'',thinking:retainedThinking,toolCalls:[],stats:{...callStats}};
         if(target){target.partialThinking=retainedThinking;target.partialOutput=partial.content||target.partialOutput||'';}
         error.partialTurn=retained;
         if(signal?.aborted||error.name==='AbortError'){planning.status='stopped';await publishParserRecovery('stopped','Planning recovery stopped. Its diagnostic output is retained.',error);throw error;}
@@ -4162,7 +4185,7 @@ async function continueLocalOutput(request,signal,onPart,execute){
         (planning.issues??=[]).push({attempt:planning.attempts,...planning.lastIssue});
         try{const checkpoint=await saveModelCheckpoint(next,'MODEL_PLAN_DRAFT',signal,partial);Object.assign(planning,checkpoint);(planning.drafts??=[]).push({attempt:planning.attempts,...checkpoint});}
         catch(checkpointError){planning.status=signal?.aborted?'stopped':'failed';checkpointError.partialTurn=retained;await publishParserRecovery(planning.status,'The planning draft checkpoint could not be completed.',checkpointError);throw checkpointError;}
-        if(planning.attempts>=2){
+        if(planning.attempts>=startingAttempts+2){
           planning.status='failed';planning.recovered=false;
           const diagnostics=planning.issues.map(issue=>'Attempt '+issue.attempt+' ('+issue.code+'): '+String(issue.message).slice(0,500)).join('; ');
           const failed=Object.assign(Error('The planning model could not finish a concise handoff after one finalization attempt. Drafts and the objective were saved; no planning tool proposals were executed and later agents were not started. '+diagnostics),{code:'MODEL_PLAN_INCOMPLETE',partialTurn:retained});
@@ -4503,6 +4526,7 @@ async function localChatTurn(request, signal, onPart, preferenceTarget=null, {ol
   if(!cloudModel)request.options={...request.options,num_predict:request._teamPlanning===true?(request.options?.num_predict||1536):-1};
   delete request._teamPlanning;
   delete request._teamPlanningPolicy;
+  delete request._teamPlanningFinalize;
   if(preferenceTarget)preferenceTarget.preferenceContext=capturePreferenceContext(request);
   const response = await modelStream(`${ollamaBase}/api/chat`,request,signal,{},'POST',cloudModel?{}:localInferenceTransport('Ollama',request,onPart,preferenceTarget));
   if (response.statusCode<200||response.statusCode>=300) {
@@ -5430,6 +5454,23 @@ async function generate(req, res, session, regenerate) {
       messages.unshift({ role: 'system', content: instructions.join('\n') });
       if (webEnabled || agentEnabled) streamEvent(res, { type: 'web_status', text: agentEnabled ? computerEnabled?'Computer agent enabled · preparing local tools':'Agent enabled · preparing project tools' : 'Web enabled · checking research tools' });
     }
+    const publicBrowserUrl=!promptAuthoring&&computerEnabled&&!selectedOriginals&&!registrarScreenRequested?isolatedBrowserTaskUrl(content):null;
+    let browserTaskObservation=null,browserCompletionCorrections=0,browserFinalObservation=null;
+    if(publicBrowserUrl){
+      const call={id:'vanta-browser-observation-'+randomUUID(),type:'function',function:{name:'browser_automate',arguments:{url:publicBrowserUrl,steps:[]}}};
+      const event=activityBegin(activityContext,{tool:'browser_automate',label:'Inspecting requested browser page',phase:'tool'});
+      let value;
+      try{value=await executeComputerTool(call,{workspace:computerWorkspaceSetting,signal:controller.signal,sessionId:session.id,visionCapable:await modelHasVision(model)});}
+      catch(error){if(controller.signal.aborted)throw error;value={success:false,status:'failed',error:String(error.message).slice(0,1000),message:'The requested page observation did not complete. No browser input was performed.'};}
+      browserTaskObservation=value;
+      value.modelCanSeeScreenshot=false;
+      activityEnd(activityContext,event,{status:value.success===false?'failed':'completed',error:value.error||null});
+      assistant.actions.push({tool:'browser_automate',kind:'computer',automaticObservation:true,success:value.success!==false,url:value.url||publicBrowserUrl,status:value.status||'completed',recoverable:value.recoverable===true,completedSteps:0,...computerActionFields(value)});
+      streamEvent(res,{type:'agent_actions',actions:assistant.actions});
+      messages.push({role:'assistant',content:'Vanta inspected the explicit page to prepare the requested interaction. No page controls were activated.',tool_calls:[call]});
+      messages.push(modelToolMessage('browser_automate',value,call,Boolean(value.imageBase64)&&await modelHasVision(model)));
+      messages.push({role:'system',content:ISOLATED_BROWSER_TASK_GUIDANCE});
+    }
     if(registrarScreenRequested){
       const call={id:'vanta-browser-observation-'+randomUUID(),type:'function',function:{name:'browser_screen',arguments:{}}};
       let value;
@@ -5473,6 +5514,10 @@ async function generate(req, res, session, regenerate) {
       const originalRecovery=selectedOriginals?await createOriginalRecoveryState():null;
       const workTracker=originalRecovery?.tracker||(agentEnabled?(await localWorkSupport()).createLocalWorkProgress():null);
       const verifiedToolProjects=new Set(projectContext.projects);
+      const browserToolCatalog=publicBrowserUrl?createBrowserToolCatalog():null;
+      const browserObservationMemory=publicBrowserUrl?createBrowserObservationMemory():null;
+      if(browserToolCatalog)request.messages.push({role:'system',content:'FOCUSED TOOL CATALOG: Browser tools are loaded first to reduce inference overhead. Every other enabled tool remains available through activate_tools. Choose its exact name from that tool definition, then use it on the next turn. Loading definitions is not execution and does not complete any task.'});
+      if(browserObservationMemory)request.messages.push({role:'system',content:'BROWSER IMAGE MEMORY: Browser observations provide visible page text and controls first. Screenshots are saved and available with browser_recall using the exact snapshotId. Call browser_recall when a visual challenge, image, layout or ambiguous visual detail requires seeing the screenshot. Up to two recent recalled images are attached directly; all recorded page text and completed-action receipts remain. Never claim to see an image before recalling it. Historical images are not current input targets.'});
       let describedProject=projectContext.project;
       for (let round = 0; round <= roundLimit; round++) {
         if (controller.signal.aborted) break;
@@ -5494,6 +5539,8 @@ async function generate(req, res, session, regenerate) {
         }
         if(promptAuthoring)request.tools=promptAuthoringTools(request.tools);
         else if(selectedRequest?.readOnly)request.tools=selectedOriginalReadTools(request.tools,runEnabled&&selectedRequest.executionRequested,knowledgeIndexIntent(selectedRequest.objective));
+        if(browserToolCatalog)request.tools=browserToolCatalog.definitions(request.tools);
+        if(browserObservationMemory){request.tools.push(BROWSER_RECALL_TOOL);browserObservationMemory.prepare(request.messages);}
         let lastProgressAt=0,generatedCharacters=0;
         beforeTurn.content=assistant.content;beforeTurn.thinking=assistant.thinking;
         const turn = await chatTurn(request, controller.signal,part=>{
@@ -5506,6 +5553,32 @@ async function generate(req, res, session, regenerate) {
         });
         accumulateStats(stats, turn.stats);
         if (!turn.toolCalls.length || round === roundLimit) {
+          if(publicBrowserUrl&&fullBrowserGameRequested(content)&&browserTaskObservation?.browserSessionId&&browserFinalObservation!==browserTaskObservation.snapshotId){
+            const call={id:'vanta-browser-final-'+randomUUID(),type:'function',function:{name:'browser_automate',arguments:{browserSessionId:browserTaskObservation.browserSessionId,steps:[]}}};
+            const event=activityBegin(activityContext,{tool:'browser_automate',label:'Checking current game completion',phase:'verifying'});
+            let value;
+            try{value=await executeComputerTool(call,{workspace:computerWorkspaceSetting,signal:controller.signal,sessionId:session.id,visionCapable:await modelHasVision(model)});}
+            catch(error){activityEnd(activityContext,event,{status:'failed',error:error.message});throw error;}
+            value.modelCanSeeScreenshot=false;browserTaskObservation=value;browserFinalObservation=value.snapshotId;
+            activityEnd(activityContext,event,{status:value.success===false?'failed':'completed',error:value.error||null});
+            assistant.actions.push({tool:'browser_automate',kind:'computer',automaticObservation:true,completionObservation:true,success:value.success!==false,status:value.status||'completed',completedSteps:0,...computerActionFields(value)});
+            streamEvent(res,{type:'agent_actions',actions:assistant.actions});
+            request.messages.push({role:'assistant',content:'Checking the current page before the final report. No controls are activated.',tool_calls:[call]},modelToolMessage('browser_automate',value,call,Boolean(value.imageBase64)&&await modelHasVision(model)));
+            if(value.success===false||!value.snapshotId)throw Object.assign(Error('The final browser observation failed. Completed actions are retained; game completion is not verified.'),{code:'BROWSER_COMPLETION_UNVERIFIED'});
+            if(!unfinishedBrowserGame(content,value)){
+              request.messages.push({role:'system',content:'FINAL_BROWSER_OBSERVATION: Base the final report on this fresh page evidence. The previous draft has not been sent. The absence of a next-stage control alone is not proof of success. Continue any remaining work or report the precise observed result.'});
+              continue;
+            }
+          }
+          const pendingBrowserStep=publicBrowserUrl&&unfinishedBrowserGame(content,browserTaskObservation);
+          if(pendingBrowserStep){
+            const check=assistant.browserCompletionCheck??={status:'incomplete',rejectedReports:[]};check.status='incomplete';check.evidence=pendingBrowserStep;
+            check.rejectedReports.push({content:turn.content||'',snapshotId:pendingBrowserStep.snapshotId,reason:pendingBrowserStep.message});
+            if(++browserCompletionCorrections>1)throw Object.assign(Error(pendingBrowserStep.message+' The model did not perform the remaining step after correction. Completed actions are retained; the game remains unfinished.'),{code:'BROWSER_TASK_INCOMPLETE'});
+            request.messages.push({role:'assistant',content:turn.content||'No further action was requested.'},{role:'system',content:'BROWSER_COMPLETION_CHECK: '+pendingBrowserStep.message+' Continue the user-requested game with browser_automate using the current observed continuation control. Do not replay completed rounds. Verify the actual final page before reporting completion; if blocked, state the precise blocker instead of claiming success.'});
+            streamEvent(res,{type:'web_status',text:'Completion not verified: '+pendingBrowserStep.control+' remains. Continuing the requested game.'});continue;
+          }
+          if(assistant.browserCompletionCheck)Object.assign(assistant.browserCompletionCheck,{status:'continuation_resolved',finalSnapshotId:browserTaskObservation?.snapshotId,message:'The previously observed continuation control is no longer present. The final page evidence remains in the browser results.'});
           if(assistant.workflow){
             await refreshBuildWorkflow(assistant.workflow,{runEnabled,signal:controller.signal,checkFiles:true});
             streamEvent(res,{type:'workflow',workflow:assistant.workflow});
@@ -5549,7 +5622,11 @@ async function generate(req, res, session, regenerate) {
               : isComputer ? `Computer: ${name.replaceAll('_',' ')}${args.file ? ` · ${String(args.file).slice(0,70)}` : args.url ? ` · ${String(args.url).slice(0,70)}` : ''}`
               : name === 'search_web' ? `Searching: ${String(args.query || '').slice(0,90)}` : `Reading: ${String(args.url || '').slice(0,90)}`;
             streamEvent(res,{ type:'web_status', text: label });
-            if(name==='report_blocker'){
+            if(name==='browser_recall'&&browserObservationMemory){
+              const value=browserObservationMemory.recall(args);tool={name,value,sources:[]};assistant.actions.push({tool:name,kind:'read',success:true,status:value.status,snapshotId:value.snapshotId,historical:true,screenshotUrl:value.screenshotUrl});streamEvent(res,{type:'agent_actions',actions:assistant.actions});
+            } else if(name==='activate_tools'&&browserToolCatalog){
+              const value=browserToolCatalog.activate(args);tool={name,value,sources:[]};assistant.actions.push({tool:name,kind:'read',success:true,status:value.status,enabled:value.enabled,executed:false});streamEvent(res,{type:'agent_actions',actions:assistant.actions});
+            } else if(name==='report_blocker'){
               const codes=['missing_input','missing_integration','account_required','unsupported_runtime','permission_required','external_dependency'];
               if(!assistant.workflow||!codes.includes(args.code)||!String(args.message||'').trim())throw Error('A precise supported blocker code and message are required.');
               addWorkflowBlocker(assistant.workflow,args.code,args.message);tool={name,value:{reported:true,code:args.code,message:String(args.message).slice(0,900)},sources:[]};
@@ -5588,6 +5665,7 @@ async function generate(req, res, session, regenerate) {
               if(!computerEnabled)throw Error('Enable Computer permission first.');
               commandAttempted=name==='python_run';
               const value=await parallelReads.run(call,async()=>executeComputerTool(call,{workspace:computerWorkspaceSetting,signal:controller.signal,sessionId:session.id,researchRequested,researchLocalOnly:cloudMode==='local'||localOnlyIntent(content),runEnabled,readOnly:promptAuthoring||selectedRequest?.readOnly===true,model,localFiles:localItems,knowledgeIndexRequested:!promptAuthoring&&knowledgeIndexIntent(selectedRequest?.objective||content),integrationProject:verifiedToolProjects.size===1?[...verifiedToolProjects][0]:null,onStatus:text=>streamEvent(res,{type:'web_status',text}),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(model)}));
+              if(publicBrowserUrl&&name==='browser_automate'&&value.snapshotId){browserTaskObservation=value;value.modelCanSeeScreenshot=false;if(value.steps?.some(step=>step.status==='completed'&&['click','fill','press'].includes(step.kind)))browserCompletionCorrections=0;}
               rememberSiteProject(verifiedToolProjects,name,value);
               recordWorkflowTool(assistant.workflow,name,args,value);
               tool={name,value,sources:[]};
@@ -6409,7 +6487,8 @@ async function agentRole(task, role, stageNotes) {
   let output = '';
   const routing=makeCloudRouting(task.objective,task.cloudMode||'local',route=>{step.routing=route;if(task.activity)task.activity.model=route.model;void teamEvent(task,`${route.provider}: ${route.model} (${route.reason})`,role.id);},task.reasoningEffort);
   const limit = Infinity;
-  let toolCalls = 0;
+  let toolCalls = 0,planningRounds=0,planningFinalization=false;
+  const planningResults=[];
   const workTracker=originalRecovery?.tracker||(await localWorkSupport()).createLocalWorkProgress();
   for (let round = 0; round <= limit; round++) {
     if (signal.aborted) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });
@@ -6424,6 +6503,7 @@ async function agentRole(task, role, stageNotes) {
       request._teamPlanning=true;request._teamPlanningPolicy={...policy,...(policy.thinking&&!supportsThinking?{thinking:false,omitThinkingOption:true,reason:policy.reason+' This model does not advertise a thinking control; the careful handoff still applies.'}:{})};
       if(request._teamPlanningPolicy.omitThinkingOption)delete request.think;else request.think=request._teamPlanningPolicy.thinking;
       request.options.num_predict=policy.maxTokens;
+      if(planningFinalization){delete request.tools;request._teamPlanningFinalize=true;request.think=false;request.options.num_predict=1536;}
     }
     let turn;
     try{turn = await chatTurn(request, signal,part=>{
@@ -6529,11 +6609,16 @@ async function agentRole(task, role, stageNotes) {
         await teamEvent(task,roleHandoff.message+' Advancing the workflow; the requested edit remains pending.',role.id);
         break;
       }
+      if(role.id==='orchestrator')planningResults.push({content:typeof result?.content==='string'?result.content:''});
       const observed=workTracker.observe({tool:name,args,result});
       if(observed.reset){workDecision=null;if(task.workProgress?.status==='replanning')Object.assign(task.workProgress,{status:'resumed',message:'New local evidence or a successful file change was recorded after replanning.'});}else if(['recover','stalled'].includes(observed.state))workDecision=observed;
       routing.consecutiveToolErrors=RESEARCH_TOOL_NAMES.has(name)&&['rate_limited','access_denied','needs_capture'].includes(result?.status)?0:result?.recoverable===true&&['needs_target','needs_snapshot','needs_context','needs_correction','needs_setup','needs_input','needs_build'].includes(result?.status)?0:result?.error||result?.success===false?routing.consecutiveToolErrors+1:0;
     }
     if(roleHandoff)break;
+    if(role.id==='orchestrator'&&!signal.aborted){
+      const progress=planningHandoffProgress({rounds:++planningRounds,toolCalls,results:planningResults});
+      if(progress.ready){planningFinalization=true;(step.planning??={status:'planning',attempts:0,recovered:false,stats:{}}).handoff={status:'requested',...progress};await teamEvent(task,'Initial planning evidence collected. Preparing the handoff to Researcher; the overall task remains unfinished.',role.id);}
+    }
     if(workDecision&&!signal.aborted){await handleLocalWorkProgress(request,workDecision,{owner:task,context:{owner:task,role:role.id,signal,publish:()=>{}},signal,publish:progress=>teamEvent(task,progress.message,role.id)});step.workProgress=task.workProgress;workTracker.recoveryApplied();}
   }
   step.output = output.trim() || '(No written summary from the model.)';

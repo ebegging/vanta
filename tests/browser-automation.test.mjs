@@ -43,6 +43,7 @@ async function fixture(t){
     if(req.url==='/animated')return res.end('<!doctype html><title>Animation observation fixture</title><body><button id="count" onclick="record(\'count\');document.getElementById(\'moving\').animate([{transform:\'translateX(0)\'},{transform:\'translateX(50px)\'}],{duration:60000}).onfinish=()=>record(\'animation-finished\')">Count once</button><div id="moving" style="width:40px;height:40px;background:blue"></div><p id="result">No actions yet</p><script>window.actions=[];function record(name){window.actions.push(name);document.getElementById("result").textContent="Actions: "+window.actions.join(", ");fetch("/hit",{method:"POST",body:name});}</script></body>');
     if(req.url==='/delayed')return res.end('<!doctype html><title>Delayed controls</title><body><p id="result">Waiting</p><script>setTimeout(()=>{const b=document.createElement("button");b.textContent="Hydrated action";b.onclick=()=>{document.getElementById("result").textContent="Hydrated click worked";fetch("/hit",{method:"POST",body:"hydrated"});};document.body.append(b);},600);</script></body>');
     if(req.url==='/lookalike')return res.end(`<title>Lookalike controls</title><body><button id="observed" onclick="record('original')">Observed action</button><button id="swap" onclick="const original=document.getElementById('observed'),clone=original.cloneNode(true);clone.removeAttribute('data-vanta-control-ref');clone.onclick=()=>record('lookalike');original.style.display='none';original.after(clone);record('swap');">Hide original</button><p id="result">No actions</p><script>function record(name){document.getElementById('result').textContent=name;fetch('/hit',{method:'POST',body:name});}</script></body>`);
+    if(req.url==='/custom')return res.end('<!doctype html><title>Custom controls</title><div id="custom">Start fixture</div><div id="hidden-custom" hidden>Hidden fixture</div><p id="result">Not started</p><script>for(const id of ["custom","hidden-custom"])document.getElementById(id).addEventListener("click",()=>{document.getElementById("result").textContent="Started by "+id;fetch("/hit",{method:"POST",body:id})})</script>');
     if(req.url==='/other')return res.end('<!doctype html><title>Other page</title><body><h1>Other page</h1><button id="other" onclick="document.body.dataset.clicked=\'yes\'">Other action</button></body>');
     res.end(markup);
   });
@@ -143,6 +144,15 @@ test('a real screenshot output failure preserves the completed click and refresh
   assert.equal(guarded.status,'needs_target');assert.equal(guarded.code,'observation_required');assert.equal(guarded.success,false);assert.equal(guarded.screenshotCaptured,true);assert.equal(guarded.priorCompletedSteps,1);assert.deepEqual(guarded.steps,[]);
   assert.match(guarded.visibleText,/Actions: count/);assert.deepEqual(f.hits,['count']);assert.equal(f.requests.filter(url=>url==='/base').length,1);
   const observed=await f.run();completed(observed);assert.equal(observed.screenshotCaptured,true);assert.deepEqual(f.hits,['count']);
+});
+
+test('custom registered click controls are observable without executing handlers and screenshots use CSS pixels',options,async t=>{
+ const f=await fixture(t),first=await f.run([],{url:f.base+'/custom',width:800,height:600});completed(first);
+ const target=control(first,'custom');assert.equal(target.tag,'div');assert.equal(target.text,'Start fixture');assert.ok(target.ref);
+ assert.ok(!first.controls.some(item=>item.id==='hidden-custom'));assert.deepEqual(f.hits,[],'Discovery must never invoke event handlers');
+ const png=await readFile(first.screenshot);assert.equal(png.readUInt32BE(16),800);assert.equal(png.readUInt32BE(20),600);
+ const second=await f.run([{kind:'click',ref:target.ref}],{url:first.url,previousSnapshot:prior(first)});completed(second);
+ assert.deepEqual(f.hits,['custom']);assert.match(second.visibleText,/Started by custom/);
 });
 
 test('interactive screenshots observe animation state without firing animation completion handlers',options,async t=>{

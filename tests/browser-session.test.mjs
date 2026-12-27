@@ -20,7 +20,7 @@ async function until(check,message,timeout=15000){const end=Date.now()+timeout;w
 const call=argumentsValue=>({function:{name:'browser_automate',arguments:argumentsValue}});
 function ref(result,id){const control=result.controls?.find(item=>item.id===id);assert.ok(control?.ref,`Missing ${id}: ${JSON.stringify(result.controls)}`);return control.ref;}
 
-async function fixture(t,{failTerminalResearchSave=false}={}){
+async function fixture(t,{failTerminalResearchSave=false,vision=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-browser-session-'));
   for(const file of ['server.mjs','tools','public','package.json']){
     const target=path.join(dir,file);await mkdir(path.dirname(target),{recursive:true});await cp(path.join(sourceRoot,file),target,{recursive:true});
@@ -37,6 +37,8 @@ async function fixture(t,{failTerminalResearchSave=false}={}){
   const website=http.createServer(async(req,res)=>{
     if(req.url==='/hit'){let body='';for await(const chunk of req)body+=chunk;hits.push(body);res.writeHead(204);return res.end();}
     loads.push(req.url);res.setHeader('Content-Type','text/html');
+    if(req.url==='/transition-game')return res.end('<!doctype html><title>Transition fixture</title><button id="check" onclick="this.disabled=true;setTimeout(()=>{this.textContent=\'NEXT STAGE\';this.disabled=false;this.onclick=()=>{this.remove();document.body.append(\'NICE, HUMAN! Final completion\');fetch(\'/hit\',{method:\'POST\',body:\'transition-final\'})}},1200)">CHECK</button>');
+    if(req.url==='/completion-game')return res.end('<!doctype html><title>Completion fixture</title><p id="state">NICE! READY FOR THE NEXT?</p><button id="next" onclick="this.remove();document.querySelector(\'#state\').textContent=\'NICE, HUMAN! Final completion\';fetch(\'/hit\',{method:\'POST\',body:\'final-stage\'})">NEXT STAGE</button>');
     if(req.url==='/captcha-anchor')return res.end('<div id="recaptcha-anchor" role="checkbox" aria-checked="false" style="padding:30px" onclick="this.setAttribute(\'aria-checked\',\'true\');parent.document.querySelector(\'#status\').textContent=\'Verified in this session\';fetch(\'/hit\',{method:\'POST\',body:\'challenge\'})">Verify checkbox</div>');
     if(req.url==='/captcha')return res.end('<!doctype html><title>Research session fixture</title><script>document.cookie="proof=kept;path=/"</script><p id="status">Unverified</p><iframe title="reCAPTCHA" src="/captcha-anchor"></iframe><button id="after" onclick="fetch(\'/hit\',{method:\'POST\',body:\'after:\'+document.cookie})">Continue task</button><button data-action="demo_action" onclick="fetch(\'/hit\',{method:\'POST\',body:\'unrequested-form-submission\'})">Check</button>');
     if(req.url==='/captcha-image')return res.end('<!doctype html><title>Research image fixture</title><iframe title="reCAPTCHA" src="/captcha-anchor"></iframe><iframe title="recaptcha challenge" src="/captcha-grid"></iframe>');
@@ -50,7 +52,7 @@ async function fixture(t,{failTerminalResearchSave=false}={}){
   });await new Promise(resolve=>website.listen(0,'127.0.0.1',resolve));
   const pageUrl=`http://127.0.0.1:${website.address().port}/fixture`;
   const model=http.createServer(async(req,res)=>{
-    if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:'qwen3:14b'}]}));
+    if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:'qwen3:14b',capabilities:vision?['completion','vision']:['completion']}]}));
     if(req.url==='/api/ps')return res.end('{"models":[]}');
     if(req.url==='/api/show')return res.end('{"capabilities":["completion","vision"]}');
     if(req.url!=='/api/chat'){res.writeHead(404);return res.end('{}');}
@@ -85,6 +87,71 @@ async function fixture(t,{failTerminalResearchSave=false}={}){
   const workers=async()=>{try{return (await readFile(workerLog,'utf8')).trim().split('\n').filter(Boolean).map(line=>JSON.parse(line).pid);}catch{return [];}};
   return {dir,base,pageUrl,api,create,chat,plans,captured,hits,loads,workers,visionRequests,setHoldVision:value=>{holdVision=value;}};
 }
+
+test('explicit public-page interaction starts from the real isolated snapshot and continues the same session',options,async t=>{
+ const f=await fixture(t,{vision:true}),id=await f.create(),prompt='Open '+f.pageUrl+' and click Open menu then Menu choice.';
+ f.plans.set(prompt,(results,request)=>{
+  assert.ok(results.length>=1,'Initial actual browser observation precedes inference');
+  assert.ok(request.tools.find(tool=>tool.function.name==='activate_tools').function.parameters.properties.names.items.enum.includes('desktop_windows'),'Other authorized tools remain available on demand');
+  assert.ok(request.tools.length<5,'A focused browser turn does not send the full tool catalog');
+  assert.ok(request.messages.some(message=>message.role==='system'&&message.content.includes('ACTIVE BROWSER TASK')));
+  const latest=results.at(-1);
+  if(results.length===1)return call({browserSessionId:latest.browserSessionId,steps:[{kind:'click',ref:ref(latest,'menu')}]});
+  if(results.length===2)return call({browserSessionId:latest.browserSessionId,steps:[{kind:'click',ref:ref(latest,'choice')}]});
+  const observationMessages=request.messages.filter(message=>message.role==='tool'&&message.tool_name==='browser_automate');
+  assert.equal(request.messages.filter(message=>['browser_automate','browser_recall'].includes(message.tool_name)&&message.images?.length).length,request.messages.some(message=>message.tool_name==='browser_recall')?1:0);
+  assert.equal(JSON.parse(observationMessages[0].content).archivedScreenshot.tool,'browser_recall');
+  if(!request.messages.some(message=>message.tool_name==='browser_recall'))return {function:{name:'browser_recall',arguments:{snapshotId:results[0].snapshotId}}};
+  const recalled=request.messages.find(message=>message.tool_name==='browser_recall');assert.ok(recalled.images?.length);assert.equal(JSON.parse(recalled.content).historical,true);
+ });
+ const result=await f.chat(id,prompt);
+ assert.equal(result.saved.responseState,'completed',result.saved.error);assert.deepEqual(f.hits,['menu','choice']);
+ assert.equal(f.loads.filter(url=>url==='/fixture').length,1);assert.equal(new Set(result.results.map(value=>value.browserSessionId)).size,1);
+ assert.equal(result.saved.actions[0].automaticObservation,true);assert.equal(result.saved.actions[0].completedSteps,0);
+ assert.ok(result.saved.actions.every(action=>['browser_automate','browser_recall'].includes(action.tool)&&action.success));
+});
+
+test('focused browser catalog loads another authorized tool and executes it on the following turn',options,async t=>{
+ const f=await fixture(t),id=await f.create(),prompt='Open '+f.pageUrl+' and click Open menu, inspecting local files if needed.';
+ f.plans.set(prompt,(results,request)=>{
+  const toolResults=request.messages.filter(message=>message.role==='tool');
+  if(!toolResults.some(message=>message.tool_name==='activate_tools'))return {function:{name:'activate_tools',arguments:{names:['file_list']}}};
+  assert.ok(request.tools.some(tool=>tool.function.name==='file_list'));
+  if(!toolResults.some(message=>message.tool_name==='file_list'))return {function:{name:'file_list',arguments:{path:''}}};
+  if(results.length===1)return call({browserSessionId:results[0].browserSessionId,steps:[{kind:'click',ref:ref(results[0],'menu')}]});
+ });
+ const result=await f.chat(id,prompt);assert.equal(result.saved.responseState,'completed');
+ const loaded=result.saved.actions.find(action=>action.tool==='activate_tools');assert.equal(loaded.executed,false);
+ assert.equal(result.saved.actions.find(action=>action.tool==='file_list').success,true);
+ assert.deepEqual(f.hits,['menu']);assert.equal(f.loads.filter(url=>url==='/fixture').length,1);
+});
+
+test('browser completion correction continues a visible unfinished game and preserves the rejected report',options,async t=>{
+ const f=await fixture(t),id=await f.create(),prompt='Complete the minigame at '+new URL('/completion-game',f.pageUrl).href+' until final completion.';
+ f.plans.set(prompt,(results,request)=>{
+  if(request.messages.some(message=>message.content?.startsWith?.('BROWSER_COMPLETION_CHECK:'))&&results.at(-1).controls.some(control=>control.id==='next'))return call({browserSessionId:results.at(-1).browserSessionId,steps:[{kind:'click',ref:ref(results.at(-1),'next')}]});
+ });
+ const result=await f.chat(id,prompt);assert.equal(result.saved.responseState,'completed',result.saved.error);assert.deepEqual(f.hits,['final-stage']);
+ assert.equal(result.saved.browserCompletionCheck.rejectedReports.length,1);assert.equal(result.saved.browserCompletionCheck.status,'continuation_resolved');assert.match(result.results.at(-1).visibleText,/NICE, HUMAN!/);
+ assert.ok(result.saved.actions.some(action=>action.completionObservation&&action.completedSteps===0),'Final completion includes a fresh read-only observation');
+});
+
+test('repeated empty completion reports cannot mark an unfinished browser game complete',options,async t=>{
+ const f=await fixture(t),id=await f.create(),prompt='Complete the minigame at '+new URL('/completion-game',f.pageUrl).href+' until final completion.';
+ const result=await f.chat(id,prompt);assert.equal(result.saved.responseState,'interrupted');assert.equal(result.saved.errorCode,'BROWSER_TASK_INCOMPLETE');assert.equal(result.saved.browserCompletionCheck.rejectedReports.length,2);assert.deepEqual(f.hits,[]);
+});
+
+test('final observation catches a next stage that appeared after the model last observed the page',options,async t=>{
+ const f=await fixture(t),id=await f.create(),prompt='Complete the minigame at '+new URL('/transition-game',f.pageUrl).href+' until final completion.';let staleDraft=false;
+ f.plans.set(prompt,async(results,request)=>{
+  const latest=results.at(-1);
+  if(results.length===1)return call({browserSessionId:latest.browserSessionId,steps:[{kind:'click',ref:ref(latest,'check')}]});
+  if(!staleDraft){staleDraft=true;assert.ok(!latest.controls.some(control=>control.text==='NEXT STAGE'));await wait(1300);return;}
+  if(request.messages.some(message=>message.content?.startsWith?.('BROWSER_COMPLETION_CHECK:'))&&latest.controls.some(control=>control.text==='NEXT STAGE'))return call({browserSessionId:latest.browserSessionId,steps:[{kind:'click',ref:ref(latest,'check')}]});
+ });
+ const result=await f.chat(id,prompt);assert.equal(result.saved.responseState,'completed',result.saved.error);assert.deepEqual(f.hits,['transition-final']);
+ assert.equal(result.saved.browserCompletionCheck.rejectedReports.length,1);assert.match(result.results.at(-1).visibleText,/NICE, HUMAN!/);
+});
 
 test('explicit CAPTCHA request auto-detects and verifies a checkbox without inference, replay or outer form submission',options,async t=>{
   const f=await fixture(t),id=await f.create(),url=new URL('/captcha',f.pageUrl).href;

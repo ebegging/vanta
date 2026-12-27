@@ -19,7 +19,7 @@ async function bodyJson(req){let raw='';for await(const chunk of req)raw+=chunk;
 function cloudReply(output,usage={input_tokens:100,output_tokens:20,total_tokens:120,input_tokens_details:{cached_tokens:40},output_tokens_details:{reasoning_tokens:5}}){return {id:'resp_fixture_'+Math.random().toString(16).slice(2),object:'response',status:'completed',output,usage};}
 function message(text){return {type:'message',id:'msg_fixture',role:'assistant',status:'completed',content:[{type:'output_text',text,annotations:[]}]};}
 
-async function fixture({envKey=true,cloudError=false,keyVerificationStatus=200,ollamaModels=[{name:'qwen3:14b',capabilities:['completion','tools']}],extraEnv={}}={}){
+async function fixture({envKey=true,cloudError=false,keyVerificationStatus=200,ollamaModels=[{name:'qwen3:14b',capabilities:['completion','tools']}],extraEnv={},planningTools=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-cloud-test-'));
   for(const file of sourceFiles){const dest=path.join(dir,file);await mkdir(path.dirname(dest),{recursive:true});await cp(path.join(sourceRoot,file),dest,{recursive:true});}
   const localCalls=[],cloudCalls=[];
@@ -56,6 +56,7 @@ async function fixture({envKey=true,cloudError=false,keyVerificationStatus=200,o
     if(cloudError){res.statusCode=429;return res.end(JSON.stringify({error:{message:'Fixture quota error. Private token vanta-test-key must be redacted.',type:'insufficient_quota'}}));}
     const input=JSON.stringify(body.input||[]);
     let output=[message('Completed using the cloud fallback.')];
+    if(planningTools&&body.instructions.includes('Create a prioritized plan')&&body.tools?.length)output=[{type:'function_call',id:'fc_plan_'+cloudCalls.length,call_id:'call_plan_'+cloudCalls.length,name:'site_list',arguments:'{}'}];
     if(input.includes('CLOUD_TOOL_ROUND_TRIP')){
       if(!input.includes('function_call_output'))output=[
         {type:'reasoning',id:'rs_fixture',summary:[{type:'summary_text',text:'Use one project tool and inspect its result.'}],encrypted_content:'fixture-encrypted-reasoning'},
@@ -294,6 +295,14 @@ test('team activity identifies the actual API model after cloud routing without 
   assert.ok(!['queued','running'].includes(task.status));assert.equal(task.steps.filter(step=>step.status==='completed').length,6);
   assert.equal(task.activity.model,'gpt-6.1-sol');assert.ok(task.steps.every(step=>step.routing?.model==='gpt-6.1-sol'));
   assert.equal(f.cloudCalls.length,6);assert.equal(f.localCalls.length,0);assert.ok(!JSON.stringify(task.activity).includes('vanta-test-key'));
+});
+
+test('cloud-first planning can hand off after inspections without local planning metadata',async t=>{
+ const f=await fixture({planningTools:true});t.after(f.cleanup);await f.enable();
+ const created=await f.api('/api/teams','POST',{type:'project',project:'cloud-plan-handoff',objective:'Review this existing project and report actual checks.',model:'qwen3:14b',cloudMode:'sol',run:false,web:false});assert.equal(created.status,201,created.text);
+ let task;for(let attempt=0;attempt<200;attempt++){task=(await f.api('/api/teams/'+created.data.task.id)).data.task;if(!['queued','running'].includes(task.status))break;await wait(40);}
+ assert.equal(task.steps.filter(step=>step.status==='completed').length,6,JSON.stringify({status:task.status,error:task.error,steps:task.steps.map(step=>({id:step.id,status:step.status,calls:step.calls,error:step.error}))}));
+ assert.equal(task.steps[0].calls,3);assert.equal(task.steps[0].planning.handoff.reason,'initial_inspection_complete');assert.equal(f.localCalls.length,0);
 });
 
 test('Agent Teams retries preserve an explicit local-only routing choice',async t=>{

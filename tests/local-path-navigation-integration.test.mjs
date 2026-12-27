@@ -149,6 +149,25 @@ test('Computer off hides local path navigation and rejects an injected call with
  assert.deepEqual(f.errors,[]);assert.ok(!result.message.actions.some(action=>action.tool==='local_fs_open'&&action.success===true));assert.doesNotMatch(JSON.stringify(result.session.messages),/Unselected reference/);assert.equal(await readFile(f.external,'utf8'),'Unselected reference.\n');
 });
 
+test('planning inspection transitions to a complete handoff and all six local-edit roles',async t=>{
+ const f=await fixture(t);
+ f.setPlan(({body,role})=>{
+  if(role==='Orchestrator'&&body.tools?.length)return [tool('local_file_open',{id:f.item.id,file:''})];
+  return [];
+ });
+ const created=await f.api('/api/teams',{...f.options,type:'local-edit',objective:'Use six roles to inspect the selected original and report the evidence. Preserve all files; no edits are requested.'});
+ assert.equal(created.status,201,created.text);const task=await f.task(created.data.task.id);
+ assert.deepEqual(f.errors,[]);assert.equal(task.status,'completed',JSON.stringify({error:task.error,validation:task.validation}));
+ const planner=f.calls().filter(call=>call.role==='Orchestrator');assert.equal(planner.length,4);
+ assert.ok(planner.slice(0,3).every(call=>names(call.body).includes('local_file_open')));
+ assert.equal(planner[3].body.tools,undefined);assert.equal(planner[3].body.think,false);
+ assert.ok(planner.every(call=>call.body.options.num_predict>0));assert.equal(task.steps[0].planning.handoff.status,'completed');
+ assert.deepEqual(f.calls().map(call=>call.role).filter((role,index,all)=>index===0||role!==all[index-1]),roles);
+ assert.ok(task.steps.every(step=>step.status==='completed'));assert.equal(task.actions.length,3);assert.ok(task.actions.every(action=>action.success===true));
+ assert.ok(f.calls().filter(call=>call.role!=='Orchestrator').every(call=>names(call.body).includes('local_file_open')));
+ assert.equal(await readFile(f.original,'utf8'),'Selected source.\n');
+});
+
 test('all read-capable local-edit team roles can navigate without falsely attaching external paths',async t=>{
  const f=await fixture(t);
  f.setPlan(({body,role,results})=>{

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
-import {mkdtemp,mkdir,cp,readFile,writeFile,lstat,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,cp,readFile,writeFile,lstat,stat,rm} from 'node:fs/promises';
 
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const MODEL='huihui_ai/Qwen3.8-abliterated:27b-q4_K_M';
@@ -291,6 +291,51 @@ test('a tool-enabled Orchestrator executes real inspections before handing off t
   assert.equal(task.actions.filter(action=>action.agentRole==='orchestrator'&&action.success).length,2);assert.equal(planner[1].messages.filter(message=>message.role==='tool').length,2);
   assert.deepEqual(f.calls.map(c=>c.role).filter((role,index,list)=>role!==list[index-1]),ROLES);assert.ok(task.steps.every(s=>s.status==='completed'));
   assert.match(await readFile(path.join(f.root,'projects','plain-planner','index.html'),'utf8'),/Verified capability-aware team edit/);assert.equal(f.cloudCalls.length,0);
+});
+
+test('a planner that keeps requesting inspections hands off after completed evidence and preserves later role tools',async t=>{
+ const f=await fixture(t,({role,body,project,finish})=>{
+  if(role==='Orchestrator'&&body.tools?.length)return finish('',[{function:{name:'site_files',arguments:{project}}}]);
+  if(role==='Coding agent'&&!body.messages.some(m=>m.role==='tool'))return finish('',[{function:{name:'site_write',arguments:{project,file:'index.html',content:'<!doctype html><title>Handoff verified</title><h1>Implemented after actual planning inspection</h1>'}}}]);
+  finish(role+': complete handoff or verified fixture report.');
+ });
+ const result=await f.chat({content:'Build a complete website project named planner-handoff with a homepage, testing and review.',systemInstructions:''});
+ const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;
+ assert.equal(task.status,'completed',result.response.text);
+ const planner=f.calls.filter(c=>c.role==='Orchestrator');assert.equal(planner.length,4);
+ assert.ok(planner.slice(0,3).every(c=>c.body.tools?.length));assert.equal(planner[3].body.tools,undefined);assert.equal(planner[3].body.think,false);
+ assert.ok(planner.every(c=>c.body.options.num_predict>0),'Planning budgets reach the provider, including tool rounds');
+ assert.ok(planner.every(c=>!Object.keys(c.body).some(k=>k.startsWith('_teamPlanning'))),'Internal planning controls stay out of provider requests');
+ assert.ok(planner[3].body.messages.some(m=>m.role==='tool'&&m.content.includes('index.html')),'Completed file inventory reaches finalization even when repeated results are compacted');
+ assert.deepEqual(task.actions.filter(a=>a.agentRole==='orchestrator').map(a=>a.success),[true,true,true]);
+ assert.equal(task.steps[0].planning.handoff.status,'completed');assert.equal(task.steps[0].planning.handoff.reason,'initial_inspection_complete');
+ assert.equal(task.steps[0].planning.stats.inputTokens,80);assert.equal(task.steps[0].planning.stats.outputTokens,40);
+ assert.equal(task.steps[0].stats.inputTokens,80);assert.equal(task.steps[0].stats.outputTokens,40);
+ assert.ok(f.calls.filter(c=>c.role!=='Orchestrator').every(c=>c.body.tools?.some(t=>t.function.name==='site_write')));
+ assert.ok(task.steps.every(s=>s.status==='completed'));assert.equal(f.cloudCalls.length,0);
+ assert.match(await readFile(path.join(f.root,'projects/planner-handoff/index.html'),'utf8'),/Implemented after actual planning inspection/);
+});
+
+for(const finalizationFails of [false,true])test('planning output boundary checkpoints unfinished calls and '+(finalizationFails?'preserves a failed handoff':'advances through a complete handoff'),async t=>{
+ const f=await fixture(t,({role,roleAttempt,body,project,part,res,finish})=>{
+  if(role==='Orchestrator'&&roleAttempt===1){
+   part({content:'Unfinished planning draft.',toolCalls:[{function:{name:'site_write',arguments:{project,file:'unfinished.txt',content:'Must not be executed'}}}]});
+   res.end(JSON.stringify({done:true,done_reason:'length',prompt_eval_count:20,eval_count:10})+'\n');return;
+  }
+  if(role==='Orchestrator'&&finalizationFails)return finish('',[]);
+  if(role==='Coding agent'&&!body.messages.some(m=>m.role==='tool'))return finish('',[{function:{name:'site_write',arguments:{project,file:'index.html',content:'<!doctype html><h1>Real completed edit</h1>'}}}]);
+  finish(role+': complete concise handoff or actual fixture report.');
+ });
+ const result=await f.chat({content:'Build a complete website project named planner-boundary with testing and review.',systemInstructions:''});
+ const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,planner=f.calls.filter(c=>c.role==='Orchestrator');
+ assert.equal(task.status,finalizationFails?'failed':'completed',result.response.text);assert.equal(planner.length,finalizationFails?3:2);
+ assert.ok(planner[0].body.tools?.length);assert.ok(planner.slice(1).every(c=>!c.body.tools?.length&&c.body.think===false));
+ assert.ok(planner.every(c=>c.body.options.num_predict>0));assert.equal(task.actions.filter(a=>a.file==='unfinished.txt').length,0);
+ assert.equal(await stat(path.join(f.root,'projects/planner-boundary/unfinished.txt')).then(()=>true,()=>false),false);
+ assert.equal(task.steps[0].planning.issues[0].code,'MODEL_OUTPUT_LIMIT');assert.equal(task.steps[0].planning.issues[0].provisionalTools,1);
+ assert.ok(task.steps[0].planning.drafts.length>0);assert.equal(f.cloudCalls.length,0);
+ if(finalizationFails){assert.ok(task.steps.slice(1).every(s=>s.status==='pending'));assert.equal(task.steps[0].planning.status,'failed');}
+ else{assert.ok(task.steps.every(s=>s.status==='completed'));assert.equal(task.steps[0].planning.handoff.status,'completed');assert.equal(task.steps[0].planning.stats.inputTokens,40);assert.equal(task.steps[0].stats.inputTokens,40);}
 });
 
 test('repeated parsed unadvertised calls fail a no-tool role after one retry and preserve both tool names',async t=>{

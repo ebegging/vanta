@@ -189,7 +189,8 @@ function describeControl(element){
 }
 function sameControl(a,b){return ['tag','type','text','id','name','role','label','placeholder','href','context'].every(key=>(a?.[key]??null)===(b?.[key]??null));}
 async function controlEntries(page,{mark=false,visible=false}={}){
-  const handles=await page.locator(CONTROL_SELECTOR).elementHandles(),entries=[];
+  const marker=await markCustomClickTargets(page);
+  const handles=await page.locator(CONTROL_SELECTOR+`,[data-vanta-clickable="${marker}"]`).elementHandles(),entries=[];
   for(const [position,handle] of handles.entries()){
     if(position>=400||entries.length>=80){await handle.dispose();continue;}
     const descriptor=redactControl(await handle.evaluate(describeControl).catch(()=>null),visible);
@@ -200,6 +201,22 @@ async function controlEntries(page,{mark=false,visible=false}={}){
     entries.push({descriptor,handle});
   }
   return entries;
+}
+async function markCustomClickTargets(page){
+  const session=await page.context().newCDPSession(page),marker=randomUUID(),group='vanta-controls-'+marker;
+  try{
+    await page.locator('[data-vanta-clickable]').evaluateAll(elements=>elements.forEach(element=>element.removeAttribute('data-vanta-clickable')));
+    // Chromium identifies registered click handlers, including listeners on
+    // custom div/span controls. Read only node metadata; never invoke handlers
+    // or expose JavaScript source/application state as page evidence.
+    const snapshot=await session.send('DOMSnapshot.captureSnapshot',{computedStyles:[]}),nodes=snapshot.documents[0]?.nodes;
+    for(const index of (nodes?.isClickable?.index||[]).slice(0,400)){
+      const resolved=await session.send('DOM.resolveNode',{backendNodeId:nodes.backendNodeId[index],objectGroup:group});
+      if(!resolved.object?.objectId)continue;
+      await session.send('Runtime.callFunctionOn',{objectId:resolved.object.objectId,returnByValue:true,functionDeclaration:'function(marker,nativeSelector){if(!(this instanceof Element)||this.ownerDocument!==document||this.matches(nativeSelector)||this===document.body||this===document.documentElement)return;const style=getComputedStyle(this),rect=this.getBoundingClientRect();if(style.display!=="none"&&style.visibility!=="hidden"&&style.visibility!=="collapse"&&rect.width>2&&rect.height>2)this.setAttribute("data-vanta-clickable",marker);}',arguments:[{value:marker},{value:CONTROL_SELECTOR}]});
+    }
+    return marker;
+  }finally{await session.send('Runtime.releaseObjectGroup',{objectGroup:group}).catch(()=>{});await session.detach().catch(()=>{});}
 }
 async function disposeHandles(handles){await Promise.all(handles.map(handle=>handle.dispose().catch(()=>{})));}
 async function visibleHandles(locator){const handles=await locator.elementHandles(),visible=[];for(const handle of handles){if(await handle.isVisible().catch(()=>false))visible.push(handle);else await handle.dispose();}return visible;}
@@ -282,7 +299,7 @@ async function interactiveResult(page,action,state,auth,steps=[]){
         if(attempt&&state.visible)auth=await authenticationCheckpoint(page);
         // Finishing animations can trigger page handlers. Observe the current
         // frame without finishing/cancelling animations or repeating inputs.
-        await page.screenshot({path:action.output,type:'png',fullPage:false,animations:'allow',timeout,...(auth?.masks?.length?{mask:auth.masks}:{})});
+        await page.screenshot({path:action.output,type:'png',fullPage:false,scale:'css',animations:'allow',timeout,...(auth?.masks?.length?{mask:auth.masks}:{})});
         const captured=await readFile(action.output);
         if(state.documentId!==documentId||pageHash(page.url())!==identity)throw Error('The loaded document changed during screenshot capture. The image was not accepted as a current observation.');
         if(captured.length<24||captured.subarray(0,8).toString('hex')!=='89504e470d0a1a0a')throw Error('Screenshot capture did not produce a valid PNG.');
