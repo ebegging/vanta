@@ -8,6 +8,21 @@ async function fixture(t){
  return {root,home,originals,registry,controller,execute};
 }
 
+test('missing directories report exact nested candidates without choosing substitutes or reading source',async t=>{
+ const f=await fixture(t);for(const dir of ['one/src','two/src','three/deeper/src'])await mkdir(path.join(f.originals,dir),{recursive:true});await writeFile(path.join(f.originals,'one/src/private.txt'),'SOURCE_MUST_NOT_BE_READ');
+ const selected=(await f.registry.select([f.originals])).items[0],args={id:selected.id,file:'src'};
+ const result=await f.execute('local_file_list',args,[selected.id]);assert.equal(result.success,false);assert.equal(result.code,'LOCAL_DIRECTORY_MISSING');assert.deepEqual(result.directoryCandidates.map(item=>item.file),['one/src','two/src']);assert.equal(result.directoryDiscovery.depth,1);assert.equal(result.directoryDiscovery.scannedFolders,3);assert.equal(result.nextTool.arguments.file,'');assert.doesNotMatch(JSON.stringify(result),/SOURCE_MUST_NOT_BE_READ/);
+ const chosen=await f.execute('local_file_list',result.directoryCandidates[0].nextTool.arguments,[selected.id]);assert.equal(chosen.success,true);assert.equal(chosen.relative,'one/src');assert.equal((await lstat(path.join(f.originals,'src')).catch(()=>null)),null);
+ await mkdir(path.join(f.originals,'src'));const exact=await f.execute('local_file_list',args,[selected.id]);assert.equal(exact.success,true);assert.equal(exact.relative,'src');assert.equal(exact.directoryCandidates,undefined);
+});
+
+test('directory candidate discovery remains bounded and inside the selected original',async t=>{
+ const f=await fixture(t);for(let i=0;i<18;i++)await mkdir(path.join(f.originals,'child-'+String(i).padStart(2,'0')+'/src'),{recursive:true});
+ const outside=path.join(f.root,'outside');await mkdir(path.join(outside,'src'),{recursive:true});await symlink(outside,path.join(f.originals,'outside-link'),process.platform==='win32'?'junction':'dir');
+ const selected=(await f.registry.select([f.originals])).items[0];const result=await f.execute('local_file_list',{id:selected.id,file:'src'},[selected.id]);assert.equal(result.directoryCandidates.length,16);assert.equal(result.directoryDiscovery.omittedFolders,2);assert.ok(result.directoryCandidates.every(item=>item.file.startsWith('child-')));
+ await assert.rejects(f.execute('local_file_list',{id:selected.id,file:'../outside/src'},[selected.id]));
+});
+
 test('credential selection denial preserves typed evidence for every original tool without exposing contents',async t=>{
  const f=await fixture(t),secret=path.join(f.originals,'.env');await writeFile(secret,'private fixture contents');
  await writeFile(path.join(f.originals,'.env.example'),'EXAMPLE=replace-me');

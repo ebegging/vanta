@@ -8,10 +8,11 @@ import {createLocalToolRecovery} from '../tools/local-tool-recovery.mjs';
 
 const source=await readFile(new URL('../server.mjs',import.meta.url),'utf8');
 function section(start,end){const from=source.indexOf(start),to=source.indexOf(end,from);assert.ok(from>=0&&to>from,start);return source.slice(from,to);}
-function fixture({speculative=false,respond,checkpointError}={}){
+function fixture({speculative=false,respond,checkpointError,metadata={contextLimit:262144,metadataStatus:'known'}}={}){
   const observed={requests:[],snapshots:[],checkpoints:[],events:[],released:0,speculativeCalls:0};
   const context=vm.createContext({TextDecoder,Buffer,createHash,performanceHardwareSnapshot:null,adaptiveContextState:new WeakMap(),BUILD_MUTATIONS:new Set(['site_write','site_patch']),BUILD_COMMANDS:new Set(['site_task']),CLOUDFLARE_MUTATIONS:new Set(),parseToolArguments:value=>typeof value==='string'?JSON.parse(value):value,isOllamaCloudModel:()=>false,isAtomicDeepSeekModel:()=>false,configuredLocalBackend:async()=>null,speculative:{enabled:speculative},llamaChatTurn:async()=>{observed.speculativeCalls++;return {content:'Fixture speculative answer.'};},acquireInferenceSlot:async()=>()=>observed.released++,ollamaBase:'http://isolated-no-network',localInferenceTransport:()=>({}),capturePreferenceContext:()=>({}),markOllamaToolParseError:error=>error,modelResponseError:async()=>Error('Unexpected fixture HTTP failure'),modelStream:async(url,request)=>{observed.requests.push({url,request});return {statusCode:200,async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify({message:{content:'Fixture answer.'},done:true})+'\n');}};}});
   Object.assign(context,{modelActivityContexts:new WeakMap(),activityBegin:()=>({}),activityEnd:()=>{},activityPhase:()=>{},recoverRepeatedTurn:async(request,signal,onPart,execute)=>execute(request),recoverToolCallTurn:async(request,signal,onPart,execute)=>execute(request)});
+  Object.assign(context,{ensurePerformanceModelMetadata:async()=>{observed.metadataCalls=(observed.metadataCalls||0)+1;},knownPerformanceMetadata:()=>metadata});
   if(respond)context.modelStream=async(url,request)=>{observed.requests.push({url,request});observed.snapshots.push(JSON.parse(JSON.stringify(request)));const parts=await respond(observed.requests.length,request);return {statusCode:200,async *[Symbol.asyncIterator](){for(const part of parts)yield Buffer.from(JSON.stringify(part)+'\n');}};};
   vm.runInContext(section('function selectAdaptiveContext(','function referenceIdenticalRead(')+section('function automaticContextCeiling(','function automaticPerformanceFor(')+section('function prepareLocalPerformance(','let activeInference =')+section('function requestPerformancePolicy(','// Budget belongs to')+section('async function continueLocalOutput(','async function localChatTurn(')+section('async function localChatTurn(','function accumulateStats(')+section('function accumulateStats(','const BUILD_MUTATIONS=') ,context);
   context.localWorkSupport=async()=>({compactLocalWorkMessages});
@@ -22,6 +23,11 @@ function fixture({speculative=false,respond,checkpointError}={}){
 }
 const automatic=(overrides={})=>({mode:'auto',provider:'ollama',autoContext:true,autoContextLimit:32768,contextLimit:32768,modelContextLimit:262144,contextLimitKnown:true,...overrides});
 const request=(content='A short local request.',policy=automatic())=>({model:'fixture-local',messages:[{role:'user',content}],options:{temperature:0.25},_performancePolicy:policy});
+
+test('persistently unavailable maximum stops honestly after one forced metadata refresh and retains full evidence',async()=>{
+ const f=fixture({metadata:null}),owner={},value=request('Protected goal '.repeat(9000),automatic({contextMode:'max',contextPreference:'max',modelContextLimit:null,contextLimitKnown:false}));value._preferenceTarget=owner;
+ await assert.rejects(f.chatTurn(value,new AbortController().signal),error=>error.code==='MODEL_CONTEXT_BUDGET');assert.equal(f.observed.metadataCalls,2);assert.equal(f.observed.requests.length,0);assert.equal(f.observed.checkpoints.length,1);assert.equal(f.observed.checkpoints[0].messages[0].content,value.messages[0].content);assert.equal(owner.contextMetadata.status,'unavailable');
+});
 
 test('maximum context uses the exact validated model window without adaptive or tier clamps',()=>{
  const f=fixture();

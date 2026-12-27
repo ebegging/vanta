@@ -155,6 +155,33 @@ export function createLocalEditController({localFiles,validateText=async()=>null
    await confirm();
    return {...result,file:result.file??result.relative??candidate.file,originalArguments,effectiveArguments,selectionCorrection,...(candidate.prefix?{pathCorrection:candidate.prefix.pathCorrection}:{}),message:selectionCorrection.message+(result.message?' '+result.message:'')};
   }
+  async function nestedDirectoryCandidates(listing){
+   const nearest=listing.nearestExistingDirectory;
+   if(listing.code!=='LOCAL_DIRECTORY_MISSING'||!nearest||!Array.isArray(nearest.entries))return listing;
+   const parent=path.posix.dirname(listing.relative),leaf=path.posix.basename(listing.relative);
+   if((parent==='.'?'':parent)!==nearest.relative)return listing;
+   const folders=nearest.entries.filter(entry=>entry.kind==='folder'),candidates=[];
+   let scannedFolders=0,unavailableFolders=0;
+   for(const folder of folders.slice(0,16)){
+    signal?.throwIfAborted();
+    try{
+     const target=await registry.resolve(args.id,folder.path,{directory:true}),before=await lstat(target.full,{bigint:true});
+     const inventory=await registry.files(args.id,folder.path);
+     const confirmed=await registry.resolve(args.id,folder.path,{directory:true}),after=await lstat(confirmed.full,{bigint:true});
+     if(inventory.success!==true||targetKey(target.full).key!==targetKey(confirmed.full).key||['dev','ino','mtimeNs','ctimeNs'].some(key=>before[key]!==after[key])){unavailableFolders++;continue;}
+     scannedFolders++;
+     for(const entry of inventory.entries){
+      const sameName=process.platform==='win32'?entry.name.toLowerCase()===leaf.toLowerCase():entry.name===leaf;
+      if(entry.kind!=='folder'||!sameName)continue;
+      // The listing reports an observation, never an alias or substitute. A
+      // later explicit tool call revalidates the full selected-relative path.
+      await registry.resolve(args.id,entry.path,{directory:true});
+      candidates.push({file:entry.path,nextTool:{name:'local_file_list',arguments:{id:args.id,file:entry.path}},contentsRead:false});
+     }
+    }catch(error){signal?.throwIfAborted();unavailableFolders++;}
+   }
+   return {...listing,directoryCandidates:candidates,directoryDiscovery:{depth:1,scannedFolders,unavailableFolders,omittedFolders:Math.max(0,folders.length-16)},guidance:candidates.length?'The requested directory is missing. Observed nested directories with that exact name: '+candidates.map(candidate=>JSON.stringify(candidate.file)).join(', ')+'. Select the one belonging to the intended project and use its exact directoryCandidates.nextTool. Keep every parent component; these are distinct paths, not aliases. No source contents were opened and no folder was created.':listing.guidance};
+  }
   async function versionedDirectoryListing(file){
    const before=await currentDirectoryIdentity({id:args.id,file},{ids,signal});
    if(item.kind==='folder'&&before.exists&&before.kind==='file'&&availableTools.includes('local_file_inspect')){
@@ -164,7 +191,7 @@ export function createLocalEditController({localFiles,validateText=async()=>null
     signal?.throwIfAborted();
     return {...inspection,resultType:'file_metadata',executedTool:'local_file_inspect',toolCorrection:{requestedTool:'local_file_list',executedTool:'local_file_inspect',reason:'file_not_directory'},directoryListed:false,read:false,content:null,contentAvailable:false,written:false,patched:false,message:'The exact target is a file. Inspected its format instead of dispatching a directory listing. No directory or source content was read and no file was changed. Use local_file_open on this exact file for supported text contents.'};
    }
-   const listing=await registry.files(args.id,file);
+   const listing=await nestedDirectoryCandidates(await registry.files(args.id,file));
    const after=await currentDirectoryIdentity({id:args.id,file},{ids,signal});
    if(before.selectionVersion!==after.selectionVersion||before.file!==after.file||targetKey(before.path).key!==targetKey(after.path).key)throw Object.assign(fail('The selected original changed identity or location while listing it. No stale inventory was returned; inspect its current location before retrying.',409),{code:'LOCAL_DIRECTORY_IDENTITY_CHANGED'});
    const consistent=before.selectionVersion===after.selectionVersion&&before.file===after.file&&targetKey(before.path).key===targetKey(after.path).key&&before.exists===after.exists&&before.kind===after.kind&&listing.selectionId===after.selectionId&&targetKey(listing.path).key===targetKey(after.path).key&&(listing.relative??listing.file)===after.file;
@@ -391,7 +418,7 @@ export function createLocalEditController({localFiles,validateText=async()=>null
   const artifact=name==='local_file_android'&&result.artifactVerified===true?result.artifacts?.[0]:null;
   const full=artifact?.savedTo||artifact?.path||result.savedTo||result.path||null;
   const kind=name==='local_file_android'&&args.action!=='inspect'&&args.action?'command':(writes.has(name)||name==='local_file_data_import'&&result.written===true)&&!result.recoverable&&!result.noOp?'write':'read';
-  return {...Object.fromEntries(['toolCorrection','directoryListed','resultType','executedTool','read','contentAvailable','sourceShape'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]])),tool:name,...(options.role?{agentRole:options.role}:{}),kind,success:result.success!==false&&!result.error,selectionId:result.selectionId||args.id,original:true,file:full||result.file||args.file||null,relativeFile:artifact?.file??result.file??args.file??'',path:full,savedTo:full,...Object.fromEntries(['selectionVersion','originalArguments','effectiveArguments','pathCorrection','selectionCorrection','selectedRoots','fileParent','candidates','observations','requestedFile','sha256','bytes','status','code','reason','retryable','requiredAction','protectedPath','configurationExamples','recoverable','noOp','written','patched','message','guidance','nextTool','format','encoding','textCompatible','archiveCandidate','inspection','exists','actualKind','expectedKind','nearestExistingDirectory','ancestorExists','ancestor','requestedSuffix','virtualEntryVerified','diagnostics','error','artifacts','exitCode','logPath','buildSucceeded','artifactVerified','functionalityVerified','testsVerified','tests','signingVerified','signatureExitCode','executed','jobId','recordCount','source','output','offline'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]])),...(['local_file_open','local_file_inspect'].includes(name)?Object.fromEntries(['resultType','executedTool','read','contentAvailable','fileVersion','metadataOnly','inventoryOnly','totalEntries','matchedEntries','hasMore','nextOffset','offset','limit','entries','memberPayloadsOpened','memberPayloadsDecoded','extracted','ignoredTextRange','textReadAttempted','complete','truncated','start','count','totalLines','returnedLines'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]])):{}),...(name==='local_file_archive_find'?{entry:result.entry??args.entry,...Object.fromEntries(['locationKind','unique','archiveReference','fileVersion','metadataOnly','inventoryOnly','totalEntries','matchedEntries','hasMore','entries','memberPayloadsOpened','memberPayloadsDecoded','extracted'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]]))}:{}),...(result.message?{detail:result.message}:{})};
+  return {...Object.fromEntries(['toolCorrection','directoryListed','resultType','executedTool','read','contentAvailable','sourceShape'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]])),tool:name,...(options.role?{agentRole:options.role}:{}),kind,success:result.success!==false&&!result.error,selectionId:result.selectionId||args.id,original:true,file:full||result.file||args.file||null,relativeFile:artifact?.file??result.file??args.file??'',path:full,savedTo:full,...Object.fromEntries(['selectionVersion','originalArguments','effectiveArguments','pathCorrection','selectionCorrection','selectedRoots','fileParent','candidates','observations','requestedFile','sha256','bytes','status','code','reason','retryable','requiredAction','protectedPath','configurationExamples','directoryCandidates','directoryDiscovery','recoverable','noOp','written','patched','message','guidance','nextTool','format','encoding','textCompatible','archiveCandidate','inspection','exists','actualKind','expectedKind','nearestExistingDirectory','ancestorExists','ancestor','requestedSuffix','virtualEntryVerified','diagnostics','error','artifacts','exitCode','logPath','buildSucceeded','artifactVerified','functionalityVerified','testsVerified','tests','signingVerified','signatureExitCode','executed','jobId','recordCount','source','output','offline'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]])),...(['local_file_open','local_file_inspect'].includes(name)?Object.fromEntries(['resultType','executedTool','read','contentAvailable','fileVersion','metadataOnly','inventoryOnly','totalEntries','matchedEntries','hasMore','nextOffset','offset','limit','entries','memberPayloadsOpened','memberPayloadsDecoded','extracted','ignoredTextRange','textReadAttempted','complete','truncated','start','count','totalLines','returnedLines'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]])):{}),...(name==='local_file_archive_find'?{entry:result.entry??args.entry,...Object.fromEntries(['locationKind','unique','archiveReference','fileVersion','metadataOnly','inventoryOnly','totalEntries','matchedEntries','hasMore','entries','memberPayloadsOpened','memberPayloadsDecoded','extracted'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]]))}:{}),...(result.message?{detail:result.message}:{})};
  }
  async function missingProtectedOriginal(error,call,options){
   const name=call?.function?.name||call?.name;

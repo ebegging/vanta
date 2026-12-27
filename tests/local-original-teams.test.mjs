@@ -19,7 +19,7 @@ function fixtureCleanupTarget(full){
   assert.match(path.basename(full),/^vanta-original-team-[A-Za-z0-9]+$/);
   return full;
 }
-async function fixture(t,{folder=false,originalName='main.js',originalContent='export const original = true;\n',modelPlan,initialMessages=[]}={}){
+async function fixture(t,{folder=false,originalName='main.js',originalContent='export const original = true;\n',modelPlan,metadataPlan,initialMessages=[]}={}){
   assert.equal(path.basename(originalName),originalName,'Fixture originals must use a literal basename');
   assert.ok(originalName&&!['.','..'].includes(originalName)&&!/[\\/\x00-\x1f]/.test(originalName),'Fixture original names cannot leave their isolated directory');
   assert.ok(modelPlan===undefined||typeof modelPlan==='function','Fixture model plans must be explicit functions');
@@ -35,11 +35,12 @@ async function fixture(t,{folder=false,originalName='main.js',originalContent='e
   const original=path.join(external,originalName);await writeFile(original,originalContent);
   const initialSession=initialMessages.length?randomUUID():null;
   if(initialSession){const now=new Date().toISOString();await mkdir(path.join(root,'data'),{recursive:true});await writeFile(path.join(root,'data/sessions.json'),JSON.stringify({sessions:[{id:initialSession,title:'Legacy original-scope fixture',model:'qwen3:14b',createdAt:now,updatedAt:now,messages:initialMessages.map(message=>({id:randomUUID(),createdAt:now,...message}))}]}));}
-  let selected;const seen=[],mockErrors=[];
+  let selected,metadataCalls=0;const seen=[],mockErrors=[];
   const mock=http.createServer(async(req,res)=>{
     try{
     if(req.url==='/api/tags'){res.setHeader('content-type','application/json');return res.end(JSON.stringify({models:[{name:'qwen3:14b',capabilities:['completion','tools']}]}));}
     if(req.url==='/api/ps'){res.setHeader('content-type','application/json');return res.end('{"models":[]}');}
+    if(req.url==='/api/show'&&metadataPlan){const result=await metadataPlan(++metadataCalls);res.statusCode=result.status;res.setHeader('content-type','application/json');return res.end(JSON.stringify(result.body));}
     if(req.url!=='/api/chat'){res.statusCode=404;return res.end('{}');}
     let raw='';for await(const part of req)raw+=part;const payload=JSON.parse(raw);
     const system=payload.messages.find(item=>item.role==='system')?.content||'';
@@ -101,8 +102,39 @@ async function fixture(t,{folder=false,originalName='main.js',originalContent='e
   assert.equal(selection.status,200,selection.text);selected=selection.data.items[0];assert.ok(selected?.id,selection.text);
   const options={model:'qwen3:14b',computer:true,run:false,web:false,publish:false,cloudMode:'local',localFiles:[selected.id],profile:'balanced',options:{num_ctx:4096,think:false}};
   async function task(id){for(let index=0;index<250;index++){const response=await api('/api/teams/'+id);assert.equal(response.status,200,response.text);if(!['queued','running'].includes(response.data.task.status))return response.data.task;await pause(40);}throw Error('Local team did not finish: '+logs);}
-  return {root,external,original,selected,seen,mockErrors,options,api,task,initialSession,logs:()=>logs};
+  return {root,external,original,selected,seen,mockErrors,options,api,task,initialSession,metadataCalls:()=>metadataCalls,logs:()=>logs};
 }
+
+test('maximum default recovers unavailable metadata before a researcher exceeds the fallback window',async t=>{
+ const content='Observed source evidence.\n'.repeat(5000);
+ const f=await fixture(t,{folder:true,originalName:'evidence.txt',originalContent:content,metadataPlan:index=>index===1?{status:503,body:{error:'Fixture temporarily unavailable'}}:{status:200,body:{model_info:{'fixture.context_length':262144}}},modelPlan:({role,messages,selected,payload})=>{
+  if(role==='Researcher'&&!messages.length)return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id,file:'evidence.txt'}}}]};
+  if(role==='Researcher'){assert.equal(JSON.parse(messages[0].content).content,content,'Full source evidence must survive metadata recovery');assert.equal(payload.options.num_ctx,262144);}
+  return {calls:[],content:role+': inspected the recorded source without edits.'};
+ }});
+ const task=await createOriginalTask(f,{objective:'Inspect and review the selected original; do not modify it.',performance_mode:'auto',options:{think:false},readOnly:true});
+ assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);assert.equal(task.performance.contextPreference,'max');assert.equal(task.performance.contextLimit,262144);assert.equal(task.steps.find(step=>step.id==='researcher').inferencePerformance.context,262144);
+ assert.equal(task.actions.filter(action=>action.success===false).length,0);assert.equal(f.metadataCalls(),2);assert.equal(await readFile(f.original,'utf8'),content);
+ assert.ok(!task.steps.some(step=>step.workProgress?.reason==='MODEL_CONTEXT_BUDGET'),'Metadata recovery must preserve the original full request without unnecessary compaction');
+});
+
+for(const team of [false,true])test((team?'planner team':'direct chat')+' discovers the exact nested source directory after a missing root path',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>{
+  if(role===(team?'Researcher':'Direct')){
+   if(!messages.length)return {calls:[{function:{name:'local_file_list',arguments:{id:selected.id,file:'src'}}}]};
+   const missing=JSON.parse(messages[0].content);assert.equal(missing.code,'LOCAL_DIRECTORY_MISSING');assert.equal(missing.success,false);assert.deepEqual(missing.directoryCandidates.map(item=>item.file),['MERGED_PROJECT/src']);
+   if(messages.length===1)return {calls:[{function:missing.directoryCandidates[0].nextTool}]};
+   const found=JSON.parse(messages.at(-1).content);assert.equal(found.success,true);assert.equal(found.relative,'MERGED_PROJECT/src');assert.ok(found.entries.some(entry=>entry.path==='MERGED_PROJECT/src/main.txt'));
+  }
+  return {calls:[],content:role+': root src was missing; the observed source directory is MERGED_PROJECT/src. No files changed.'};
+ }});
+ await mkdir(path.join(f.external,'MERGED_PROJECT/src'),{recursive:true});await writeFile(path.join(f.external,'MERGED_PROJECT/src/main.txt'),'Original evidence');
+ let value;
+ if(team)value=await createOriginalTask(f,{objective:'Review the actual selected project layout without changes.',readOnly:true});
+ else{const id=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;value=(await chat(f,id,'Explain the selected folder layout.',{systemInstructions:'Use a single agent for this request.'})).message;}
+ assert.deepEqual(f.mockErrors,[]);assert.equal(team?value.status:value.responseState,'completed');const failures=value.actions.filter(action=>action.success===false);assert.equal(failures.length,1);assert.equal(failures[0].code,'LOCAL_DIRECTORY_MISSING');assert.equal(failures[0].directoryCandidates[0].file,'MERGED_PROJECT/src');
+ assert.ok(value.actions.some(action=>action.success&&action.relativeFile==='MERGED_PROJECT/src'));assert.ok(!(await readdir(f.external)).includes('src'));assert.equal(await readFile(path.join(f.external,'MERGED_PROJECT/src/main.txt'),'utf8'),'Original evidence');
+});
 
 async function assertOriginalTeam(task,f){
   assert.equal(task.type,'local-edit');assert.equal(task.status,'completed',JSON.stringify({events:task.events,validation:task.validation,error:task.error}));

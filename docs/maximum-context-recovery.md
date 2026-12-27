@@ -1,0 +1,9 @@
+# Maximum context and metadata recovery
+
+New automatic model settings default to Maximum. For a local Ollama model, this requests the validated context length reported by that model, rather than a fixed 32K hardware ceiling. Explicit Auto fit, numeric context, and provider-managed settings remain separate choices. Maximum context can consume more memory and take longer; an advertised context window is not a guarantee that every hardware configuration can allocate it.
+
+Vanta refreshes maximum-context metadata before each model turn, sharing cached lookups across concurrent requests. An unavailable result is retried after a short interval instead of remaining frozen in the team's initial performance snapshot. If an input exceeds the temporary fallback and no partial response has been generated, Vanta performs one fresh lookup before compacting the request. A recovered model limit updates the request and team performance snapshot without discarding source evidence or replaying tools.
+
+A transient lookup failure can reuse a previously validated context window only for the same known model digest. Replacement model digests and invalid metadata do not inherit that value. Saved response/role `contextMetadata` includes the lookup status, time, digest and a classified error; it does not retain raw error bodies. If no valid limit is available, the fallback remains explicitly reported. Context validation and evidence-preserving recovery still apply; a failed request is never reported as completed.
+
+Tests cover negative-cache recovery, concurrent lookups, model replacement, explicit context choices, and a six-role task that recovers a large researcher request from a failed initial lookup. The Windows EXE must be rebuilt and verified separately; publishing source does not update other installations.
