@@ -80,6 +80,32 @@ function assertNavigationReceipt(action,full,type){
  assert.equal(action.read,type==='text');assert.equal(action.contentAvailable,type==='text');assert.equal(action.written,false);assert.equal(action.patched,false);assert.notEqual(action.original,true);assert.equal(action.selectionId,undefined);assert.equal(action.localFiles,undefined);
 }
 
+test('parallel original directory requests resolve a nested project and persist the actual paths and timeline explanation',async t=>{
+ const f=await fixture(t);
+ for(const file of ['src','dashboard']){await mkdir(path.join(f.originals,'MERGED_PROJECT',file),{recursive:true});await writeFile(path.join(f.originals,'MERGED_PROJECT',file,'fixture.txt'),'Private fixture source.');}
+ await writeFile(path.join(f.originals,'MERGED_PROJECT/package.json'),'{"name":"navigation-fixture"}');
+ const selection=await f.api('/api/local-files/select',{paths:[f.originals],sessionId:f.sessionId});assert.equal(selection.status,200,selection.text);const selected=selection.data.items[0];
+ f.setPlan(({body,results})=>{
+  if(!results.length)return ['src','dashboard'].map(file=>tool('local_file_list',{id:selected.id,file}));
+  assert.equal(results.length,2);
+  for(const [index,result] of results.entries()){
+   const file=['src','dashboard'][index],value=result.value;
+   assert.equal(value.success,true);assert.equal(value.relative,'MERGED_PROJECT/'+file);assert.equal(value.pathCorrection.requestedFile,file);assert.equal(value.pathCorrection.requestedExists,false);
+   assert.equal(value.read,false);assert.equal(value.content,null);assert.ok(value.entries.every(entry=>entry.path.startsWith('MERGED_PROJECT/'+file+'/')));
+  }
+  return [];
+ });
+ const result=await f.message('List the source and dashboard directories in this selected project. Do not change any files.',{localFiles:[selected.id]});
+ assert.deepEqual(f.errors,[]);assert.equal(result.done.complete,true,result.message.error);
+ const actions=result.message.actions.filter(action=>action.tool==='local_file_list');assert.equal(actions.length,2);assert.ok(actions.every(action=>action.success===true));
+ for(const [index,action] of actions.entries()){
+  const file=['src','dashboard'][index],full=path.join(f.originals,'MERGED_PROJECT',file);
+  assert.equal(action.path,full);assert.equal(action.relativeFile,'MERGED_PROJECT/'+file);assert.equal(action.pathCorrection.requestedFile,file);
+  const event=result.message.activity.events.find(event=>event.path===full);assert.ok(event,JSON.stringify(result.message.activity));assert.equal(event.status,'completed');assert.match(event.summary,/Resolved project directory/);assert.match(event.summary,/requested path does not exist/);
+  assert.equal(await lstat(path.join(f.originals,file)).catch(()=>null),null);assert.equal(await readFile(path.join(full,'fixture.txt'),'utf8'),'Private fixture source.');
+ }
+});
+
 test('attached-original chat browses outside folders and reads actual text without expanding original write scope',async t=>{
  const f=await fixture(t);
  f.setPlan(({body,results})=>{

@@ -3,11 +3,12 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {ANDROID_PROJECT_TOOL,createAndroidProjectTool} from './local-android-project.mjs';
 import {DATA_IMPORT_TOOL,createDataImportTool} from './local-data-import.mjs';
+import {discoverNestedProjectDirectory} from './local-project-directory.mjs';
 
 const properties={id:{type:'string',description:'ID of an original file or folder selected in this chat.'},file:{type:'string',description:'Exact relative filesystem path returned by local_file_list inside the selected folder. Omit for an individually selected file. For a selected root folder use file=""; child paths begin inside that root, so do not repeat the selected folder name or paste its absolute path here. An archive is a file: never use archive.apk/assets/item as a filesystem path; use local_file_archive_list with file="archive.apk" and prefix="assets/item".'}};
 const expected={type:['string','null'],description:'Current sha256 returned by local_file_open for actual UTF-8 text. Use null only for a new file reported as exists:false inside a selected folder.'};
 export const LOCAL_EDIT_TOOLS=[
- ['local_file_list','List the original selected folder without importing or copying it. For a selected file returns that exact file.',['id'],properties],
+ ['local_file_list','List the original selected folder without importing or copying it. For a selected file returns that exact file. A missing directory may resolve to one verified nested project directory; pathCorrection and effectiveArguments report the actual path. Retain every returned parent component.',['id'],properties],
  ['local_file_open','Open a selected original using its actual kind and file format. Folders return resultType="directory_inventory" using local_file_list: immediate child names and relative paths, read=false and content=null. Open an exact returned child path to read its contents. UTF-8 text returns resultType="text", read=true, content and sha256. ZIP/APK returns resultType="archive_inventory" with entry metadata only, read=false and content=null. Other binary formats return resultType="file_metadata" without contents. Metadata is not decoded source, task completion or a live data feed. Missing children return resultType="missing", exists=false and sha256=null; do not invent their contents. Use the typed result to choose supported work, not repeated open calls.',['id'],{...properties,start:{type:'integer',minimum:1,description:'Optional 1-based starting line for text files only. Omit start/count to read complete text.'},count:{type:'integer',minimum:1,description:'Optional number of complete text lines. Folder, archive and binary results report that text ranges do not apply.'}}],
  ['local_file_inspect','Inspect an original file or folder without executing it. Files return format, encoding and size without exposing binary bytes. Folders return resultType="directory_inventory", immediate child names and exact relative paths via local_file_list, read=false and content=null; open an exact returned child to read its contents. Folder inventory and APK/ZIP metadata are not decoded contents, task completion or a live data feed.',['id'],properties],
  ['local_file_archive_list','List ZIP/APK package entry metadata without extracting, executing or reading entry contents. Supply the original archive file; prefix filters virtual archive paths such as assets/. Archive entries are not filesystem folders. Results are paginated; use nextOffset when present.',['id'],{...properties,prefix:{type:'string',description:'Optional archive-entry path prefix, for example assets/.'},offset:{type:'integer',minimum:0,description:'Zero-based page offset. Defaults to 0.'},limit:{type:'integer',minimum:1,maximum:1000,description:'Maximum entries in this metadata page. Defaults to 200.'}}],
@@ -155,33 +156,6 @@ export function createLocalEditController({localFiles,validateText=async()=>null
    await confirm();
    return {...result,file:result.file??result.relative??candidate.file,originalArguments,effectiveArguments,selectionCorrection,...(candidate.prefix?{pathCorrection:candidate.prefix.pathCorrection}:{}),message:selectionCorrection.message+(result.message?' '+result.message:'')};
   }
-  async function nestedDirectoryCandidates(listing){
-   const nearest=listing.nearestExistingDirectory;
-   if(listing.code!=='LOCAL_DIRECTORY_MISSING'||!nearest||!Array.isArray(nearest.entries))return listing;
-   const parent=path.posix.dirname(listing.relative),leaf=path.posix.basename(listing.relative);
-   if((parent==='.'?'':parent)!==nearest.relative)return listing;
-   const folders=nearest.entries.filter(entry=>entry.kind==='folder'),candidates=[];
-   let scannedFolders=0,unavailableFolders=0;
-   for(const folder of folders.slice(0,16)){
-    signal?.throwIfAborted();
-    try{
-     const target=await registry.resolve(args.id,folder.path,{directory:true}),before=await lstat(target.full,{bigint:true});
-     const inventory=await registry.files(args.id,folder.path);
-     const confirmed=await registry.resolve(args.id,folder.path,{directory:true}),after=await lstat(confirmed.full,{bigint:true});
-     if(inventory.success!==true||targetKey(target.full).key!==targetKey(confirmed.full).key||['dev','ino','mtimeNs','ctimeNs'].some(key=>before[key]!==after[key])){unavailableFolders++;continue;}
-     scannedFolders++;
-     for(const entry of inventory.entries){
-      const sameName=process.platform==='win32'?entry.name.toLowerCase()===leaf.toLowerCase():entry.name===leaf;
-      if(entry.kind!=='folder'||!sameName)continue;
-      // The listing reports an observation, never an alias or substitute. A
-      // later explicit tool call revalidates the full selected-relative path.
-      await registry.resolve(args.id,entry.path,{directory:true});
-      candidates.push({file:entry.path,nextTool:{name:'local_file_list',arguments:{id:args.id,file:entry.path}},contentsRead:false});
-     }
-    }catch(error){signal?.throwIfAborted();unavailableFolders++;}
-   }
-   return {...listing,directoryCandidates:candidates,directoryDiscovery:{depth:1,scannedFolders,unavailableFolders,omittedFolders:Math.max(0,folders.length-16)},guidance:candidates.length?'The requested directory is missing. Observed nested directories with that exact name: '+candidates.map(candidate=>JSON.stringify(candidate.file)).join(', ')+'. Select the one belonging to the intended project and use its exact directoryCandidates.nextTool. Keep every parent component; these are distinct paths, not aliases. No source contents were opened and no folder was created.':listing.guidance};
-  }
   async function versionedDirectoryListing(file){
    const before=await currentDirectoryIdentity({id:args.id,file},{ids,signal});
    if(item.kind==='folder'&&before.exists&&before.kind==='file'&&availableTools.includes('local_file_inspect')){
@@ -191,11 +165,19 @@ export function createLocalEditController({localFiles,validateText=async()=>null
     signal?.throwIfAborted();
     return {...inspection,resultType:'file_metadata',executedTool:'local_file_inspect',toolCorrection:{requestedTool:'local_file_list',executedTool:'local_file_inspect',reason:'file_not_directory'},directoryListed:false,read:false,content:null,contentAvailable:false,written:false,patched:false,message:'The exact target is a file. Inspected its format instead of dispatching a directory listing. No directory or source content was read and no file was changed. Use local_file_open on this exact file for supported text contents.'};
    }
-   const listing=await nestedDirectoryCandidates(await registry.files(args.id,file));
+   const discovery=await discoverNestedProjectDirectory({registry,id:args.id,args,listing:await registry.files(args.id,file),signal}),listing=discovery.listing;
    const after=await currentDirectoryIdentity({id:args.id,file},{ids,signal});
    if(before.selectionVersion!==after.selectionVersion||before.file!==after.file||targetKey(before.path).key!==targetKey(after.path).key)throw Object.assign(fail('The selected original changed identity or location while listing it. No stale inventory was returned; inspect its current location before retrying.',409),{code:'LOCAL_DIRECTORY_IDENTITY_CHANGED'});
    const consistent=before.selectionVersion===after.selectionVersion&&before.file===after.file&&targetKey(before.path).key===targetKey(after.path).key&&before.exists===after.exists&&before.kind===after.kind&&listing.selectionId===after.selectionId&&targetKey(listing.path).key===targetKey(after.path).key&&(listing.relative??listing.file)===after.file;
    const observed=listing.code==='LOCAL_DIRECTORY_MISSING'&&after.exists===false&&after.kind==='missing'||listing.success===true&&after.exists===true&&after.kind==='folder';
+   if(consistent&&observed&&name==='local_file_list'){
+    const resolved=await discovery.resolve();
+    if(resolved){
+     const current=await currentDirectoryIdentity(resolved.effectiveArguments,{ids,signal});
+     if(current.selectionVersion!==after.selectionVersion||current.kind!=='folder'||current.file!==resolved.file||targetKey(current.path).key!==targetKey(resolved.path).key)throw Object.assign(fail('The selected project changed during directory resolution. Inspect its current root again.',409),{code:'LOCAL_PROJECT_DIRECTORY_CHANGED'});
+     return {...resolved,selectionVersion:current.selectionVersion};
+    }
+   }
    return consistent&&observed?{...listing,selectionVersion:after.selectionVersion}:listing;
   }
   if(name==='local_file_list')try{return await versionedDirectoryListing(relative);}catch(error){if(error.code==='LOCAL_FILE_PATH_ANCESTOR')return await fileAncestor(error);throw error;}
