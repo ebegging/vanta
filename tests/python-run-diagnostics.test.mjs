@@ -85,6 +85,18 @@ test('successful Python output remains a success without an invented error',asyn
  assert.equal(action.success,true);assert.equal(action.exitCode,0);assert.equal(normalized(action.stdout),'Process completed successfully.\n');assert.equal(action.stderr,'');assert.ok(!action.error);assert.equal(inferences,2);
 });
 
+test('caught missing imports report actual interpreter diagnostics without converting optional probes into failures',async t=>{
+ const f=await fixture(t),{action}=await f.run('try:\n import vanta_fixture_missing_module\nexcept ModuleNotFoundError:\n print("All workers ready!")\n');
+ assert.equal(action.success,true);assert.equal(action.exitCode,0);assert.equal(action.taskVerified,false);assert.equal(action.importErrors[0].module,'vanta_fixture_missing_module');assert.ok(path.isAbsolute(action.interpreter.executable));assert.match(action.importDiagnostics,/may be optional/);assert.match(action.stdout,/All workers ready/);assert.ok(!action.error);
+ const receipt=JSON.parse(await readFile(path.join(f.root,action.processReceipt),'utf8'));assert.deepEqual(receipt.importErrors,action.importErrors);
+});
+test('printed missing-module text alone is not a runtime import failure',async t=>{
+ const f=await fixture(t),{action}=await f.run('print("No module named fixture_example. This is documentation.")\n');assert.equal(action.success,true);assert.deepEqual(action.importErrors,[]);assert.equal(action.importDiagnostics,undefined);
+});
+test('dynamic and required imports preserve their real missing module and exit',async t=>{
+ const f=await fixture(t),{action}=await f.run('import importlib\nimportlib.import_module("vanta_fixture_dynamic_missing")\n');assert.equal(action.success,false);assert.equal(action.exitCode,1);assert.ok(action.importErrors.some(item=>item.module==='vanta_fixture_dynamic_missing'));assert.match(action.stderr,/ModuleNotFoundError/);
+});
+
 test('a failed Python process is executed once and its side effect is not replayed automatically',async t=>{
  const f=await fixture(t);const code='from pathlib import Path\nwith Path("python-execution-count.txt").open("a", encoding="utf-8") as out:\n out.write("ran\\n")\nassert False, "failure after recorded side effect"\n';
  const {action,saved,inferences}=await f.run(code);

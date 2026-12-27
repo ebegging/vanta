@@ -128,6 +128,25 @@ test('repeated successful research reads hand off and the next agent makes a ver
  assert.ok(task.activity.events.some(event=>event.label==='Research evidence handed to Coding'&&event.status==='completed'));
 });
 
+test('repeated Python warm-up hands real import diagnostics to Coding which repairs and verifies a worker',async t=>{
+ let calls=0;
+ const warm='import sys, os\nsys.path.insert(0, os.getcwd())\ntry:\n import worker_fixture\nexcept ModuleNotFoundError:\n print("worker unavailable")\nprint("All workers ready!")\n';
+ const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected,payload})=>{
+  if(role==='Researcher'){if(messages.length)assert.equal(JSON.parse(messages.at(-1).content).success,true,messages.at(-1).content);assert.ok(++calls<=3);return {calls:[{function:{name:'python_run',arguments:{code:warm}}}]};}
+  if(role==='Coding agent'){
+   const prompt=payload.messages.find(item=>item.role==='user').content;assert.match(prompt,/repeated_python_command/);assert.match(prompt,/worker_fixture/);assert.match(prompt,/"taskVerified":false/);
+   if(!messages.length)return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'worker_fixture.py',expectedSha256:null,content:'READY = True\n'}}}]};
+   if(messages.length===1){assert.equal(JSON.parse(messages[0].content).success,true,messages[0].content);return {calls:[{function:{name:'python_run',arguments:{code:'import sys, os\nsys.path.insert(0, os.getcwd())\nimport worker_fixture\nassert worker_fixture.READY is True\nprint("WORKER_CHECK_PASSED")\n'}}}]};}
+   const check=JSON.parse(messages.at(-1).content);assert.equal(check.success,true);assert.match(check.stdout,/WORKER_CHECK_PASSED/);assert.ok(!check.importErrors.some(item=>item.module==='worker_fixture'));
+  }
+  return {calls:[],content:role+': retain actual execution receipts and verification scope.'};
+ }});
+ const task=await createOriginalTask(f,{objective:'Repair and verify the local worker in the selected folder.',run:true});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.equal(calls,3);
+ const handoff=task.steps.find(step=>step.id==='researcher').handoff;assert.equal(handoff.reason,'repeated_python_command');assert.equal(handoff.taskComplete,false);assert.ok(handoff.commandEvidence.importErrors.some(item=>item.module==='worker_fixture'));
+ assert.equal(await readFile(path.join(f.external,'worker_fixture.py'),'utf8'),'READY = True\n');assert.equal(task.actions.filter(action=>action.tool==='python_run'&&action.agentRole==='researcher').length,3);
+ assert.ok(task.actions.some(action=>action.agentRole==='coder'&&action.tool==='python_run'&&action.exitCode===0&&action.stdout.includes('WORKER_CHECK_PASSED')));
+});
+
 test('research handoff preserves read-only scope and does not invent edits',async t=>{
  const f=await fixture(t,{modelPlan:({role,messages,selected,payload})=>{
   if(role==='Researcher')return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id}}}]};

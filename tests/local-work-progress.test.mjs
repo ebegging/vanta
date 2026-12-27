@@ -52,6 +52,29 @@ function block(id,tool,args,value,{thinking,content=''}={}){return [{role:'assis
 const readBlock=(id,file,content,options)=>block(id,'site_read',{project:'fixture',file},{success:true,file,content},options);
 const goals=[{role:'system',content:'Only edit the selected original. Do not expose private data.'},{role:'user',content:'Fix the existing software, preserving its entry points.'}];
 
+const pythonObservation=(output='worker unavailable',code='print("worker unavailable")')=>({tool:'python_run',args:{code},result:{success:true,status:'completed',codeSha256:hash(code),workspace:'fixture',exitCode:0,stdout:output,stderr:'',outputComplete:true,outputTruncated:false,taskVerified:false,processReceiptComplete:true,processReceipt:'receipt-1',childProcesses:[]}});
+test('identical Python commands and outputs replan despite new receipt identities then stop honestly',()=>{
+ const tracker=createLocalWorkProgress(),observations=[];let decision;
+ for(let i=0;i<3;i++){const item=pythonObservation();item.result.processReceipt='receipt-'+i;observations.push(item);decision=tracker.observe(item);}
+ assert.equal(decision.state,'recover');assert.equal(decision.reason,'repeated_python_command');assert.equal(decision.commandEvidence.taskVerified,false);
+ const handoff=researchInspectionHandoff({role:'researcher',decision,observations});assert.equal(handoff.toRole,'coder');assert.equal(handoff.reason,'repeated_python_command');assert.equal(handoff.taskComplete,false);assert.match(handoff.commandEvidence.stdout,/unavailable/);
+ tracker.recoveryApplied();const stopped=tracker.observe(pythonObservation());assert.equal(stopped.state,'stalled');assert.match(stopped.message,/without task verification/);
+});
+test('changed Python results, source, intervening checks and role reset do not trigger an unchanged-command stop',()=>{
+ for(const change of [()=>pythonObservation('changed evidence'),()=>pythonObservation('worker unavailable','print("different code")')]){
+  const tracker=createLocalWorkProgress();tracker.observe(pythonObservation());tracker.observe(pythonObservation());assert.equal(tracker.observe(change()).state,'continue');
+ }
+ const tracker=createLocalWorkProgress();tracker.observe(pythonObservation());tracker.observe(pythonObservation());tracker.observe(read());assert.equal(tracker.observe(pythonObservation()).state,'continue');tracker.reset();assert.equal(tracker.observe(pythonObservation()).state,'continue');
+ for(const update of [{outputComplete:false},{stdoutTruncated:true},{taskVerified:true},{codeSha256:'unverified'},{exitCode:null}]){
+  const tracker=createLocalWorkProgress(),item=pythonObservation();Object.assign(item.result,update);for(let i=0;i<5;i++)assert.equal(tracker.observe(item).state,'continue');
+ }
+});
+test('Python subprocess identities omit volatile ids but retain differing command outcomes',()=>{
+ const tracker=createLocalWorkProgress();let decision;
+ for(let i=0;i<3;i++){const item=pythonObservation();item.result.childProcesses=[{id:i,pid:100+i,command:['fixture','probe'],status:'exited',exitCode:7}];item.result.success=false;item.result.error='Fixture child failed';decision=tracker.observe(item);}
+ assert.equal(decision.state,'recover');assert.equal(decision.commandEvidence.success,false);assert.equal(decision.commandEvidence.error,'Fixture child failed');assert.equal(decision.commandEvidence.childProcesses[0].exitCode,7);assert.equal(decision.commandEvidence.childProcesses[0].pid,undefined);
+});
+
 test('research read loops hand verified targets to Coding without manufacturing implementation evidence',()=>{
   const tracker=createLocalWorkProgress(),observation=read('src/main.js','private fixture source');
   const observations=Array.from({length:3},()=>structuredClone(observation));let decision;

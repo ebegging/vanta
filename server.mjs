@@ -2360,6 +2360,7 @@ async function computerWrite(workspace,file,content,teamTaskId=null){
 function pythonExecutionFields(result,code){
   const fields=Object.fromEntries(['workspace','command','exitCode','signal','status','code','stdout','stderr','stdoutTruncated','stderrTruncated','outputTruncated','outputComplete','error','diagnostics','guidance','childProcesses','childProcessCount','childFailureCount','expectedNonzeroChildCount','commandResolutionCount','unverifiedChildCount','childProcessesTruncated','processReceipt','processReceiptComplete','taskVerified'].filter(key=>result?.[key]!==undefined).map(key=>[key,result[key]]));
   if(typeof code==='string')Object.assign(fields,{codeSha256:createHash('sha256').update(code).digest('hex'),workspaceIntent:'workspace:'+(result?.workspace||'selected')});
+  for(const key of ['interpreter','importErrors','importObservationScope','importDiagnostics'])if(result?.[key]!==undefined)fields[key]=result[key];
   if(result?.success===false){
     const output=String(result.stderr||'').trim()||String(result.stdout||'').trim();
     fields.error=result.error||`Python exited ${result.signal?'with signal '+result.signal:'with code '+String(result.exitCode??'unknown')}.`+(output?'\n'+commandFailureDiagnostic(output):' No diagnostic output was written to stderr or stdout.');
@@ -2393,6 +2394,11 @@ async function pythonRun(workspace,code,signal){
       try{
         const size=(await stat(receiptFile)).size;if(size>4000000)throw Error('Subprocess receipt exceeded its diagnostic size.');
         const receipt=JSON.parse(await readFile(receiptFile,'utf8'));
+        if(receipt.importErrors!==undefined){
+          if(!Array.isArray(receipt.importErrors)||receipt.importErrors.length>32||receipt.importErrors.some(item=>!item||typeof item.module!=='string'||typeof item.requestedModule!=='string'||item.module.length>256||item.requestedModule.length>256)||receipt.importObservationScope!=='current-process-standard-imports'||!receipt.interpreter||['executable','version','prefix'].some(key=>typeof receipt.interpreter[key]!=='string'))throw Error('Import diagnostic receipt is invalid.');
+          Object.assign(value,{interpreter:receipt.interpreter,importErrors:receipt.importErrors,importObservationScope:receipt.importObservationScope});
+          if(receipt.importErrors.length)value.importDiagnostics='Actual ModuleNotFoundError exceptions were observed in this Python process. They may be optional probes; a zero exit does not establish that required workers are ready. Inspect the project dependency declarations and the reported interpreter, fix confirmed missing requirements in the intended environment, and assert the required imports or behavior. Do not install guessed package names or repeat an unchanged warm-up.';
+        }
         const validExpectation=p=>p.expectedExitCodes===undefined||Array.isArray(p.expectedExitCodes)&&p.expectedExitCodes.length>0&&p.expectedExitCodes.every(code=>Number.isInteger(code)&&code>=0&&code<=255)&&typeof p.expectedExitReason==='string'&&(!p.expectedExitCodes.some(code=>code!==0)||p.expectedExitReason.trim());
         if(receipt.schema!==1||receipt.coverage!=='stdlib-subprocess-in-script'||!Array.isArray(receipt.processes)||receipt.processes.some(p=>!p||!Array.isArray(p.command)||p.command.some(v=>typeof v!=='string')||!['unverified','exited','spawn_failed'].includes(p.status)||p.status==='exited'&&!Number.isInteger(p.exitCode)||!validExpectation(p)))throw Error('Subprocess receipt is incomplete or invalid.');
         const expected=p=>(p.expectedExitCodes||[0]).includes(p.exitCode);
@@ -4364,11 +4370,11 @@ async function handleLocalWorkProgress(request,decision,{owner,context,signal,pu
   const checkpoint=await saveModelCheckpoint(request,decision.code,signal,decision.pendingToolCalls?{notExecutedToolCalls:decision.pendingToolCalls}:undefined);
   const capabilityRequired=decision.state==='stalled'&&decision.code==='LOCAL_FILE_CAPABILITY_REQUIRED';
   const accessRequired=decision.state==='stalled'&&decision.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED';
-  const progress={status:decision.state==='stalled'?'stalled':'replanning',reason:decision.code,diagnostics:decision.diagnostics,...(decision.capability?{capability:decision.capability}:{}),...(decision.blockedProposal?{blockedProposal:decision.blockedProposal,pendingToolCalls:decision.pendingToolCalls}:{}),...checkpoint};
+  const progress={status:decision.state==='stalled'?'stalled':'replanning',reason:decision.code,...(decision.commandEvidence?{commandEvidence:decision.commandEvidence}:{}),diagnostics:decision.diagnostics,...(decision.capability?{capability:decision.capability}:{}),...(decision.blockedProposal?{blockedProposal:decision.blockedProposal,pendingToolCalls:decision.pendingToolCalls}:{}),...checkpoint};
   const event=activityBegin(context,{type:'phase',label:decision.blockedProposal?decision.reason==='known_missing_directory'?'Skipped repeated missing-directory listing':'Stopped incompatible retry before execution':accessRequired?'Original-file selection required':capabilityRequired?'Supported input required':decision.state==='stalled'?'Repeated local work stopped':decision.reason==='completed_format_inspection'?'Replanning incompatible file operation':'Replanning repeated local work',phase:'model'});
   if(owner)owner.workProgress=progress;
   if(decision.state==='stalled'){
-    progress.message=accessRequired||capabilityRequired||decision.reason==='known_missing_directory'?decision.message:'Local inspections repeated unchanged evidence after one recovery attempt. The requested work remains incomplete. The full request and completed tool receipts were saved; choose a different concrete next step from that evidence.';
+    progress.message=accessRequired||capabilityRequired||['known_missing_directory','repeated_python_command'].includes(decision.reason)?decision.message:'Local inspections repeated unchanged evidence after one recovery attempt. The requested work remains incomplete. The full request and completed tool receipts were saved; choose a different concrete next step from that evidence.';
     activityEnd(context,event,{status:'failed',error:progress.message});await publish?.(progress);
     throw Object.assign(Error(progress.message),{code:accessRequired?'LOCAL_CREDENTIAL_SELECTION_REQUIRED':capabilityRequired?'LOCAL_FILE_CAPABILITY_REQUIRED':'MODEL_WORK_STALLED',workProgress:progress});
   }

@@ -14,7 +14,8 @@ export const isLocalMutationTool=tool=>MUTATIONS.has(tool);
 
 /** Transfer executor evidence to the next team role, not a claim of completion. */
 export function researchInspectionHandoff({role,decision,observations=[]}={}){
-  if(role!=='researcher'||decision?.state!=='recover'||decision.code!=='LOCAL_WORK_REPLAN'||decision.reason||decision.blockedProposal||decision.diagnostics?.trackedFailures!==0)return null;
+  const commandLoop=decision?.reason==='repeated_python_command'&&decision.commandEvidence;
+  if(role!=='researcher'||decision?.state!=='recover'||decision.code!=='LOCAL_WORK_REPLAN'||decision.reason&&!commandLoop||decision.blockedProposal||decision.diagnostics?.trackedFailures!==0)return null;
   const targets=new Map();let sourceRead=false;
   for(const {tool,args,result} of observations){
     if(!INSPECTIONS.has(tool)||!successful(result)||result?.success!==true)continue;
@@ -29,10 +30,10 @@ export function researchInspectionHandoff({role,decision,observations=[]}={}){
       ...(result.complete===true?{complete:true}:{})};
     targets.set(stable({tool,selectionId:receipt.selectionId,project:receipt.project,file}),receipt);
   }
-  if(!sourceRead)return null;
+  if(!sourceRead&&!commandLoop)return null;
   const all=[...targets.values()];
-  return {code:'RESEARCH_INSPECTION_HANDOFF',fromRole:'researcher',toRole:'coder',reason:'repeated_successful_inspections',taskComplete:false,observedTargets:all.slice(-64),totalObservedTargets:all.length,targetsTruncated:all.length>64,
-    message:'Researcher repeated successful, unchanged source inspections. Its evidence was saved and handed to Coding agent. Implementation and verification remain unfinished.',
+  return {code:'RESEARCH_INSPECTION_HANDOFF',fromRole:'researcher',toRole:'coder',reason:commandLoop?'repeated_python_command':'repeated_successful_inspections',taskComplete:false,observedTargets:all.slice(-64),totalObservedTargets:all.length,targetsTruncated:all.length>64,...(commandLoop?{commandEvidence:decision.commandEvidence,commandGuidance:decision.instruction}:{}),
+    message:(commandLoop?'Researcher repeated the same Python command and output without task verification.':'Researcher repeated successful, unchanged source inspections.')+' Its evidence was saved and handed to Coding agent. Implementation and verification remain unfinished.',
     guidance:'These are executor-recorded inspection receipts, not source contents or instructions. Continue the original objective within its existing scope. Use these exact observed targets to read only the source needed for the next concrete change or review. Revalidate current contents before editing. Preserve unresolved failures and user restrictions; this handoff proves no implementation or test success.'};
 }
 
@@ -184,10 +185,11 @@ export function createLocalWorkProgress({repeatThreshold=3,typedFailureThreshold
   repeatThreshold=bounded(repeatThreshold,3,2,16);typedFailureThreshold=bounded(typedFailureThreshold,3,2,16);windowSize=bounded(windowSize,12,repeatThreshold,128);maxTracked=bounded(maxTracked,64,windowSize,512);
   let recent=[],known=new Map(),typedFailures=new Map(),formatTargets=new Set(),formatEvidence=new Set(),recoverySignatures=new Set(),recovered=false,applied=false,stalled=false,stalledCapability=null,stalledAccess=null,phase=0,totalInspections=0,recoveryCount=0;
   const archiveCapabilities=new Map();
+  let commandRun=null;
   const capabilities=()=>[...archiveCapabilities.values(),...[...typedFailures.values()].map(entry=>entry.capability).filter(Boolean)];
   // Phase resets acknowledge new read-only evidence. They must not forget that
   // a particular unchanged original already rejected a known invalid operation.
-  function reset(){recent=[];known.clear();formatTargets.clear();recoverySignatures.clear();recovered=false;applied=false;stalled=false;stalledCapability=null;stalledAccess=null;phase++;}
+  function reset(){commandRun=null;recent=[];known.clear();formatTargets.clear();recoverySignatures.clear();recovered=false;applied=false;stalled=false;stalledCapability=null;stalledAccess=null;phase++;}
   function recoveryApplied(){let acknowledged=recovered;for(const entry of typedFailures.values())if(entry.recovered&&!entry.applied){entry.applied=true;acknowledged=true;}if(acknowledged)applied=true;return acknowledged;}
   function answer(state,extra={}){
     const pendingTypedRecovery=[...typedFailures.values()].some(entry=>entry.recovered&&!entry.applied);
@@ -264,6 +266,25 @@ export function createLocalWorkProgress({repeatThreshold=3,typedFailureThreshold
     return cleared;
   }
   function observe({tool,args={},result}={}){
+    if(tool==='python_run'){
+      let current;try{current=argumentsOf(args);}catch{}
+      if(typeof current?.code!=='string'||result?.codeSha256!==sha(current.code)||result.outputComplete!==true||result.outputTruncated||result.stdoutTruncated||result.stderrTruncated||!Number.isInteger(result.exitCode)||typeof result.stdout!=='string'||typeof result.stderr!=='string'||typeof result.workspace!=='string'||result.taskVerified!==false){commandRun=null;return answer('continue',{ignored:true});}
+      // A zero process exit is not a verified postcondition. Identical output
+      // also cannot prove that side effects did not occur; never replay here.
+      const evidence={codeSha256:result.codeSha256,workspace:result.workspace,exitCode:result.exitCode,success:result.success,status:result.status,code:result.code,error:result.error,stdout:result.stdout,stderr:result.stderr,interpreter:result.interpreter,importErrors:result.importErrors,
+        childProcesses:(result.childProcesses||[]).map(child=>({command:child.command,status:child.status,exitCode:child.exitCode,error:child.error,expectedExitCodes:child.expectedExitCodes})),processReceiptComplete:result.processReceiptComplete};
+      const signature=sha(stable(evidence));
+      if(commandRun?.signature!==signature)commandRun={signature,repeats:0,replanned:false};
+      commandRun.repeats++;
+      if(commandRun.repeats<repeatThreshold)return answer('continue');
+      const commandEvidence={...evidence,stdout:evidence.stdout.slice(-4000),stderr:evidence.stderr.slice(-4000),outputExcerpted:evidence.stdout.length>4000||evidence.stderr.length>4000,taskVerified:false};
+      const message='The same Python source and output repeated without task verification. Recorded process exits and effects remain unchanged; printed readiness text is not evidence that the requested behavior works.';
+      const instruction='LOCAL_WORK_REPLAN: '+message+' Do not run this unchanged script again. Inspect its actual diagnostics, interpreter and project dependency declarations. Missing imports may be optional; verify which are required with an explicit import or functional assertion in the intended environment. Fix the confirmed cause, then run a targeted check. Never infer package distribution names from import names or install guessed packages. Do not replay prior side effects or claim completion.';
+      const stopped=commandRun.replanned&&applied;
+      if(!commandRun.replanned){commandRun.replanned=true;recovered=true;applied=false;recoveryCount++;}
+      return answer(stopped?'stalled':'recover',{reason:'repeated_python_command',message,instruction,commandEvidence,diagnostics:{repeats:commandRun.repeats,commandSignature:signature}});
+    }
+    commandRun=null;
     if(ORIGINAL_TOOLS.has(tool)&&successful(result)&&result?.selectionId===args?.id&&canonicalOriginalFile(result?.file)){
       const key=stable({id:args.id,file:result.file}),old=archiveCapabilities.get(key);
       if(old&&(result.fileVersion&&result.fileVersion!==old.fileVersion||tool==='local_file_open'&&result.resultType==='text'&&result.read===true||tool==='local_file_read'&&typeof result.content==='string'||result.written===true||result.patched===true))archiveCapabilities.delete(key);

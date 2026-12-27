@@ -13,3 +13,11 @@ Planning also preserves its current attempt and accumulated usage when an undisp
 Regression coverage includes a real temporary-file edit through the server with a deterministic model fixture, read-only scope preservation, and a Coding read loop that still fails without edits. Packaged release checks run the same handoff-to-edit scenario through the actual Windows executable. These tests verify orchestration, not the ability of an arbitrary model to complete every user objective.
 
 GitHub source publication does not automatically update another installation's executable.
+
+## Repeated Python commands
+
+Consecutive executions of identical Python source in the same workspace with the same complete output and process outcomes now request replanning after three observations. Receipt filenames and child process IDs do not manufacture new progress. Changed source/output, an intervening tool, incomplete output or a new role resets this comparison. The detector never reruns a command itself, and identical output does not prove an absence of side effects.
+
+Researcher transfers this command evidence to Coding with the saved checkpoint. Other roles receive a corrective instruction; another unchanged result after that instruction stops with the actual command diagnostic. Commands are not converted into successful inspections, and a handoff never resolves their recorded failures.
+
+The Python worker records actual `ModuleNotFoundError` observations through standard imports and `importlib.import_module`, alongside its interpreter path/version. This instrumentation covers the current process, not arbitrary child interpreters, and keeps at most 32 distinct import observations. Optional imports can legitimately fail: these observations do not change the script's exit status or assert that a dependency is required. Printed warning/success text alone creates no import diagnostic. Agents must inspect the project dependency contract, choose the intended environment, and verify required imports or behavior explicitly. Distribution names are not guessed from import names.
