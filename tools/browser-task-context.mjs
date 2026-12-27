@@ -18,7 +18,8 @@ export const ISOLATED_BROWSER_TASK_GUIDANCE='ACTIVE BROWSER TASK: The user reque
 export function createBrowserToolCatalog(){
  const selected=new Set(['browser_automate','captcha_research']);let authorized=new Map();
  return {
-  definitions(tools){
+  definitions(tools,observation){
+   if(observation?.success===false&&['BROWSER_DNS_NON_PUBLIC','BROWSER_DNS_LOOKUP_FAILED'].includes(observation.code)){for(const name of ['desktop_windows','browser_screen'])selected.add(name);}
    authorized=new Map(tools.map(tool=>[tool.function.name,tool]));
    return [...tools.filter(tool=>selected.has(tool.function.name)),{type:'function',function:{name:'activate_tools',description:'Load other enabled tools for the next turn when the browser task needs them. Choose exact names from the enum. This only loads definitions; it performs no file, browser or desktop action and grants no additional permission.',parameters:{type:'object',properties:{names:{type:'array',items:{type:'string',enum:[...authorized.keys()]},minItems:1}},required:['names'],additionalProperties:false}}}];
   },

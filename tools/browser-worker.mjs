@@ -2,8 +2,7 @@
 // web-enabled documentation tasks. Interactive sessions retain their page.
 import { readFile, mkdir, writeFile, lstat, realpath } from 'node:fs/promises';
 import { inflateSync } from 'node:zlib';
-import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import {checkPublic,browserNetworkFailureFields} from './browser-network.mjs';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -20,7 +19,7 @@ const maxMarkdown = 120_000;
 const maxTableBytes = 1_000_000;
 const pageHash=raw=>createHash('sha256').update(String(raw)).digest('hex');
 function publicBrowserURL(raw){try{const url=new URL(raw);url.username='';url.password='';url.search='';url.hash='';return url.href;}catch{return '';}}
-function workerError(error,visible){let message=String(error.message||error);if(visible)message=message.replace(/wss?:\/\/\S+/gi,'[browser control endpoint redacted]').replace(/https?:\/\/[^\s"'<>]+/gi,raw=>publicBrowserURL(raw));return {error:message.slice(0,1000),...(Number.isInteger(error.httpStatus)&&error.httpStatus>=100&&error.httpStatus<=599?{httpStatus:error.httpStatus}:{}),...(typeof error.retryAfter==='string'?{retryAfter:error.retryAfter.slice(0,200)}:{}),...(error.code==='ACCESS_CHALLENGE'&&error.accessChallenge===true?{code:'ACCESS_CHALLENGE',accessChallenge:true,challengeSignal:String(error.challengeSignal||'').slice(0,120)}:{}),...(error.status?{status:error.status,recoverable:error.recoverable===true,commandResult:{success:false,status:error.status,recoverable:error.recoverable===true,message:message.slice(0,1000)}}:{})};}
+function workerError(error,visible){let message=String(error.message||error);if(visible)message=message.replace(/wss?:\/\/\S+/gi,'[browser control endpoint redacted]').replace(/https?:\/\/[^\s"'<>]+/gi,raw=>publicBrowserURL(raw));const network=browserNetworkFailureFields(error);return {error:message.slice(0,1000),...network,...(Number.isInteger(error.httpStatus)&&error.httpStatus>=100&&error.httpStatus<=599?{httpStatus:error.httpStatus}:{}),...(typeof error.retryAfter==='string'?{retryAfter:error.retryAfter.slice(0,200)}:{}),...(error.code==='ACCESS_CHALLENGE'&&error.accessChallenge===true?{code:'ACCESS_CHALLENGE',accessChallenge:true,challengeSignal:String(error.challengeSignal||'').slice(0,120)}:{}),...(error.status?{status:error.status,recoverable:error.recoverable===true,commandResult:{success:false,status:error.status,recoverable:error.recoverable===true,message:message.slice(0,1000),...network}}:{})};}
 
 // This function runs only against the loaded main-document DOM. It neither
 // expands controls nor consults scripts, application stores, frames or APIs.
@@ -115,29 +114,6 @@ function observeMainDocumentResponse(state,page,response,{fromGoto=false}={}){
   }catch{ /* Non-document/closed-frame responses cannot establish readiness. */ }
 }
 function commitMainDocumentResponse(state,page){const receipt=state.navigationResponse;if(receipt&&receipt.pageIdentityHash===pageHash(page.url())){if(receipt.httpStatus>=200&&receipt.httpStatus<300)state.httpBlock=null;else if(receipt.httpStatus>=400)state.httpBlock={...receipt,error:'Page preview returned HTTP '+receipt.httpStatus};}}
-function publicAddress(ip) {
-  if (isIP(ip) === 4) {
-    const [a,b,c] = ip.split('.').map(Number);
-    return !(a===0 || a===10 || a===127 || a>=224 || a===169&&b===254 || a===172&&b>=16&&b<=31 || a===192&&b===168 || a===100&&b>=64&&b<=127 || a===192&&b===0&&c===0 || a===198&&(b===18||b===19) || a===192&&b===0&&c===2 || a===198&&b===51&&c===100 || a===203&&b===0&&c===113);
-  }
-  if (isIP(ip) === 6) {
-    if (ip.toLowerCase().includes('.')) return publicAddress(ip.slice(ip.lastIndexOf(':')+1));
-    const low=ip.toLowerCase();const first=parseInt(low.split(':')[0]||'0',16);
-    return first>=0x2000 && first<=0x3fff && !low.startsWith('2001:db8:');
-  }
-  return false;
-}
-async function checkPublic(raw) {
-  const url = new URL(raw);
-  if (!['https:','http:'].includes(url.protocol) || url.username || url.password) throw Error('Only HTTP(S) URLs without credentials can be crawled.');
-  if(url.port && !((url.protocol==='http:'&&url.port==='80')||(url.protocol==='https:'&&url.port==='443'))) throw Error('Public research URLs must use standard ports.');
-  const host=url.hostname.replace(/\.$/,'').toLowerCase();
-  if (!host.includes('.') || /\.(local|localhost|internal|test|invalid|onion|lan|home)$/.test(host)) throw Error('Private or local hostname blocked.');
-  if(isIP(host)){if(!publicAddress(host))throw Error('Private IP address blocked.');return url;}
-  const ips=await lookup(host,{all:true,verbatim:true});
-  if(!ips.length || ips.some(ip=>!publicAddress(ip.address))) throw Error('Private or unresolvable address blocked.');
-  return url;
-}
 function checkLocal(raw) {
   const url=new URL(raw);
   if(url.protocol!=='http:'|| !['127.0.0.1','localhost'].includes(url.hostname)||!/^\d+$/.test(url.port)||Number(url.port)<1024 || Number(url.port)>65535 || url.username || url.password) throw Error('Visual audit requires an explicit localhost HTTP preview on an unprivileged port.');
@@ -398,7 +374,9 @@ async function renderedContrast(page,output){
 async function run(action,session=null){
   const interactive=action.kind==='interactive';
   const allowLocal=action.kind==='visual'||(interactive&&action.local===true);
-  let url=allowLocal?checkLocal(action.url):await checkPublic(action.url);
+  let url;
+  try{url=allowLocal?checkLocal(action.url):await checkPublic(action.url);}
+  catch(error){error.beforeBrowserAction=true;throw error;}
   const state=interactive&&session?session:{},persistent=Boolean(interactive&&session);state.persistent=persistent;
   const visible=action.visible===true;
   if(visible&&!persistent)throw Error('A visible account browser requires a persistent interactive session.');
