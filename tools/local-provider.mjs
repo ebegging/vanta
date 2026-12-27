@@ -52,7 +52,7 @@ export function localProviderMessages(messages){
  flush();return result;
 }
 function normalizedModel(model,native,provider='lmstudio'){
- const instance=native?(model.loaded_instances||[])[0]:null,apiModel=native?instance?.id||model.key:model.id;
+ const instance=native?(model.loaded_instances||[])[0]:null,apiModel=native?model.key:model.id;
  if(typeof apiModel!=='string'||!apiModel||apiModel.length>500||/[\x00-\x1f]/.test(apiModel))return null;
  if(provider==='basalt'){
   const modalities=model.architecture?.input_modalities,efforts=model.reasoning?.supported_efforts;
@@ -70,7 +70,7 @@ export function createLocalProvider({home=process.cwd(),provider='lmstudio',conf
  if(!['lmstudio','basalt'].includes(provider))throw fault('LOCAL_PROVIDER_CONFIG','Unknown local provider.');
  const label=provider==='basalt'?'Basalt':'LM Studio',defaultUrl=provider==='basalt'?'http://127.0.0.1:8080':'http://127.0.0.1:1234',prefix=provider+'::';
  const validate=input=>validateLocalProviderConfig(input,{label,defaultUrl});
- let cache=null,pending=null;const secretValues=new Set();
+ let cache=null,pending=null;const secretValues=new Set(),instanceAliases=new Map();
  const redact=value=>{let text=String(value||'');for(const secret of secretValues)if(secret)text=text.split(secret).join('[redacted]');return text.replace(/Bearer\s+[^\s"'\\]+/gi,'Bearer [redacted]');};
  async function config(){return validate(JSON.parse(await readFile(configPath,'utf8')));}
  async function headers(settings){if(!settings.tokenFile)return {};const token=(await readFile(settings.tokenFile,'utf8')).trim();if(!token||token.length>4096||/[\r\n]/.test(token))throw fault('LOCAL_PROVIDER_AUTH',`${label} token file is invalid.`);secretValues.add(token);return {Authorization:'Bearer '+token};}
@@ -91,6 +91,7 @@ export function createLocalProvider({home=process.cwd(),provider='lmstudio',conf
     if(provider==='basalt'){const data=await get(settings,'/v1/models',signal);if(!Array.isArray(data.data))throw fault('LOCAL_PROVIDER_PROTOCOL','Basalt model list is missing.');models=data.data.filter(item=>item.object==='model'&&typeof item.id==='string');}
     else try{const data=await get(settings,'/api/v1/models',signal);if(!Array.isArray(data.models))throw fault('LOCAL_PROVIDER_PROTOCOL',`${label} model list is missing.`);models=data.models.filter(item=>item.type==='llm');}
     catch(error){if(![404,405].includes(error.status))throw error;native=false;const data=await get(settings,'/v1/models',signal);if(!Array.isArray(data.data))throw fault('LOCAL_PROVIDER_PROTOCOL',`${label} model list is missing.`);models=data.data;}
+    if(native)for(const model of models)for(const instance of model.loaded_instances||[])instanceAliases.set(prefix+instance.id,prefix+model.key);
     const normalized=models.map(model=>normalizedModel(model,native,provider)).filter(Boolean);const seen=new Set();
     return {configured:true,enabled:true,online:true,provider,baseUrl:settings.baseUrl,models:normalized.filter(model=>!seen.has(model.name)&&seen.add(model.name)),metadataSource:native?'lmstudio-native':provider==='basalt'?'basalt-openai':'openai-compatible',error:null};
    }catch(error){abort(signal);return {configured:error.code!=='ENOENT',enabled:settings?.enabled===true,online:false,baseUrl:settings?.baseUrl||null,models:[],error:redact(error.code==='ENOENT'?`${label} has not been configured.`:error.message),code:error.code||'LOCAL_PROVIDER_OFFLINE'};}
@@ -101,7 +102,7 @@ export function createLocalProvider({home=process.cwd(),provider='lmstudio',conf
  async function resolveModel(name,{signal}={}){
   if(typeof name!=='string'||!name.startsWith(prefix))return null;
   const state=await status({signal});if(!state.online)throw fault('LOCAL_PROVIDER_OFFLINE',state.error||`Start the ${label} local server.`);
-  const found=state.models.find(model=>model.name===name);if(!found)throw fault('LOCAL_PROVIDER_MODEL_MISSING',`The selected ${label} model is not advertised by its server. Refresh the model list.`);
+  const found=state.models.find(model=>model.name===name||model.name===instanceAliases.get(name));if(!found)throw fault('LOCAL_PROVIDER_MODEL_MISSING',`The selected ${label} model is not advertised by its server. Refresh the model list.`);
   if(provider==='basalt'&&!found.backendOnline)throw fault('LOCAL_PROVIDER_MODEL_NOT_READY',`Basalt model is ${found.runtimeState}. ${found.error||'Wait for model registration or check the Basalt console.'}`);
   return {...found,baseUrl:state.baseUrl};
  }

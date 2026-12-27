@@ -1,0 +1,11 @@
+# Automatic local GPU handoff
+
+Vanta coordinates its Ollama, LM Studio, Strata (AtomicChat), and Basalt inference through one runtime lease. When a request changes runtime, it waits for Vanta's active requests and delegated coding jobs to finish, checks that the destination service is reachable, unloads the other configured runtimes through their native APIs, and verifies their resident-model inventories before sending the request. Same-model concurrency still follows the configured inference-slot count.
+
+This applies to local chat, six-role tasks, Cline/OpenHands/Bionic jobs, and local knowledge embeddings. It does not change the selected model, local-only routing, installed model files, or cloud billing settings. Models load again on demand; switching large models can take time. LM Studio selections use stable installed-model keys so unloading a temporary instance does not discard the selection.
+
+Handoff progress appears in the response activity. `/api/status` includes `gpuHandoff` with the active/queued counts and the latest verified unload receipts or failure. If a runtime refuses to unload, remains busy, or returns invalid state, Vanta reports the failure and does not dispatch the competing inference. Cancellation releases queued work. Handoff does not terminate runtime processes or force-stop active tasks.
+
+Only configured local services participate. External programs using these services directly do not share Vanta's queue; native busy responses are respected, but the queue cannot coordinate work submitted outside Vanta. The legacy optional speculative llama.cpp server is not managed by this four-runtime handoff. Disable that server before using another GPU runtime. Native lifecycle support is required (including LM Studio's `/api/v1/models/unload`).
+
+Verification includes lifecycle failure/cancellation tests, an actual Vanta server switching between isolated runtime fixtures, and independent task results from real installed local agents. An installed SDK or a successful import alone is not evidence that an agent completed a coding task. EXE changes require the normal verified rebuild and idle installation; updating GitHub source does not update other installations automatically.

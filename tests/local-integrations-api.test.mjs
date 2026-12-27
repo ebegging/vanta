@@ -54,7 +54,7 @@ async function fixture(t,{provider='lmstudio'}={}){
  const model=http.createServer(async(req,res)=>{try{
   res.setHeader('content-type','application/json');
   if(req.url==='/v1/models'&&provider==='basalt')return res.end(JSON.stringify({object:'list',data:[{id:'integration-fixture',object:'model',owned_by:'basalt',status:{value:'loaded'},context_length:16384,architecture:{input_modalities:['text'],output_modalities:['text']},reasoning:{supported_efforts:['high','none'],default_effort:'high'}}]}));
-  if(req.url==='/api/v1/models')return res.end(JSON.stringify({models:[{type:'llm',key:'fixture-gguf',display_name:'Local fixture model',loaded_instances:[{id:'integration-fixture',config:{context_length:4096}}],capabilities:{trained_for_tool_use:true,vision:false},architecture:'qwen3',size_bytes:1000}]}));
+  if(req.url==='/api/v1/models')return res.end(JSON.stringify({models:[{type:'llm',key:'integration-fixture',display_name:'Local fixture model',loaded_instances:[{id:'integration-fixture',config:{context_length:4096}}],capabilities:{trained_for_tool_use:true,vision:false},architecture:'qwen3',size_bytes:1000}]}));
   if(req.url!=='/v1/chat/completions'){res.statusCode=404;return res.end('{}');}
   let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),idNames=new Map();
   for(const message of body.messages||[])for(const call of message.tool_calls||[])idNames.set(call.id,call.function?.name);

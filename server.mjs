@@ -366,6 +366,17 @@ function acquireInferenceSlot(signal) {
   });
 }
 
+let gpuHandoffPromise,gpuHandoffInstance;
+async function gpuHandoff(){return gpuHandoffPromise??=import('./tools/local-gpu-handoff.mjs').then(({createLocalGpuHandoff})=>gpuHandoffInstance=createLocalGpuHandoff({home:root,ollamaBase,capacity:MAX_INFERENCE}));}
+async function acquireLocalInference(target,signal,onPart){
+  const releaseSlot=await acquireInferenceSlot(signal);
+  try{
+    const releaseGpu=await(await gpuHandoff()).acquire(target,{signal,onEvent:event=>onPart?.({waiting:{...event,status:event.phase==='ready'?'resumed':'waiting',backend:'GPU handoff',progressVerified:event.phase==='ready'}})});
+    let released=false;return ()=>{if(!released){released=true;releaseGpu();releaseSlot();}};
+  }catch(error){releaseSlot();throw error;}
+}
+function localOllamaTarget(){try{return ['127.0.0.1','localhost','[::1]'].includes(new URL(ollamaBase).hostname);}catch{return false;}}
+
 // Dedicated local APIs are registered separately from Ollama. This file never
 // contains API secrets: remote hosts and credentials are deliberately rejected.
 const LOCAL_BACKENDS_FILE=path.join(dataDir,'local-backends.json');
@@ -1406,8 +1417,10 @@ async function llamaChatTurn(request,signal,onPart,preferenceTarget=null) {
   return {content,thinking,toolCalls,stats,completed:complete};
 }
 async function strataChatTurn(backend,request,signal,onPart,preferenceTarget=null){
-  const release=await acquireLocalBackendSlot(backend,signal);
+  const releaseGpu=await acquireLocalInference({baseUrl:backend.baseUrl,model:request.model},signal,onPart);
+  let release;
   try{
+    release=await acquireLocalBackendSlot(backend,signal);
     const probe=await probeLocalBackend(backend,signal);
     if(!probe.online)throw Object.assign(Error(probe.error),{code:'LOCAL_BACKEND_OFFLINE'});
     const thinking=request.think===true;
@@ -1444,7 +1457,7 @@ async function strataChatTurn(backend,request,signal,onPart,preferenceTarget=nul
     const stats={inputTokens:usage?.prompt_tokens||0,outputTokens,promptSeconds:0,generationSeconds:seconds,totalSeconds:seconds,tokensPerSecond:Math.round(outputTokens/seconds*10)/10};
     onPart?.({done:true,prompt_eval_count:stats.inputTokens,eval_count:stats.outputTokens});
     return {content,thinking:thinkingText,toolCalls,stats,completed:complete};
-  }finally{release();}
+  }finally{release?.();releaseGpu();}
 }
 // ---- END OPTIONAL TOOLS ----
 
@@ -1887,7 +1900,7 @@ async function compatibleLocalStatus(){const [lmstudio,basalt]=await Promise.all
 async function compatibleLocalModels(){const states=await compatibleLocalStatus();return [...(states.models||[]),...(states.basalt.models||[])];}
 async function prepareCodingJob(input,{signal}){if(input.engine!=='cline')return {input};const {startOllamaCompatibleBridge}=await import('./tools/ollama-compatible-bridge.mjs');const bridge=await startOllamaCompatibleBridge({baseUrl:input.baseUrl,model:input.model,contextLength:16384,signal});return bridge?{input:{...input,baseUrl:bridge.baseUrl,apiKey:bridge.apiKey},dispose:bridge.close}:{input};}
 async function codingHarnesses(){return codingHarnessPromise??=import('./tools/coding-harness.mjs').then(({createCodingHarnesses})=>{
-  const service=createCodingHarnesses({home:root,nodeBinary,acquireSlot:acquireInferenceSlot,prepareJob:prepareCodingJob,builtinWorkers:{bionic:path.join(sourceRoot,'tools/bionic-agent.mjs')}});
+  const service=createCodingHarnesses({home:root,nodeBinary,acquireSlot:(signal,input)=>acquireLocalInference({baseUrl:input.baseUrl,model:input.model},signal),prepareJob:prepareCodingJob,builtinWorkers:{bionic:path.join(sourceRoot,'tools/bionic-agent.mjs')}});
   async function ensureRuntime(engine,context){if(engine==='bionic')await(await import('./tools/bionic-agent.mjs')).ensureBionicRuntime({home:root,signal:context?.signal});}
   codingHarnessInstance={...service,start:async(input,context)=>{try{await ensureRuntime(input.engine,context);}catch(error){return {success:false,error:error.message,code:'BIONIC_RUNTIME_UNAVAILABLE'};}return service.start(input,context);},resume:async(id,context)=>{
     const result=await service.job(id),job=result?.job||result;
@@ -1895,7 +1908,7 @@ async function codingHarnesses(){return codingHarnessPromise??=import('./tools/c
     return service.resume(id,context);
   }};return codingHarnessInstance;
 });}
-async function knowledgeServices(){return knowledgePromise??=import('./tools/knowledge-services.mjs').then(({createKnowledgeServices})=>knowledgeInstance=createKnowledgeServices({home:root,acquireSlot:acquireInferenceSlot}));}
+async function knowledgeServices(){return knowledgePromise??=import('./tools/knowledge-services.mjs').then(({createKnowledgeServices})=>knowledgeInstance=createKnowledgeServices({home:root,acquireSlot:(signal,target)=>acquireLocalInference(target,signal)}));}
 async function resolveCodingModel(model){
   if(/^(?:lmstudio|basalt)::/.test(String(model))){const selected=await(await compatibleLocalProvider(model)).resolveModel(model);return {model:selected.apiModel,baseUrl:selected.baseUrl.replace(/\/$/,'')+'/v1'};}
   const models=await ollamaGet('/api/tags'),selected=(models.models||[]).find(item=>item.name===model);
@@ -1924,7 +1937,7 @@ async function resumeCodingJobFromSettings(id){
   return value;
 }
 async function lmStudioTurn(request,signal,onPart,preferenceTarget){
-  const release=await acquireInferenceSlot(signal),provider=String(request.model).startsWith('basalt::')?'basalt':'lmstudio';
+  const provider=String(request.model).startsWith('basalt::')?'basalt':'lmstudio',release=await acquireLocalInference({provider,model:request.model},signal,onPart);
   try{return await(await compatibleLocalProvider(request.model)).chatTurn(request,signal,onPart,{preferenceTarget,transportOptions:localInferenceTransport(provider==='basalt'?'Basalt':'LM Studio',request,onPart,preferenceTarget),onRequest:body=>{if(preferenceTarget)preferenceTarget.preferenceContext=capturePreferenceContext(body,{provider,protocol:'chat-completions'});}});}
   finally{release();}
 }
@@ -3885,7 +3898,7 @@ async function status(res) {
     instance,
     updates:await approvedUpdateState(),
     cloud:await cloudState(),
-    localBackends,localProviders:{lmstudio:lmStatus,basalt:lmStatus.basalt||{configured:false,online:false,models:[]}},
+    localBackends,localProviders:{lmstudio:lmStatus,basalt:lmStatus.basalt||{configured:false,online:false,models:[]}},gpuHandoff:gpuHandoffInstance?.status()||{active:0,queued:0,preparing:false,target:null,last:null},
     ollama: {
       online: tagsResult.status === 'fulfilled',
       models,
@@ -4527,10 +4540,10 @@ async function localChatTurn(request, signal, onPart, preferenceTarget=null, {ol
   if(/^(?:lmstudio|basalt)::/.test(String(request.model)))return lmStudioTurn(prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
   const backend=ollamaOnly?null:await configuredLocalBackend(request.model);
   if(backend)return await strataChatTurn(backend,prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
-  const releaseInference = await acquireInferenceSlot(signal);
+  const cloudModel=isOllamaCloudModel(request.model),useSpeculative=!ollamaOnly&&speculative.enabled&&!cloudModel&&!isAtomicDeepSeekModel(request.model);
+  const releaseInference = !cloudModel&&!useSpeculative&&localOllamaTarget()?await acquireLocalInference({provider:'ollama',model:request.model},signal,onPart):await acquireInferenceSlot(signal);
   try {
-  const cloudModel=isOllamaCloudModel(request.model);
-  if(!ollamaOnly&&speculative.enabled&&!cloudModel&&!isAtomicDeepSeekModel(request.model))return await llamaChatTurn(prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
+  if(useSpeculative)return await llamaChatTurn(prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
   if(cloudModel){
     request={...request,messages:[...request.messages,{role:'system',content:'This selected model runs remotely through Ollama Cloud. Vanta and its enabled tools run on the user computer; the conversation and relevant tool results are sent to Ollama Cloud. Describe the provider and execution location accurately.'}],options:{temperature:request.options?.temperature??0.7}};
     delete request.keep_alive;
@@ -7004,7 +7017,7 @@ async function researchLab(){
       protect:value=>dpapi(value,'protect'),unprotect:value=>dpapi(value,'unprotect'),
       openAIStatus:async()=>{await loadCloudState();return {enabled:cloudConfig.enabled,keyStored:Boolean(cloudKeySource())};},
       openAIKey:cloudKey,recordOpenAIUsage:recordCloudUsage,
-      withInferenceSlot:async(signal,run)=>{const release=await acquireInferenceSlot(signal);try{return await run();}finally{release();}},
+      withInferenceSlot:async(signal,run)=>{const release=localOllamaTarget()?await acquireLocalInference({provider:'ollama'},signal):await acquireInferenceSlot(signal);try{return await run();}finally{release();}},
       killChildTree,redact:redactCloudSecrets});
     return captchaLab;
   })().catch(error=>{captchaLabPromise=null;throw error;});

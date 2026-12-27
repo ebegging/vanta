@@ -25,11 +25,17 @@ test('missing configuration remains unavailable without contacting any provider'
  const f=await fixture(t,{config:false});const state=await f.provider.status();assert.equal(state.configured,false);assert.equal(state.online,false);assert.deepEqual(f.calls,[]);
 });
 test('native model metadata excludes embeddings and reports actual capabilities/loaded context',async t=>{
- const f=await fixture(t),state=await f.provider.status();assert.equal(state.online,true);assert.equal(state.models.length,1);assert.equal(state.models[0].name,'lmstudio::my-qwen');assert.equal(state.models[0].contextLength,4096);assert.deepEqual(state.models[0].capabilities,['completion','vision','tools','thinking']);assert.equal(state.models[0].loaded,true);assert.equal(f.calls[0].options.redirect,'error');
- assert.equal((await f.provider.resolveModel('lmstudio::my-qwen')).apiModel,'my-qwen');await assert.rejects(f.provider.resolveModel('lmstudio::absent'),{code:'LOCAL_PROVIDER_MODEL_MISSING'});
+ const f=await fixture(t),state=await f.provider.status();assert.equal(state.online,true);assert.equal(state.models.length,1);assert.equal(state.models[0].name,'lmstudio::qwen/test');assert.equal(state.models[0].contextLength,4096);assert.deepEqual(state.models[0].capabilities,['completion','vision','tools','thinking']);assert.equal(state.models[0].loaded,true);assert.equal(f.calls[0].options.redirect,'error');
+ assert.equal((await f.provider.resolveModel('lmstudio::my-qwen')).apiModel,'qwen/test');await assert.rejects(f.provider.resolveModel('lmstudio::absent'),{code:'LOCAL_PROVIDER_MODEL_MISSING'});
 });
 test('old-server fallback is explicit and does not invent vision or tool metadata',async t=>{
  const f=await fixture(t,{fetchImpl:async url=>url.endsWith('/api/v1/models')?reply({},404):reply({data:[{id:'old-model'}]})});const state=await f.provider.status();assert.equal(state.metadataSource,'openai-compatible');assert.equal(state.models[0].capabilitiesKnown,false);assert.deepEqual(state.models[0].capabilities,['completion']);
+});
+test('native model selection survives unload and old instance aliases resolve to the stable model',async t=>{
+ let loaded=true;const f=await fixture(t,{fetchImpl:async()=>reply({models:[{...native.models[0],loaded_instances:loaded?native.models[0].loaded_instances:[]}]})});
+ const before=await f.provider.status();loaded=false;const after=await f.provider.status({force:true});
+ assert.equal(after.models[0].name,before.models[0].name);assert.equal(after.models[0].loaded,false);
+ assert.equal((await f.provider.resolveModel('lmstudio::my-qwen')).apiModel,'qwen/test');
 });
 test('authentication and protocol errors are not hidden by fallback',async t=>{
  const f=await fixture(t,{fetchImpl:async()=>reply({error:'denied'},401)});const state=await f.provider.status();assert.equal(state.online,false);assert.equal(state.code,'LOCAL_PROVIDER_AUTH');assert.equal(f.calls.length,1);
@@ -48,7 +54,7 @@ test('SSE fragmented UTF-8 and tool arguments produce a verified complete compat
  const f=await fixture(t,{modelStream:async(url,body,signal,headers,method,options)=>{sent={url,body,headers,method};signalSeen=signal;optionsSeen=options;return Object.assign(Readable.from([...bytes].map(byte=>Buffer.from([byte]))),{statusCode:200});}});
  const controller=new AbortController(),parts=[],preferenceTarget={};let captured;
  const turn=await f.provider.chatTurn({model:'lmstudio::my-qwen',messages:[{role:'user',content:'Hi'}],tools:[{type:'function',function:{name:'file_read'}}],options:{num_ctx:4096,num_gpu:99,temperature:.4},_teamPlanning:true},controller.signal,part=>parts.push(part),{preferenceTarget,transportOptions:{local:true,backend:'LM Studio'},onRequest:body=>captured=body});
- assert.equal(sent.url,'http://127.0.0.1:1234/v1/chat/completions');assert.equal(sent.body.model,'my-qwen');assert.equal(sent.body.max_tokens,1536);assert.equal(sent.body.options,undefined);assert.equal(sent.body.num_gpu,undefined);assert.equal(sent.body.reasoning_effort,undefined);assert.equal(captured,sent.body);assert.equal(signalSeen,controller.signal);assert.equal(optionsSeen.local,true);assert.equal(turn.content,'Héllo');assert.equal(turn.completed,true);assert.equal(turn.toolCalls[0].function.arguments,'{"file":"a.js"}');assert.equal(turn.toolCalls[0].function.name,'file_read');assert.equal(turn.stats.outputTokens,12);assert.equal(parts.at(-1).done,true);assert.equal(preferenceTarget.inferenceProvider.local,true);
+ assert.equal(sent.url,'http://127.0.0.1:1234/v1/chat/completions');assert.equal(sent.body.model,'qwen/test');assert.equal(sent.body.max_tokens,1536);assert.equal(sent.body.options,undefined);assert.equal(sent.body.num_gpu,undefined);assert.equal(sent.body.reasoning_effort,undefined);assert.equal(captured,sent.body);assert.equal(signalSeen,controller.signal);assert.equal(optionsSeen.local,true);assert.equal(turn.content,'Héllo');assert.equal(turn.completed,true);assert.equal(turn.toolCalls[0].function.arguments,'{"file":"a.js"}');assert.equal(turn.toolCalls[0].function.name,'file_read');assert.equal(turn.stats.outputTokens,12);assert.equal(parts.at(-1).done,true);assert.equal(preferenceTarget.inferenceProvider.local,true);
 });
 test('normal completion has no arbitrary output ceiling and retains reported usage',async t=>{
  let body;const f=await fixture(t,{modelStream:async(_,input)=>{body=input;return Object.assign(Readable.from([frame(chunk({content:'OK'},'stop'))+frame({usage:{prompt_tokens:1,completion_tokens:2}})]),{statusCode:200});}});
