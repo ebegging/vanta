@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
-import {mkdtemp,cp,readFile,writeFile,lstat,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,cp,readFile,writeFile,lstat,rm} from 'node:fs/promises';
 
 const source=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -122,4 +122,53 @@ test('missing time import gives a concrete correction without rerunning side eff
 
 test('unverified child-process receipt cannot become an unexplained green success',async t=>{
  const f=await fixture(t),{action}=await f.run('import os\nos._exit(0)\n');assert.equal(action.exitCode,0);assert.equal(action.success,false);assert.equal(action.code,'PYTHON_PROCESS_RECEIPT_MISSING');assert.equal(action.processReceiptComplete,false);
+});
+
+test('verified Node package shim executes its declared entry once with literal arguments',async t=>{
+ const f=await fixture(t),folder=path.join(f.root,'projects/fixture app'),bin=path.join(folder,'node_modules/.bin/fixture-runner'),target=path.join(folder,'node_modules/fixture-runner/cli.mjs');
+ await mkdir(path.dirname(bin),{recursive:true});await mkdir(path.dirname(target),{recursive:true});
+ await writeFile(path.join(path.dirname(target),'package.json'),JSON.stringify({name:'fixture-runner',bin:'./cli.mjs'}));
+ await writeFile(bin,'#!/bin/sh\nexec node "$basedir/../fixture-runner/cli.mjs" "$@"\n');
+ await writeFile(target,'import {appendFileSync} from "node:fs";appendFileSync("launch-count.txt","once\\n");console.log(JSON.stringify(process.argv.slice(2)));');
+ const args=[process.execPath,bin,'spaces & $(literal)','--expected'];
+ const {action}=await f.run('import subprocess, json\nr=subprocess.run(json.loads('+JSON.stringify(JSON.stringify(args))+'),cwd='+JSON.stringify(folder)+',capture_output=True,text=True,check=True)\nprint(r.stdout)\n');
+ assert.equal(action.success,true,JSON.stringify(action));assert.equal(action.commandResolutionCount,1);assert.equal(action.childFailureCount,0);assert.deepEqual(JSON.parse(action.stdout),args.slice(2));
+ const child=action.childProcesses[0];assert.equal(child.exitCode,0);assert.equal(path.resolve(child.command[1]),path.resolve(target));assert.equal(child.requestedCommand[1],bin);assert.equal(child.commandResolution.kind,'node_package_bin');assert.match(child.commandResolution.manifestSha256,/^[a-f0-9]{64}$/);
+ assert.equal(normalized(await readFile(path.join(folder,'launch-count.txt'),'utf8')),'once\n');
+});
+
+test('ambiguous package shim is not guessed or reported as repaired',async t=>{
+ const f=await fixture(t),folder=path.join(f.root,'projects/ambiguous'),bin=path.join(folder,'node_modules/.bin/fixture-runner');
+ await mkdir(path.dirname(bin),{recursive:true});
+ for(const name of ['first','second']){const dir=path.join(folder,'node_modules',name);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,'package.json'),JSON.stringify({name,bin:{'fixture-runner':'cli.mjs'}}));await writeFile(path.join(dir,'cli.mjs'),'throw Error("No ambiguous target should execute");');}
+ await writeFile(bin,'#!/bin/sh\nexec node "$basedir/../first/cli.mjs" "$@"\nexec node "$basedir/../second/cli.mjs" "$@"\n');
+ const {action}=await f.run('import subprocess, json\nsubprocess.run(json.loads('+JSON.stringify(JSON.stringify([process.execPath,bin]))+'),capture_output=True)\n');
+ assert.equal(action.success,false);assert.equal(action.commandResolutionCount,0);assert.equal(action.childFailureCount,1);assert.equal(action.childProcesses[0].command[1],bin);assert.ok(!action.childProcesses[0].commandResolution);
+});
+
+test('declared negative-test exit is retained without a false failure',async t=>{
+ const f=await fixture(t),{action}=await f.run('from vanta_process import run\nimport sys\nr=run([sys.executable,"-c","raise SystemExit(7)"],expected_exit_codes=[7],expected_exit_reason="Negative fixture must reject invalid input with exit 7")\nassert r.returncode == 7\nprint("Negative exit assertion passed")\n');
+ assert.equal(action.success,true,JSON.stringify(action));assert.equal(action.exitCode,0);assert.equal(action.expectedNonzeroChildCount,1);assert.equal(action.childFailureCount,0);assert.equal(action.childProcesses[0].exitCode,7);assert.deepEqual(action.childProcesses[0].expectedExitCodes,[7]);assert.match(action.childProcesses[0].expectedExitReason,/Negative fixture/);assert.equal(action.taskVerified,false);
+});
+
+test('unexpected child exit still fails when an explicit expectation exception is caught',async t=>{
+ const f=await fixture(t),{action}=await f.run('from vanta_process import run\nimport sys, subprocess\ntry:\n run([sys.executable,"-c","raise SystemExit(2)"],expected_exit_codes=[0,1],expected_exit_reason="Search contract permits no matches, but not execution errors")\nexcept subprocess.CalledProcessError:\n print("VALIDATED")\n');
+ assert.equal(action.success,false);assert.equal(action.exitCode,0);assert.equal(action.childFailureCount,1);assert.equal(action.expectedNonzeroChildCount,0);assert.equal(action.childProcesses[0].exitCode,2);assert.deepEqual(action.childProcesses[0].expectedExitCodes,[0,1]);
+});
+
+test('expected-exit contract applies only to its own command',async t=>{
+ const f=await fixture(t),{action}=await f.run('from vanta_process import run\nimport sys, subprocess\nrun([sys.executable,"-c","raise SystemExit(1)"],expected_exit_codes=[1],expected_exit_reason="Deliberate negative assertion")\nsubprocess.run([sys.executable,"-c","raise SystemExit(1)"])\n');
+ assert.equal(action.success,false);assert.equal(action.childFailureCount,1);assert.equal(action.expectedNonzeroChildCount,1);assert.equal(action.childProcesses[0].expectedExitCodes,undefined);assert.deepEqual(action.childProcesses[1].expectedExitCodes,[1]);
+});
+
+test('nonzero expectation without a command-contract reason does not launch a child',async t=>{
+ const f=await fixture(t),{action}=await f.run('from vanta_process import run\nimport sys\nrun([sys.executable,"-c","raise SystemExit(1)"],expected_exit_codes=[0,1])\n');
+ assert.equal(action.success,false);assert.equal(action.childProcessCount,0);assert.match(action.stderr,/command-contract reason/);
+});
+
+test('invalid package metadata preserves the original command diagnostic',async t=>{
+ const f=await fixture(t),folder=path.join(f.root,'projects/invalid-metadata'),bin=path.join(folder,'node_modules/.bin/fixture-runner'),target=path.join(folder,'node_modules/fixture-runner/cli.mjs');
+ await mkdir(path.dirname(bin),{recursive:true});await mkdir(path.dirname(target),{recursive:true});await writeFile(path.join(path.dirname(target),'package.json'),'[]');await writeFile(target,'console.log("Unexpected target");');await writeFile(bin,'#!/bin/sh\nexec node "$basedir/../fixture-runner/cli.mjs" "$@"\n');
+ const {action}=await f.run('import subprocess, json\nr=subprocess.run(json.loads('+JSON.stringify(JSON.stringify([process.execPath,bin]))+'),capture_output=True,text=True)\nprint(r.stderr)\n');
+ assert.equal(action.success,false);assert.equal(action.commandResolutionCount,0);assert.equal(action.childFailureCount,1);assert.match(action.stdout,/SyntaxError/);assert.doesNotMatch(action.stderr,/AttributeError/);assert.equal(action.childProcesses[0].command[1],bin);
 });

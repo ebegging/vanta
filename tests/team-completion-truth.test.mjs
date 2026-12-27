@@ -216,6 +216,19 @@ test('an outer Python success with a failed child blocks six-role completion',py
   const action=task.actions.find(a=>a.tool==='python_run');assert.equal(action.success,false);assert.equal(action.exitCode,0);assert.equal(action.childProcesses[0].exitCode,7);assert.equal(action.code,'PYTHON_SUBPROCESS_FAILED');assert.ok(task.pendingToolActions.some(a=>a.tool==='python_run'));
 });
 
+test('a checked negative-test contract does not create a false six-role blocker',pythonOptions,async t=>{
+  const f=await fixture(t);await f.project('negative-contract',{'main.py':'pass\n'});
+  const source='from vanta_process import run\nimport sys\nr=run([sys.executable,"-c","raise SystemExit(7)"],expected_exit_codes=[7],expected_exit_reason="Negative fixture rejects invalid input with exit 7")\nassert r.returncode == 7\n';
+  f.setPlan((role,results)=>role!=='Coding agent'||results.length?[]:[call('python_run',{code:source})]);
+  const session=(await f.api('/api/sessions',{model:'qwen3:14b'})).data.session;
+  const response=await f.api('/api/sessions/'+session.id+'/messages',{content:'Build and improve the existing Python project negative-contract and verify its negative test.',model:'qwen3:14b',agent:true,computer:true,run:true,web:false,cloudMode:'local'});
+  const done=response.text.trim().split('\n').map(JSON.parse).findLast(event=>event.type==='done');assert.ok(done?.message.team?.id);
+  const task=(await f.api('/api/teams/'+done.message.team.id)).data.task;
+  assert.deepEqual(task.pendingToolActions,[]);assert.equal(task.status,'needs_fixes');
+  assert.deepEqual(task.validation.failures,['No requested implementation changes were produced. A starter project or written plan alone is not a completed implementation.'],'Passing a negative exit assertion must not claim unimplemented application work is complete');
+  const action=task.actions.find(a=>a.tool==='python_run');assert.equal(action.success,true);assert.equal(action.childProcesses[0].exitCode,7);assert.equal(action.expectedNonzeroChildCount,1);assert.equal(action.childFailureCount,0);assert.equal(action.taskVerified,false);
+});
+
 test('a managed application that crashes after the initial running probe blocks final team completion',pythonOptions,async t=>{
   const f=await fixture(t);await f.project('late-crash',{'main.py':'import time\ntime.sleep(2.7)\nraise RuntimeError("controlled late crash")\n'});
   f.setPlan(async(role,results)=>{if(role==='Testing agent')await wait(1600);return role==='Coding agent'&&!results.length?[call('site_task',{project:'late-crash',script:'start'})]:[];});
