@@ -340,6 +340,18 @@ test('planning context preflight refunds its attempt and preserves diagnostics w
   assert.equal(owner.planning.policy,policy);assert.deepEqual(JSON.parse(JSON.stringify(owner.planning.attemptSettings)),[{attempt:1,mode:'deliberate',thinking:true,maxTokens:4096},{attempt:2,mode:'finalization',thinking:false,maxTokens:1536}]);
 });
 
+test('context preflight before the first planning dispatch preserves deliberate mode and charges no model usage',async()=>{
+ const f=fixture(),owner={},value=planningRequest(owner,deliberatePlanningPolicy()),signal=new AbortController().signal;let preflights=0;
+ const execute=async next=>{
+  preflights++;assert.equal(next.think,true);assert.equal(next.options.num_predict,4096);
+  if(preflights===1)throw Object.assign(Error('Fixture preflight before any model dispatch.'),{code:'MODEL_CONTEXT_BUDGET',dispatched:false});
+  return {content:'Complete fixture plan.',thinking:'',toolCalls:[],completed:true,stats:{inputTokens:5,outputTokens:3}};
+ };
+ await assert.rejects(f.continueLocalOutput(value,signal,undefined,execute),error=>error.code==='MODEL_CONTEXT_BUDGET');
+ assert.equal(owner.planning.attempts,0);assert.equal(owner.planning.stats.outputTokens,0);
+ const result=await f.continueLocalOutput(value,signal,undefined,execute);assert.equal(result.stats.outputTokens,3);assert.equal(owner.planning.attempts,1);assert.equal(owner.planning.recovered,false);assert.equal(owner.planning.contextResume,undefined);
+});
+
 test('a planning tool parser error uses the single fresh plain-text finalization attempt',async()=>{
   const f=fixture(),owner={},value=planningRequest(owner);let dispatches=0;
   const result=await f.continueLocalOutput(value,new AbortController().signal,undefined,async next=>{

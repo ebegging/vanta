@@ -105,6 +105,45 @@ async function fixture(t,{folder=false,originalName='main.js',originalContent='e
   return {root,external,original,selected,seen,mockErrors,options,api,task,initialSession,metadataCalls:()=>metadataCalls,logs:()=>logs};
 }
 
+test('repeated successful research reads hand off and the next agent makes a verified original edit',async t=>{
+ let researchCalls=0;
+ const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected,payload})=>{
+  const open={function:{name:'local_file_open',arguments:{id:selected.id,file:'main.js'}}};
+  if(role==='Researcher'){researchCalls++;assert.ok(researchCalls<=3,'Do not ask the looping researcher for another identical tool round');return {calls:[open]};}
+  if(role==='Coding agent'){
+   const prompt=payload.messages.find(message=>message.role==='user').content;
+   assert.match(prompt,/RESEARCH HANDOFF/);assert.match(prompt,/"taskComplete":false/);assert.match(prompt,/"file":"main.js"/);
+   if(!messages.length)return {calls:[open]};
+   if(messages.length===1){const value=JSON.parse(messages[0].content);assert.equal(value.content,'export const original = true;\n');return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',expectedSha256:value.sha256,content:value.content+'export const implemented = true;\n'}}}]};}
+  }
+  return {calls:[],content:role+': report only the recorded checks and actions.'};
+ }});
+ const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);assert.equal(researchCalls,3);
+ const step=task.steps.find(item=>item.id==='researcher');assert.equal(step.handoff.code,'RESEARCH_INSPECTION_HANDOFF');assert.equal(step.workProgress.status,'handed_off');assert.equal(step.handoff.taskComplete,false);
+ assert.equal(step.handoff.observedTargets.length,1);assert.equal(step.handoff.observedTargets[0].selectionId,f.selected.id);
+ const checkpoint=await readFile(path.join(f.root,step.handoff.checkpointPath));assert.equal(createHash('sha256').update(checkpoint).digest('hex'),step.handoff.checkpointSha256);
+ assert.equal(task.actions.filter(action=>action.agentRole==='researcher').length,3);assert.ok(task.actions.filter(action=>action.agentRole==='researcher').every(action=>action.success===true&&action.kind==='read'));
+ assert.ok(task.actions.some(action=>action.tool==='local_file_write'&&action.success));assert.equal(await readFile(f.original,'utf8'),'export const original = true;\nexport const implemented = true;\n');
+ assert.equal(task.validation.functionalityVerified,false,'A fixture source edit is not application feature verification');
+ assert.ok(task.activity.events.some(event=>event.label==='Research evidence handed to Coding'&&event.status==='completed'));
+});
+
+test('research handoff preserves read-only scope and does not invent edits',async t=>{
+ const f=await fixture(t,{modelPlan:({role,messages,selected,payload})=>{
+  if(role==='Researcher')return {calls:[{function:{name:'local_file_open',arguments:{id:selected.id}}}]};
+  if(role==='Coding agent'){assert.match(payload.messages.find(message=>message.role==='user').content,/RESEARCH HANDOFF/);assert.ok(!(payload.tools||[]).some(item=>['local_file_write','local_file_patch'].includes(item.function.name)));}
+  return {calls:[],content:role+': read-only findings handed off; no edits performed.'};
+ }});
+ const task=await createOriginalTask(f,{objective:'Review this source without modifying any files.',readOnly:true});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);
+ assert.equal(task.steps.find(step=>step.id==='researcher').handoff.taskComplete,false);assert.ok(!task.actions.some(action=>action.kind==='write'));assert.equal(await readFile(f.original,'utf8'),'export const original = true;\n');
+});
+
+test('a coding read loop after research handoff still stops honestly without implementation',async t=>{
+ const f=await fixture(t,{modelPlan:({role,selected})=>({calls:['Researcher','Coding agent'].includes(role)?[{function:{name:'local_file_open',arguments:{id:selected.id}}}]:[]})});
+ const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'failed');assert.equal(task.errorCode,'MODEL_WORK_STALLED');assert.equal(task.steps.find(step=>step.id==='researcher').handoff.taskComplete,false);
+ assert.ok(!task.actions.some(action=>action.kind==='write'));assert.equal(await readFile(f.original,'utf8'),'export const original = true;\n');
+});
+
 test('maximum default recovers unavailable metadata before a researcher exceeds the fallback window',async t=>{
  const content='Observed source evidence.\n'.repeat(5000);
  const f=await fixture(t,{folder:true,originalName:'evidence.txt',originalContent:content,metadataPlan:index=>index===1?{status:503,body:{error:'Fixture temporarily unavailable'}}:{status:200,body:{model_info:{'fixture.context_length':262144}}},modelPlan:({role,messages,selected,payload})=>{

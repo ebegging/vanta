@@ -24,7 +24,7 @@ test('typed text change invalidates archive evidence and other originals remain 
  tracker.observe({tool:'local_file_open',args:attempt.args,result:{success:true,selectionId:attempt.args.id,file:'base.apk',fileVersion:'version-2',resultType:'text',read:true,content:'real source',sha256:'new-hash'}});
  assert.equal(tracker.hasFormatCapability({tool:'local_file_patch',args:attempt.args}),false);
 });
-import {createLocalWorkProgress,compactLocalWorkMessages,isLocalInspectionTool,isLocalMutationTool} from '../tools/local-work-progress.mjs';
+import {createLocalWorkProgress,compactLocalWorkMessages,isLocalInspectionTool,isLocalMutationTool,researchInspectionHandoff} from '../tools/local-work-progress.mjs';
 
 const accessDenied=(tool='local_file_open',extra={})=>({tool,args:{id:'local-fixture',file:'src/.env',...extra},result:{success:false,status:'needs_input',code:'LOCAL_CREDENTIAL_SELECTION_REQUIRED',selectionId:'local-fixture',selectionVersion:'1:2',file:'src/.env',original:true,retryable:false,requiredAction:'select_exact_original',read:false,content:null,written:false,patched:false}});
 test('nonretryable selection denial replans once then stops across tools and unrelated progress',()=>{
@@ -51,6 +51,31 @@ const call=(id,tool,args={})=>({id,type:'function',function:{name:tool,arguments
 function block(id,tool,args,value,{thinking,content=''}={}){return [{role:'assistant',content,...(thinking?{thinking}:{}),tool_calls:[call(id,tool,args)]},{role:'tool',tool_name:tool,tool_call_id:id,content:JSON.stringify(value)}];}
 const readBlock=(id,file,content,options)=>block(id,'site_read',{project:'fixture',file},{success:true,file,content},options);
 const goals=[{role:'system',content:'Only edit the selected original. Do not expose private data.'},{role:'user',content:'Fix the existing software, preserving its entry points.'}];
+
+test('research read loops hand verified targets to Coding without manufacturing implementation evidence',()=>{
+  const tracker=createLocalWorkProgress(),observation=read('src/main.js','private fixture source');
+  const observations=Array.from({length:3},()=>structuredClone(observation));let decision;
+  for(const value of observations)decision=tracker.observe(value);
+  const handoff=researchInspectionHandoff({role:'researcher',decision,observations});
+  assert.equal(handoff.code,'RESEARCH_INSPECTION_HANDOFF');assert.equal(handoff.toRole,'coder');assert.equal(handoff.taskComplete,false);
+  assert.equal(handoff.observedTargets.length,1);assert.equal(handoff.observedTargets[0].file,'src/main.js');assert.equal(handoff.observedTargets[0].contentRead,true);
+  assert.doesNotMatch(JSON.stringify(handoff),/private fixture source/);assert.match(handoff.message,/unfinished/);
+  tracker.reset();assert.equal(tracker.observe(observation).state,'continue','The next role may read its own source context');
+});
+
+test('research handoff cannot conceal failed operations, archive-only evidence or stalls in other roles',()=>{
+  const decision={state:'recover',code:'LOCAL_WORK_REPLAN',diagnostics:{trackedFailures:0}},observations=[read()];
+  for(const role of ['coder','orchestrator','reviewer',undefined])assert.equal(researchInspectionHandoff({role,decision,observations}),null);
+  for(const update of [{state:'stalled'},{code:'LOCAL_CREDENTIAL_SELECTION_REQUIRED'},{reason:'completed_format_inspection'},{diagnostics:{trackedFailures:1}},{blockedProposal:{executed:false}}])assert.equal(researchInspectionHandoff({role:'researcher',decision:{...decision,...update},observations}),null);
+  for(const result of [{success:false,content:'failed'},{success:true,read:false,content:'metadata'},{success:true,metadataOnly:true,content:'metadata'},{success:true,content:null},{success:true,recoverable:true,content:'not ready'}])assert.equal(researchInspectionHandoff({role:'researcher',decision,observations:[{...read(),result}]}),null);
+});
+
+test('research handoff records partial reads and bounded exact targets without pretending all evidence is included',()=>{
+  const observations=Array.from({length:70},(_,index)=>({tool:'local_file_open',args:{id:'local-fixture',file:'guessed.js'},result:{success:true,selectionId:'local-fixture',file:`src/file-${index}.js`,content:'part',hasMore:true,nextStart:51}}));
+  const handoff=researchInspectionHandoff({role:'researcher',decision:{state:'recover',code:'LOCAL_WORK_REPLAN',diagnostics:{trackedFailures:0}},observations});
+  assert.equal(handoff.totalObservedTargets,70);assert.equal(handoff.targetsTruncated,true);assert.equal(handoff.observedTargets.length,64);
+  assert.equal(handoff.observedTargets.at(-1).file,'src/file-69.js');assert.equal(handoff.observedTargets.at(-1).nextStart,51);assert.equal(handoff.observedTargets.at(-1).hasMore,true);
+});
 const toolResults=messages=>messages.filter(message=>message.role==='tool');
 function assertPairs(messages){
   let pending=[];

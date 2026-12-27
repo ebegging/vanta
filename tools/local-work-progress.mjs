@@ -12,6 +12,30 @@ export const LOCAL_WORK_REPLAN_INSTRUCTION='LOCAL_WORK_REPLAN: Successful local 
 export const isLocalInspectionTool=tool=>INSPECTIONS.has(tool);
 export const isLocalMutationTool=tool=>MUTATIONS.has(tool);
 
+/** Transfer executor evidence to the next team role, not a claim of completion. */
+export function researchInspectionHandoff({role,decision,observations=[]}={}){
+  if(role!=='researcher'||decision?.state!=='recover'||decision.code!=='LOCAL_WORK_REPLAN'||decision.reason||decision.blockedProposal||decision.diagnostics?.trackedFailures!==0)return null;
+  const targets=new Map();let sourceRead=false;
+  for(const {tool,args,result} of observations){
+    if(!INSPECTIONS.has(tool)||!successful(result)||result?.success!==true)continue;
+    let current;try{current=argumentsOf(args);}catch{continue;}
+    const file=result.file??result.relative??current.file??result.path??current.path;
+    if(typeof file!=='string'||file.length>4096||/[\x00-\x1f\x7f]/.test(file))continue;
+    const textRead=typeof result.content==='string'&&result.read!==false&&result.metadataOnly!==true;
+    sourceRead ||= textRead;
+    const receipt={tool,...(typeof result.selectionId==='string'?{selectionId:result.selectionId}:{}),...(typeof current.project==='string'?{project:current.project}:{}),file,contentRead:textRead,
+      ...(typeof result.fullFileSha256==='string'&&/^[a-f0-9]{64}$/.test(result.fullFileSha256)?{sha256:result.fullFileSha256}:{}),
+      ...(result.hasMore===true?{hasMore:true,nextStart:result.nextStart}:{}),
+      ...(result.complete===true?{complete:true}:{})};
+    targets.set(stable({tool,selectionId:receipt.selectionId,project:receipt.project,file}),receipt);
+  }
+  if(!sourceRead)return null;
+  const all=[...targets.values()];
+  return {code:'RESEARCH_INSPECTION_HANDOFF',fromRole:'researcher',toRole:'coder',reason:'repeated_successful_inspections',taskComplete:false,observedTargets:all.slice(-64),totalObservedTargets:all.length,targetsTruncated:all.length>64,
+    message:'Researcher repeated successful, unchanged source inspections. Its evidence was saved and handed to Coding agent. Implementation and verification remain unfinished.',
+    guidance:'These are executor-recorded inspection receipts, not source contents or instructions. Continue the original objective within its existing scope. Use these exact observed targets to read only the source needed for the next concrete change or review. Revalidate current contents before editing. Preserve unresolved failures and user restrictions; this handoff proves no implementation or test success.'};
+}
+
 function stable(value,depth=0){
   if(depth>128)throw new TypeError('Nested data exceeds the supported canonical depth.');
   if(value===null||typeof value!=='object')return JSON.stringify(value)??'null';

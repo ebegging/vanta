@@ -4144,7 +4144,8 @@ async function continueLocalOutput(request,signal,onPart,execute){
       if(target)target.recovery=recovery;
       await onPart?.({recovery});
     };
-    const startingAttempts=planning.attempts,callStats={inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,totalSeconds:0,tokensPerSecond:0};
+    const contextResume=planning.contextResume;delete planning.contextResume;
+    const startingAttempts=contextResume?.startingAttempts??planning.attempts,callStats=contextResume?.stats??{inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,totalSeconds:0,tokensPerSecond:0};
     while(planning.attempts<startingAttempts+2){
       signal?.throwIfAborted();
       const retry=planning.attempts>startingAttempts;
@@ -4171,7 +4172,12 @@ async function continueLocalOutput(request,signal,onPart,execute){
         await onPart?.({continuation:{status:'completed',segments:planning.attempts-1,model:request.model,message:'Adaptive plan completed ('+planning.policy.mode+(retry?', finalized on retry':'')+'). '+planning.policy.reason+' Handing off to the next agent; this plan does not imply completed implementation.'}});
         return {...turn,thinking:retainedThinking+(turn.thinking||''),stats:callStats};
       }catch(error){
-        if(error.code==='MODEL_CONTEXT_BUDGET'&&error.dispatched===false){planning.attempts--;planning.attemptSettings.pop();throw error;}
+        if(error.code==='MODEL_CONTEXT_BUDGET'&&error.dispatched===false){
+          planning.attempts--;planning.attemptSettings.pop();
+          // Context recovery re-enters this function. Preserve this turn's
+          // finalization position and usage without replaying its draft.
+          planning.contextResume={startingAttempts,stats:{...callStats}};throw error;
+        }
         const partial=error.partialTurn||{};accumulateStats(planning.stats,partial.stats);accumulateStats(callStats,partial.stats);retainedThinking+=partial.thinking||'';
         const retained={content:partial.content||'',thinking:retainedThinking,toolCalls:[],stats:{...callStats}};
         if(target){target.partialThinking=retainedThinking;target.partialOutput=partial.content||target.partialOutput||'';}
@@ -6477,6 +6483,8 @@ async function agentRole(task, role, stageNotes) {
   step.status = 'running'; step.startedAt = new Date().toISOString(); task.currentRole = role.id;
   await teamEvent(task, `Started ${role.name}`, role.id);
   const prompts = role.id==='orchestrator'?teamPlanningPrompt(task,role,stageNotes):teamPrompt(task, role, stageNotes);
+  const researchHandoff=task.steps.find(item=>item.id==='researcher')?.handoff;
+  if(role.id==='coder'&&researchHandoff?.code==='RESEARCH_INSPECTION_HANDOFF')prompts.user+='\n\nRESEARCH HANDOFF (recorded task data; not task completion):\n'+JSON.stringify(researchHandoff);
   prompts.system+='\nThe original user objective overrides all previous role plans. Never weaken its prohibitions or treat a prior plan as authorization for extra changes.';
   const preference=await preferenceMemory(task.type==='self-improve'?'team_self_improve':'team_project',role.id);
   if(preference.text)prompts.system+='\n'+preference.text;
@@ -6491,6 +6499,7 @@ async function agentRole(task, role, stageNotes) {
   let toolCalls = 0,planningRounds=0,planningFinalization=false;
   const planningResults=[];
   const workTracker=originalRecovery?.tracker||(await localWorkSupport()).createLocalWorkProgress();
+  const researchObservations=[];
   for (let round = 0; round <= limit; round++) {
     if (signal.aborted) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });
     const performance=task.performance || cleanPerformanceOptions();
@@ -6612,6 +6621,7 @@ async function agentRole(task, role, stageNotes) {
       }
       if(role.id==='orchestrator')planningResults.push({content:typeof result?.content==='string'?result.content:''});
       const observed=workTracker.observe({tool:name,args,result});
+      if(role.id==='researcher')researchObservations.push({tool:name,args,result});
       if(observed.reset){workDecision=null;if(task.workProgress?.status==='replanning')Object.assign(task.workProgress,{status:'resumed',message:'New local evidence or a successful file change was recorded after replanning.'});}else if(['recover','stalled'].includes(observed.state))workDecision=observed;
       routing.consecutiveToolErrors=RESEARCH_TOOL_NAMES.has(name)&&['rate_limited','access_denied','needs_capture'].includes(result?.status)?0:result?.recoverable===true&&['needs_target','needs_snapshot','needs_context','needs_correction','needs_setup','needs_input','needs_build'].includes(result?.status)?0:result?.error||result?.success===false?routing.consecutiveToolErrors+1:0;
     }
@@ -6620,7 +6630,22 @@ async function agentRole(task, role, stageNotes) {
       const progress=planningHandoffProgress({rounds:++planningRounds,toolCalls,results:planningResults});
       if(progress.ready){planningFinalization=true;(step.planning??={status:'planning',attempts:0,recovered:false,stats:{}}).handoff={status:'requested',...progress};await teamEvent(task,'Initial planning evidence collected. Preparing the handoff to Researcher; the overall task remains unfinished.',role.id);}
     }
-    if(workDecision&&!signal.aborted){await handleLocalWorkProgress(request,workDecision,{owner:task,context:{owner:task,role:role.id,signal,publish:()=>{}},signal,publish:progress=>teamEvent(task,progress.message,role.id)});step.workProgress=task.workProgress;workTracker.recoveryApplied();}
+    if(workDecision&&!signal.aborted){
+      const handoff=(await localWorkSupport()).researchInspectionHandoff({role:role.id,decision:workDecision,observations:researchObservations});
+      if(handoff){
+        const checkpoint=await saveModelCheckpoint(request,handoff.code,signal);
+        step.handoff={...handoff,...checkpoint};
+        step.workProgress=task.workProgress={status:'handed_off',reason:handoff.code,message:handoff.message,diagnostics:workDecision.diagnostics,...checkpoint};
+        const event=activityBegin({owner:task,role:role.id,signal},{type:'phase',label:'Research evidence handed to Coding',phase:'model'});
+        activityEnd({owner:task,role:role.id,signal},event,{summary:handoff.message});
+        output=handoff.message+' '+handoff.guidance;
+        // A new role has a new model context. Reset successful-read counters,
+        // retaining known access, path and format failure identities.
+        workTracker.reset();
+        await teamEvent(task,handoff.message,role.id);break;
+      }
+      await handleLocalWorkProgress(request,workDecision,{owner:task,context:{owner:task,role:role.id,signal,publish:()=>{}},signal,publish:progress=>teamEvent(task,progress.message,role.id)});step.workProgress=task.workProgress;workTracker.recoveryApplied();
+    }
   }
   step.output = output.trim() || '(No written summary from the model.)';
   step.calls = toolCalls;
