@@ -10,6 +10,14 @@ import {executionReceipt,auditProjectEvidence} from '../tools/project-completion
 
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const parent=path.join(process.env.VANTA_TEST_TEMP||os.tmpdir(),'vanta-python-builder-tests');
+test('a bare smoke filename resolves only to the selected hash-checked registered build',async t=>{
+ const f=await fixture(t,{packaging:{backend:'pyinstaller',name:'Fixture App',mode:'onefile',smoke:{args:['--smoke-test','--report','{report}'],report:'file'}}});
+ const built=await f.service.execute('python_project',{action:'build'},f.context);
+ const result=await f.service.execute('python_smoke',{buildId:built.buildId,artifact:path.basename(built.executable)},f.context);
+ assert.equal(result.success,true);assert.equal(result.artifactResolution.resolved,built.executable);assert.equal(result.commandResult.command,built.executable);
+ for(const artifact of ['Other.exe','dist/Fixture App.exe',path.join(f.folder,'Fixture App.exe')])await assert.rejects(f.service.execute('python_smoke',{buildId:built.buildId,artifact},f.context),/unchanged registered/);
+ await fs.writeFile(built.executable,'modified');await assert.rejects(f.service.execute('python_smoke',{buildId:built.buildId,artifact:path.basename(built.executable)},f.context),/executable changed/);
+});
 test('registered native completion evidence is rechecked without executing the app and rejects changed source or bundles',async t=>{
  const f=await fixture(t,{packaging:{backend:'pyinstaller',name:'Fixture App',mode:'directory',smoke:{args:['--smoke-test','--report','{report}'],report:'file'}}});
  const built=await f.service.execute('python_project',{action:'build'},f.context);

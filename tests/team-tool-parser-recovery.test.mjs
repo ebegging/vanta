@@ -106,6 +106,29 @@ function assertRecovered(result,originalError=PARSE_ERROR){
   assert.ok(updates.every(r=>r.attempt===1&&r.maxAttempts===1));
 }
 
+test('declared absent runtime data returns explicit path metadata while missing required files remain errors',async t=>{
+ let observed;
+ const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
+  if(role==='Researcher'&&roleAttempt===1)return finish('',[
+   {function:{name:'site_read',arguments:{project,file:'data/checklist.json'}}},
+   {function:{name:'site_path_status',arguments:{project,file:'data/required.json'}}},
+   {function:{name:'site_read',arguments:{project,file:'data/required.json'}}}
+  ]);
+  if(role==='Researcher')observed=body.messages.filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
+  finish('Path metadata was inspected; no missing file contents were read.');
+ });
+ const folder=path.join(f.root,'projects/optional-data');await mkdir(folder,{recursive:true});
+ await writeFile(path.join(folder,'vanta.project.json'),JSON.stringify({version:1,projectType:'python',verification:{optionalRuntimeFiles:['data/checklist.json','data/../required.json','main.py']}}));
+ await writeFile(path.join(folder,'main.py'),'print("fixture")\n');
+ const response=await f.api('/api/teams','POST',{type:'project',projectType:'python',project:'optional-data',objective:'Inspect optional runtime paths without creating or changing files.',model:MODEL,cloudMode:'local',run:false,web:false,vision:false,computer:false});
+ assert.equal(response.status,201,response.text);let task;
+ await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['running','queued'].includes(task.status);},'Path inspection did not finish');
+ const absent=observed.find(r=>r.status==='optional_runtime_absent');assert.ok(absent);assert.equal(absent.exists,false);assert.equal(absent.content,null);assert.equal(absent.textRead,false);assert.equal(absent.requestedReadCompleted,false);assert.equal(absent.resolvedTool,'site_path_status');
+ const action=task.actions.find(a=>a.resolvedTool==='site_path_status');assert.equal(action.kind,'inspect');assert.equal(action.exists,false);assert.equal(action.read,false);
+ assert.ok(task.actions.some(a=>a.tool==='site_read'&&a.file==='data/required.json'&&a.success===false));assert.notEqual(task.status,'completed');
+ assert.equal(await stat(path.join(folder,'data')).then(()=>true,()=>false),false,'Inspection must not create even the data directory');
+});
+
 test('Python team schemas bind native tools to the assigned project and avoid unrelated ZIP routes',async t=>{
  const f=await fixture(t,({finish})=>finish('Inspected the tool contract only. No app verification was executed.'));
  const response=await f.api('/api/teams','POST',{type:'project',projectType:'python',project:'native-contract',objective:'Inspect the Python EXE workflow and its smoke-test requirements.',model:MODEL,cloudMode:'local',run:false,web:false,vision:false,computer:false});

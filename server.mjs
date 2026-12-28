@@ -225,7 +225,7 @@ function selectAdaptiveContext(needed,tiers,previous,floor=0){
   return smallerCount>=2?{context:desired,smallerCount:0,decision:'released-unused-context'}:{context:Math.min(prior.context,tiers.at(-1)),smallerCount,decision:'preserve-prompt-cache'};
 }
 function referenceIdenticalRead(messages,message){
-  const reads=new Set(['site_archive_list','site_inspect','site_search','site_command_logs','site_files','site_read','site_grep','site_excerpt','local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read']);
+  const reads=new Set(['site_archive_list','site_inspect','site_search','site_command_logs','site_files','site_path_status','site_read','site_grep','site_excerpt','local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read']);
   if(!reads.has(message.tool_name)||message.images?.length||typeof message.content!=='string'||message.content.length<1024)return message;
   let value;try{value=JSON.parse(message.content);}catch{return message;}
   if(value?.success===false||value?.error||value?.recoverable)return message;
@@ -1834,10 +1834,11 @@ const SITE_TOOLS = [
   { name: 'site_create', description: 'Create a local software project. Choose desktop for a Windows Electron app, python for a Python program, website for a browser site, or application for a general source project with no assumed UI/framework. Preserve existing architecture when editing an existing project.', required: ['project'], properties: { project: { type: 'string', description: 'Short project slug, lowercase letters/digits/hyphens.' }, title: { type: 'string' }, projectType:{type:'string',enum:['auto','desktop','python','website','application']}, objective:{type:'string'} } },
   { name: 'site_list', description: 'List software projects inside the Vanta projects workspace.', required: [], properties: {} },
   { name: 'site_files', description: 'List files in one software project.', required: ['project'], properties: { project: { type: 'string' } } },
+  { name: 'site_path_status', description: 'Inspect whether an exact project file exists, without reading or creating it. Reports absent files explicitly. verification.optionalRuntimeFiles may declare data/*.json, jsonl, txt or csv files that the app creates during normal use. This is path metadata, not file contents or behavior verification.', required:['project','file'], properties:{project:{type:'string'},file:{type:'string'}} },
   { name: 'site_inspect', description: 'Inspect an existing project before editing or choosing commands: actual application type, entry points, package scripts and declared dependencies. Read-only; does not install, launch or verify application behavior. Invalid metadata remains an explicit inspection problem.', required: ['project'], properties: {project:{type:'string'}} },
   { name: 'site_search', description: 'Search literal text across project UTF-8 source files with complete matching lines and exact paths. No file-size, match-count or line-length cutoff. Generated dependencies/build output are excluded by default and reported; includeGenerated opts in. Credentials, binary files and symlink targets remain excluded. Use results before reading or patching an exact file.', required: ['project','query'], properties: {project:{type:'string'},query:{type:'string'},caseSensitive:{type:'boolean'},includeGenerated:{type:'boolean'}} },
   { name: 'site_command_logs', description: 'Read saved complete stdout/stderr from an actual project npm/build command, using the commandLogId returned by site_task/site_install. Omit id to list recorded commands. Optional start/count return complete lines with explicit continuation metadata; no read-size ceiling. Reading logs does not execute a command or prove application behavior.', required: ['project'], properties: {project:{type:'string'},id:{type:'string'},stream:{type:'string',enum:['stdout','stderr','both']},start:{type:'integer',minimum:1},count:{type:'integer',minimum:1}} },
-  { name: 'site_read', description: 'Read complete project UTF-8 text without a file-size ceiling. Optional start/count select complete lines with explicit continuation metadata. This includes extensionless files and templates such as .env.example. A stale path is repaired only if exactly one matching source filename exists in the project; follow returned file/pathCorrection. ZIP/APK/JAR paths return a typed archive inventory with textRead=false; other binaries and real credentials are not exposed.', required: ['project', 'file'], properties: { project: { type: 'string' }, file: { type: 'string', description: 'Project-relative path from site_files, such as config.json, .env.example, or Dockerfile.' },start:{type:'integer',minimum:1,description:'Optional first line, 1-based.'},count:{type:'integer',minimum:1,description:'Optional number of complete lines; no maximum.'} } },
+  { name: 'site_read', description: 'Read complete project UTF-8 text without a file-size ceiling. Optional start/count select complete lines with explicit continuation metadata. This includes extensionless files and templates such as .env.example. A stale path is repaired only if exactly one matching source filename exists in the project; follow returned file/pathCorrection. ZIP/APK/JAR paths return typed archive inventory. Declared optional runtime data that is absent returns site_path_status metadata with exists=false and textRead=false; no contents are invented. Other binaries and real credentials are not exposed.', required: ['project', 'file'], properties: { project: { type: 'string' }, file: { type: 'string', description: 'Project-relative path from site_files, such as config.json, .env.example, or Dockerfile.' },start:{type:'integer',minimum:1,description:'Optional first line, 1-based.'},count:{type:'integer',minimum:1,description:'Optional number of complete lines; no maximum.'} } },
   { name: 'site_write', description: 'Create or replace project UTF-8 source/configuration, including extensionless files and explicit environment templates (.env.example, .env.sample, .env.development.template). Use placeholder values in templates and the canonical path from a prior read/listing. Binary and real credential files are not exposed.', required: ['project', 'file', 'content'], properties: { project: { type: 'string' }, file: { type: 'string' }, content: { type: 'string', description: 'Complete UTF-8 text file content.' } } },
   { name: 'site_grep', description: 'Search a project text file and return every matching line in full, with line numbers. No file-size, match-count or line-length cutoff.', required: ['project','file','query'], properties: { project:{type:'string'}, file:{type:'string'}, query:{type:'string'} } },
   { name: 'site_excerpt', description: 'Read a line-numbered excerpt from a text source file, useful for large files.', required: ['project','file','start'], properties: { project:{type:'string'}, file:{type:'string'}, start:{type:'integer',description:'1-based line number'}, count:{type:'integer',description:'Number of complete lines; no maximum.'} } },
@@ -2038,7 +2039,7 @@ function siteSlug(value) {
   return value;
 }
 const SITE_FILE_ARGUMENT_TOOLS=new Set(['site_archive_list','site_read','site_write','site_patch','site_grep','site_excerpt']);
-const PROJECT_CONTEXT_READS=new Set(['site_archive_list','site_files','site_archive_list','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status']);
+const PROJECT_CONTEXT_READS=new Set(['site_archive_list','site_files','site_path_status','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status']);
 const PROJECT_CREATION_TOOLS=new Set(['site_create','site_clone','site_import_source']);
 const PROJECT_EXAMPLE_NAMES=new Set(['my-app','my-website','example-project']);
 const projectSlugPattern=/^[a-z0-9][a-z0-9-]{0,49}$/;
@@ -2781,6 +2782,18 @@ function decodeProjectText(bytes) {
   try{return new TextDecoder('utf-8',{fatal:true}).decode(bytes).replace(/^\uFEFF/,'');}
   catch{throw new Error('This file is not valid UTF-8 text and cannot be read by project tools.');}
 }
+async function optionalRuntimeFiles(project){
+  const target=await projectFile(project,'vanta.project.json');
+  let manifest;try{manifest=JSON.parse(await readFile(target.full,'utf8'));}catch(error){if(error.code==='ENOENT')return [];throw error;}
+  const values=manifest.verification?.optionalRuntimeFiles;if(!Array.isArray(values))return [];
+  return values.filter(file=>typeof file==='string'&&/^data\/[\w .@()+%/-]+\.(?:json|jsonl|txt|csv)$/.test(file)&&file.split('/').every(part=>part&&part!=='.'&&part!=='..'&&!part.startsWith('.')));
+}
+async function sitePathStatus(project,file){
+  assertProjectTextPath(file);
+  const target=await projectFile(project,file),info=await lstat(target.full).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
+  const optional=(await optionalRuntimeFiles(project)).includes(target.rel);
+  return {success:true,project,file:target.rel,exists:Boolean(info),optionalRuntimeFile:optional,type:info?'file':'missing',read:false,textRead:false,content:null,status:info?'exists':optional?'optional_runtime_absent':'missing',message:info?'The file exists. Only path metadata was inspected; no file content was read.':optional?'This declared optional runtime file is absent. No file was read or created. Verify the app handles this state through its actual tests; absence alone is not a completed read or a behavior check.':'This exact file is absent. No file was read or created. Required input or output files remain necessary for task completion.'};
+}
 async function siteRead(project, file, options={}) {
   if(/\.(?:zip|apk|jar)$/i.test(String(file))){
     const target=await siteProjectFile(project,file);
@@ -2792,6 +2805,10 @@ async function siteRead(project, file, options={}) {
   try{target=await siteProjectFile(project,file);}catch(error){
     if(error.code!=='PROJECT_FILE_NOT_FOUND'||error.projectFile.startsWith('projects/'))throw error;
     if(error.projectFile==='vanta.project.json'){const absent=await optionalProjectMetadata(project,file);if(absent)return absent;}
+    if((await optionalRuntimeFiles(project)).includes(error.projectFile)){
+      const observed=await sitePathStatus(project,error.projectFile);
+      if(!observed.exists)return {...observed,requestedTool:'site_read',resolvedTool:'site_path_status',requestedReadCompleted:false};
+    }
     const {matches,truncated}=await findProjectBasenameMatches({folder:projectsDir,defaultProjects:true},[project,...error.projectFile.split('/')]);
     if(matches.length===1&&!truncated){target=await projectFile(project,matches[0].slice(project.length+1));assertProjectTextPath(target.rel);}
     else if(matches.length>1)throw Error(`File "${file}" was not found. Multiple source files share that name in project "${project}": ${matches.slice(0,6).map(candidate=>candidate.slice(project.length+1)).join(', ')}. Use one exact project-relative path; no file was chosen automatically.`);
@@ -3540,6 +3557,10 @@ async function pythonHasTests(project,_files,signal){
 }
 async function projectPython(project,script,signal,cliArgs=[],pipelineContext={}) {
   const dir=await projectPath(project),startedAt=Date.now();
+  if(['smoke','verify:exe'].includes(script)&&!cliArgs.length&&await pythonPipelineAvailable()){
+    const result=await executePythonPipeline('python_project',{action:'verify',project},{...pipelineContext,signal,runEnabled:true});
+    return {...result,project,projectType:'python',script,requestedTool:'site_task',resolvedTool:'python_project',resolvedAction:'verify',buildJobId:result.jobId};
+  }
   if(script==='build'&&!cliArgs.length&&await pythonPipelineAvailable()){
     const result=await executePythonPipeline('python_project',{action:'build',project,reuseUnchanged:pipelineContext.validation===true},{...pipelineContext,signal,runEnabled:true});return {...result,project,projectType:'python',script:'build',buildJobId:result.jobId};
   }
@@ -3938,6 +3959,7 @@ async function executeAgentToolRaw(call, { webEnabled, publishEnabled, runEnable
     case 'codex_status': return await codexContinuationStatus();
     case 'site_search': return await(await projectInspector()).search(args);
     case 'site_command_logs': {const journal=await commandJournal();return args.id===undefined?{project:args.project,commands:await journal.list(args.project)}:await journal.read(args);}
+    case 'site_path_status': return await sitePathStatus(args.project,args.file);
     case 'site_read': return await siteRead(args.project,args.file,{start:args.start,count:args.count,signal});
     case 'site_grep': return await siteGrep(args.project,args.file,args.query);
     case 'site_excerpt': return await siteExcerpt(args.project,args.file,args.start,args.count);
@@ -4104,7 +4126,7 @@ function activityEnd(context,event,{status='completed',error,path:targetPath,sum
 }
 function activityToolPath(args={},value={}){return value.savedTo||value.path||value.artifacts?.[0]?.savedTo||(value.project||args.project?`projects/${value.project||args.project}${value.projectFile||value.file||args.file?'/'+(value.projectFile||value.file||args.file):''}`:value.file||args.file||args.path||null);}
 function activityToolLabel(name,args={}){
-  const names={site_package:'Packaging verified ZIP',site_archive_list:'Inspecting archive entries',site_create:'Creating project',site_inspect:'Inspecting project setup',site_search:'Searching project source',site_command_logs:'Reading saved command logs',site_files:'Inspecting project files',site_read:'Reading source',site_write:'Writing source',site_patch:'Patching source',site_check:'Checking project',site_install:'Installing dependencies',site_preview:'Opening preview',site_publish:'Creating public link',site_clone:'Copying requested site',site_import_source:'Importing source',local_file_list:'Inspecting originals',local_file_open:'Opening original by format',local_file_read:'Reading original',local_file_inspect:'Identifying original format',local_file_archive_list:'Inspecting archive inventory',local_file_archive_find:'Locating archive entry',local_file_write:'Saving original',local_file_patch:'Patching original',local_file_android:'Android source workflow',local_file_data_import:'Importing local data',local_fs_list:'Browsing local folder',local_fs_open:'Opening local path',file_list:'Inspecting files',file_read:'Reading file',file_write:'Writing file',python_run:'Running Python',browser_open:'Opening browser',browser_automate:'Controlling browser',browser_screen:'Observing browser',browser_connect:'Connecting browser',desktop_snapshot:'Observing app',desktop_inspect:'Inspecting app controls',desktop_click:'Clicking app control',desktop_type:'Typing in app',desktop_key:'Sending shortcut',search_web:'Searching the web',read_web_page:'Reading web page',vision_audit:'Auditing layout'};
+  const names={site_package:'Packaging verified ZIP',site_archive_list:'Inspecting archive entries',site_create:'Creating project',site_inspect:'Inspecting project setup',site_search:'Searching project source',site_command_logs:'Reading saved command logs',site_path_status:'Inspecting project path',site_files:'Inspecting project files',site_read:'Reading source',site_write:'Writing source',site_patch:'Patching source',site_check:'Checking project',site_install:'Installing dependencies',site_preview:'Opening preview',site_publish:'Creating public link',site_clone:'Copying requested site',site_import_source:'Importing source',local_file_list:'Inspecting originals',local_file_open:'Opening original by format',local_file_read:'Reading original',local_file_inspect:'Identifying original format',local_file_archive_list:'Inspecting archive inventory',local_file_archive_find:'Locating archive entry',local_file_write:'Saving original',local_file_patch:'Patching original',local_file_android:'Android source workflow',local_file_data_import:'Importing local data',local_fs_list:'Browsing local folder',local_fs_open:'Opening local path',file_list:'Inspecting files',file_read:'Reading file',file_write:'Writing file',python_run:'Running Python',browser_open:'Opening browser',browser_automate:'Controlling browser',browser_screen:'Observing browser',browser_connect:'Connecting browser',desktop_snapshot:'Observing app',desktop_inspect:'Inspecting app controls',desktop_click:'Clicking app control',desktop_type:'Typing in app',desktop_key:'Sending shortcut',search_web:'Searching the web',read_web_page:'Reading web page',vision_audit:'Auditing layout'};
   return name==='local_file_archive_find'?'Locating archive entry · '+String(args.entry||'').slice(0,120):name==='site_task'?'Running command'+(args.script?' · '+String(args.script).slice(0,70):''):names[name]||name.replaceAll('_',' ');
 }
 function activityToolResult(context,event,args,value={},error=null){
@@ -6608,7 +6630,7 @@ function unboundRoleTools(task, roleId) {
     tools.push(REQUIREMENTS_TOOL);if(task.run)tools.push(ORIGINAL_BEHAVIOR_TOOL);return tools;
   }
   const all = siteTools(task.web, task.publish===true, task.run);
-  const allowed=['site_behavior_test','site_package_verify','site_package','site_archive_list','site_list','site_files','site_read','site_grep','site_excerpt','site_write','site_patch','site_preview','site_status','site_task','site_install','site_dev_start','site_dev_status','site_check',...(task.publish?['site_publish']:[])];
+  const allowed=['site_behavior_test','site_package_verify','site_package','site_archive_list','site_list','site_files','site_path_status','site_read','site_grep','site_excerpt','site_write','site_patch','site_preview','site_status','site_task','site_install','site_dev_start','site_dev_status','site_check',...(task.publish?['site_publish']:[])];
   const tools = all.filter(item => allowed.includes(item.function.name));
   if(task.type==='project')tools.push(REQUIREMENTS_TOOL);
   tools.push(...all.filter(item=>['codex_status','site_archive_list','site_inspect','site_search','site_command_logs'].includes(item.function.name)));
@@ -6623,7 +6645,7 @@ function unboundRoleTools(task, roleId) {
   tools.push(...RESEARCH_TOOLS.slice(1));
   if(task.vision)tools.push(VISION_TOOL);
   if(pythonPipelineDefinitions.length&&task.type!=='self-improve')tools.push(...pythonRoleTools(task,roleId));
-  if(task.readOnly)return tools.filter(item=>RESEARCH_EVIDENCE_NAMES.has(item.function.name)||CLOUDFLARE_TOOL_NAMES.has(item.function.name)&&!CLOUDFLARE_MUTATIONS.has(item.function.name)||['git_repository','python_environment','python_project','codex_status','site_archive_list','site_inspect','site_search','site_command_logs','site_list','site_files','site_read','site_grep','site_excerpt','site_status','site_dev_status','research_lookup','research_read','search_web','read_web_page','file_list','file_read',...LOCAL_PATH_TOOL_NAMES,...NOCA_TOOL_NAMES,...LOCAL_INTEGRATION_READ_NAMES,...(knowledgeIndexIntent(task.objective)?['knowledge_import']:[]),'desktop_windows','desktop_snapshot','desktop_inspect','browser_screen'].includes(item.function.name));
+  if(task.readOnly)return tools.filter(item=>RESEARCH_EVIDENCE_NAMES.has(item.function.name)||CLOUDFLARE_TOOL_NAMES.has(item.function.name)&&!CLOUDFLARE_MUTATIONS.has(item.function.name)||['git_repository','python_environment','python_project','codex_status','site_archive_list','site_inspect','site_search','site_command_logs','site_list','site_files','site_path_status','site_read','site_grep','site_excerpt','site_status','site_dev_status','research_lookup','research_read','search_web','read_web_page','file_list','file_read',...LOCAL_PATH_TOOL_NAMES,...NOCA_TOOL_NAMES,...LOCAL_INTEGRATION_READ_NAMES,...(knowledgeIndexIntent(task.objective)?['knowledge_import']:[]),'desktop_windows','desktop_snapshot','desktop_inspect','browser_screen'].includes(item.function.name));
   if (task.type === 'self-improve') return tools.filter(item => !['site_package','site_task','site_install','site_dev_start','site_dev_status','site_preview'].includes(item.function.name));
   return task.type==='project' && task.projectType && task.projectType!=='website'?tools.filter(item=>!['site_preview','vision_audit'].includes(item.function.name)):tools;
 }
@@ -6647,8 +6669,9 @@ function teamBrowserSteps(task,args){
 }
 function teamActionRecord(task,role,name,args,result){
   const action={id:randomUUID(),...(result?.executionEvidence?{executionEvidence:result.executionEvidence}:{}),tool:name,agentRole:role,kind:BUILD_MUTATIONS.has(name)||name==='file_write'?'write':BUILD_COMMANDS.has(name)||name==='python_run'?'command':name==='site_check'?'check':'read',success:name==='site_check'?result?.passed===true:!result?.error&&result?.success!==false,project:result?.project||args.project||task.project,file:result?.projectFile||result?.file||args.file||null,url:result?.url||null,localUrl:result?.localUrl||null,savedTo:result?.savedTo||result?.artifacts?.[0]?.savedTo||null};
+  if(result?.resolvedTool==='site_path_status')action.kind='inspect';
   if(name==='site_package')Object.assign(action,{kind:'write',verified:result?.verified===true,verification:result?.verification||null,sha256:result?.sha256||null,fileCount:result?.fileCount??null});
-  for(const key of ['code','operationIdentity','commandLogId','logsAvailable','logWarning','status','recoverable','noOp','patched','buildJobId','error','exitCode','diagnostics','guidance','artifacts','launchManaged','launched','running','completed','functionalityVerified','previewReady','informational','inputSatisfied','requiredArguments','browserSessionId','snapshotId','documentId','screenshotUrl','failedStep','sessionReset','controls','steps','passed','checks','failures','skipped','requiredUnavailable','startedAt','endedAt','pid','workspace','stdout','stderr','output','logs','argumentCorrection','browserAudit','warnings'])if(result?.[key]!==undefined)action[key]=result[key];
+  for(const key of ['requestedTool','resolvedTool','requestedReadCompleted','read','textRead','exists','optionalRuntimeFile','artifactResolution','code','operationIdentity','commandLogId','logsAvailable','logWarning','status','recoverable','noOp','patched','buildJobId','error','exitCode','diagnostics','guidance','artifacts','launchManaged','launched','running','completed','functionalityVerified','previewReady','informational','inputSatisfied','requiredArguments','browserSessionId','snapshotId','documentId','screenshotUrl','failedStep','sessionReset','controls','steps','passed','checks','failures','skipped','requiredUnavailable','startedAt','endedAt','pid','workspace','stdout','stderr','output','logs','argumentCorrection','browserAudit','warnings'])if(result?.[key]!==undefined)action[key]=result[key];
   Object.assign(action,computerActionFields(result),pythonBuildActionFields(result));
   if(LOCAL_PATH_TOOL_NAMES.has(name))Object.assign(action,{kind:'read',project:null,file:result?.path||args.path,path:result?.path||args.path});
   if(result?.message||result?.failedStep?.message)action.detail=result.message||result.failedStep.message;

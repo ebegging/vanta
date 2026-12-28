@@ -1,11 +1,20 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {acceptanceCriteria,executionReceipt,auditProjectEvidence,projectVerificationTools,projectVerificationGuidance} from '../tools/project-completion-audit.mjs';
+import {pythonCommandPlan} from '../tools/project-execution-policy.mjs';
 const state={project:'fixture',projectId:'id',projectType:'python',revision:'current',operationRevision:'current'};
 const nativeArtifact={schema:1,kind:'native',buildId:'11111111-1111-1111-1111-111111111111',file:'registered/dist/app.exe',sha256:'a'.repeat(64),sourceFingerprint:'b'.repeat(64)};
 const smoke=()=>({success:true,sourceVerified:true,functionalityVerified:true,nativeArtifact,checks:2,report:{passed:true,checks:[{name:'add',passed:true},{name:'reload',passed:true}]},commandResult:{success:true,exitCode:0},coverage:'Explicit packaged application checks only.'});
 const task=receipts=>({actions:[],acceptanceCriteria:acceptanceCriteria('Build an EXE and execute its packaged smoke-test.',{projectType:'python'}).filter(c=>['application_behavior','package_verification'].includes(c.category)),evidenceReceipts:receipts});
 const hashes={[nativeArtifact.file]:nativeArtifact.sha256};
+test('Python packaged smoke aliases are supported without accepting arbitrary command arguments',()=>{
+ const project={...state,files:[{path:'main.py'}]};
+ for(const script of ['smoke','verify:exe']){
+  assert.equal(pythonCommandPlan(project,script,[]).allowed,true);
+  assert.equal(pythonCommandPlan(project,script,['--arbitrary']).allowed,false);
+ }
+ assert.equal(pythonCommandPlan({...project,files:[]},'smoke',[]).allowed,false);
+});
 
 test('Python native tasks expose native verification and keep ZIP tools for requested ZIP delivery',()=>{
  const tools=['site_task','site_package','site_package_verify','python_project','python_smoke'].map(name=>({function:{name}}));

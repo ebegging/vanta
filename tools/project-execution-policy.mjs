@@ -50,7 +50,7 @@ export function pythonEligibility(state,objective=''){
  const requirement=/\b(?:python (?:backend|service|application|program|source|tests?)|(?:test|run|debug|fix|inspect|build|package|compile)\s+(?:the\s+)?python|pyinstaller|nuitka|cx[_ -]?freeze)\b/i.test(objective)||state.pythonFiles.some(file=>objective.includes(file));
  return {allowed:primary||source&&requirement,primary,source,requirement};
 }
-export function pythonCommandRoutes(state){return ['check','test','build',...(state.files.some(file=>file.path==='main.py')?['run','start','dev']:[])].map(script=>({name:'site_task',arguments:{project:state.project,script}}));}
+export function pythonCommandRoutes(state){return ['check','test','build',...(state.files.some(file=>file.path==='main.py')?['run','start','dev','smoke','verify:exe']:[])].map(script=>({name:'site_task',arguments:{project:state.project,script}}));}
 export function pythonCommandPlan(state,script,args=[]){
  const routes=pythonCommandRoutes(state),testIntent=['test','pytest','unittest'].includes(script)||script==='node'&&args.some(arg=>/unittest|pytest|--test/.test(arg));
  const operationIdentity={projectId:state.projectId,key:'site_task:'+JSON.stringify({project:state.project,script:testIntent?'test':script,...(!testIntent&&args.length?{args}: {})})};
