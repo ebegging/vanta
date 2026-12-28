@@ -70,6 +70,23 @@ async function fixture(t,{plan,prepare}={}){
 }
 
 const snapshots=events=>events.filter(event=>event.type==='activity').map(event=>event.activity);
+
+test('live generation counters arrive before completion, remain private, and finish with the saved response',async t=>{
+ const reasoningMarker='PRIVATE_REASONING_SENTINEL';
+ const f=await fixture(t,{plan:async({res,delay})=>{
+  frame(res,{message:{role:'assistant',thinking:reasoningMarker,content:''},done:false});
+  await delay(1300);
+  frame(res,{message:{role:'assistant',content:'Measured output.'},done:false});
+  await delay(1300);finish(res,{content:' Done.'});
+ }}),id=await f.session(),stream=await f.start(id,{agent:false});
+ await until(()=>snapshots(stream.events).some(a=>a.generation?.reasoningCharacters===reasoningMarker.length&&!a.generation.endedAt),'No live generation receipt before completion');
+ const live=snapshots(stream.events).find(a=>a.generation?.reasoningCharacters===reasoningMarker.length);
+ assert.equal(live.generation.etaSeconds,null);assert.equal(live.generation.answerCharacters,0);assert.doesNotMatch(JSON.stringify(live),/PRIVATE_REASONING_SENTINEL/);
+ const final=await stream.complete,g=final.message.activity.generation;
+ assert.equal(g.status,'completed');assert.equal(g.answerCharacters,'Measured output. Done.'.length);assert.equal(g.reasoningCharacters,reasoningMarker.length);assert.ok(g.endedAt);assert.ok(g.outputChunks>=3);
+ assert.deepEqual((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).activity.generation,g);
+ assert.equal(final.message.activity.events.filter(e=>e.type==='model').length,1,'Streaming updates do not create extra timeline operations');
+});
 const eventsFor=(activity,toolName)=>activity.events.filter(event=>event.type==='tool'&&event.tool===toolName);
 function assertActivity(activity){assert.ok(activity&&typeof activity==='object','An authoritative activity snapshot must be recorded');assert.equal(typeof activity.id,'string');assert.ok(Number.isFinite(Date.parse(activity.startedAt)));assert.ok(Array.isArray(activity.events));const ids=activity.events.map(event=>event.id);assert.equal(new Set(ids).size,ids.length,'Updates must reuse an event, not append duplicate started/completed rows');for(const event of activity.events){assert.equal(typeof event.id,'string');assert.ok(Number.isFinite(Date.parse(event.at)));assert.equal(typeof event.label,'string');assert.ok(['model','tool','role','phase'].includes(event.type),event.type);}}
 

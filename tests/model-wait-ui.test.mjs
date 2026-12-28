@@ -42,7 +42,7 @@ async function fixture(t){
     session.messages.push({id:'user-'+sequence,role:'user',content:body.content});
     res.writeHead(200,{'content-type':'application/x-ndjson'});res.flushHeaders();stream=res;return;
    }
-   if(req.url===`/api/sessions/${sessionId}/stop`){requests.push({url:req.url});finish({state:'stopped',content:'Response stopped.'});return json({stopped:true});}
+   if(req.url===`/api/sessions/${sessionId}/cancel`){requests.push({url:req.url});finish({state:'stopped',content:'Response cancelled.'});return json({stopped:true});}
    if(req.url?.startsWith('/api/'))return json({ok:true});
    const asset={'/':'index.html','/app.js':'app.js','/teams.js':'teams.js','/research.js':'research.js','/styles.css':'styles.css','/favicon.svg':'favicon.svg'}[req.url];
    if(!asset){res.writeHead(404);return res.end();}
@@ -77,7 +77,7 @@ test('silent model wait stays visible and honest while Stop remains usable',opti
  assert.equal(await f.page.locator('.response-error').count(),0);assert.equal(await f.page.locator('#stop-button').isEnabled(),true);
  assert.equal(f.session.messages.filter(message=>message.role==='assistant').length,0,'Waiting is not a completed assistant response.');
  await f.page.locator('#stop-button').click();await f.page.waitForFunction(()=>document.querySelector('#stop-button')?.hidden===true);
- assert.equal(f.requests.filter(request=>request.url.endsWith('/stop')).length,1);assert.equal(f.requests.filter(request=>request.url.endsWith('/messages')).length,1);
+ assert.equal(f.requests.filter(request=>request.url.endsWith('/cancel')).length,1);assert.equal(f.requests.filter(request=>request.url.endsWith('/messages')).length,1);
  assert.equal(f.session.messages.at(-1).responseState,'stopped');assert.equal(await f.page.locator('.response-error').count(),0);assert.deepEqual(f.errors,[]);
 });
 

@@ -67,7 +67,7 @@ window.VantaActionDisplay=(()=>{
     const completed=tools.filter(event=>event.status==='completed'&&!event.error),pending=active?tools.filter(event=>pendingStatuses.has(event.status)):[];
     const files=[...outputs.values()];
     const current=[...timeline].reverse().find(event=>pendingStatuses.has(event.status))||timeline.at(-1);
-    return {id:text(input.id),active,phase,phaseLabel:phaseLabels[phase],model:text(input.model)||'Model not recorded',agentRole:roleName(input.agentRole||current?.role),startedAt,endedAt,timeline,outputs:files,counts:{tools:tools.length,completed:completed.length,failed:failed.length,needsContext:needsContext.length,pending:pending.length,files:files.filter(item=>item.kind!=='folder').length},current,waiting:input.waiting||null,stats:input.stats||null,recordedOnly:phase==='recorded',hasEvents:timeline.length>0};
+    return {id:text(input.id),active,phase,phaseLabel:phaseLabels[phase],model:text(input.model)||'Model not recorded',agentRole:roleName(input.agentRole||current?.role),startedAt,endedAt,timeline,outputs:files,counts:{tools:tools.length,completed:completed.length,failed:failed.length,needsContext:needsContext.length,pending:pending.length,files:files.filter(item=>item.kind!=='folder').length},current,waiting:input.waiting||null,generation:input.generation||null,control:input.control||null,stats:input.stats||null,recordedOnly:phase==='recorded',hasEvents:timeline.length>0};
   }
   function el(tag,cls,value){const node=document.createElement(tag);if(cls)node.className=cls;if(value!==undefined)node.textContent=text(value);return node;}
   function duration(ms){if(!finite(ms))return '—';if(ms<1000)return Math.round(ms)+'ms';const seconds=Math.floor(ms/1000);return seconds>=3600?Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m':seconds>=60?Math.floor(seconds/60)+'m '+seconds%60+'s':seconds+'s';}
@@ -81,11 +81,12 @@ window.VantaActionDisplay=(()=>{
     const rail=el('ol','activity-rail');rail.setAttribute('aria-label','Observed execution stages');
     const railItems=new Map();for(const [key,label]of [['queued','Queue'],['model','Model'],['tool','Tools'],['verifying','Checks'],['completed','Result']]){const item=el('li',null,label);item.dataset.phase=key;item.title='No event recorded for this stage';railItems.set(key,item);rail.append(item);}body.append(rail);
     const facts=el('div','activity-facts'),model=el('span','activity-model'),role=el('span','activity-role'),speed=el('span','activity-speed');facts.append(model,role,speed);body.append(facts);
+    const generation=el('section','activity-generation');generation.setAttribute('aria-label','Model generation progress');generation.hidden=true;body.append(generation);
     const metrics=el('div','activity-metrics'),countViews=[metric('Tool actions','tools'),metric('Completed','completed'),metric('Recorded failures','failed'),metric('Files saved','files')];countViews.forEach(item=>metrics.append(item.node));body.append(metrics);
     const recoverable=el('p','activity-attention');recoverable.hidden=true;body.append(recoverable);
     const timelineSection=el('section','activity-timeline-section'),timelineHeading=el('div','activity-section-title'),timelineTitle=el('h4',null,'Live timeline'),showAll=el('button','activity-show-all','Show all');showAll.type='button';timelineHeading.append(timelineTitle,showAll);const timeline=el('ol','activity-timeline'),empty=el('p','activity-empty','Waiting for the first recorded event.');timelineSection.append(timelineHeading,timeline,empty);body.append(timelineSection);
     const outputSection=el('section','activity-outputs'),outputTitle=el('h4','activity-section-title','Saved outputs'),outputList=el('ul','activity-output-list');outputSection.append(outputTitle,outputList);body.append(outputSection);panel.append(body);host.append(panel);
-    const state={host,panel,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,countViews,recoverable,timelineTitle,timeline,empty,showAll,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
+    const state={host,panel,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,generation,countViews,recoverable,timelineTitle,timeline,empty,showAll,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
     showAll.addEventListener('click',()=>{state.all=!state.all;renderTimeline(state);});
     states.set(host,state);return state;
   }
@@ -107,7 +108,24 @@ window.VantaActionDisplay=(()=>{
     const nodes=displayed.map(event=>eventRow(state,event));for(const child of [...state.timeline.children])if(!nodes.includes(child))child.remove();nodes.forEach((node,index)=>{if(state.timeline.children[index]!==node)state.timeline.insertBefore(node,state.timeline.children[index]||null);});
     state.empty.hidden=events.length>0;state.showAll.hidden=events.length<=6;state.showAll.textContent=state.all?'Show recent':'Show all '+events.length;state.showAll.setAttribute('aria-expanded',String(state.all));state.timelineTitle.textContent=state.data.recordedOnly?'Recorded tool actions':'Execution timeline';
   }
-  function tick(state){const data=state.data;if(!data)return;const end=data.active?Date.now():data.endedAt;const elapsed=data.startedAt===null||end===null?null:Math.max(0,end-data.startedAt);state.elapsed.textContent=elapsed===null?'Time not recorded':duration(elapsed);state.elapsed.title=elapsed===null?'Start and end timestamps were not both recorded.':data.active?'Elapsed since this response started.':'Recorded response duration.';for(const row of state.rows.values())tickRow(row,data.active);}
+  function renderGeneration(state){
+    const data=state.data,g=data.generation,paused=data.control?.state==='paused',pausing=data.control?.state==='pause_requested';
+    state.generation.hidden=!g;if(!g)return;
+    const inFlight=data.active&&!g.endedAt,observed=when(g.observedAt),last=when(g.lastOutputAt)||when(g.startedAt),now=Date.now();
+    const stale=inFlight&&observed!==null&&now-observed>15000;
+    const idle=inFlight&&last!==null?Math.max(0,now-last):g.idleMs;
+    const quiet=inFlight&&idle>=(g.quietAfterMs||30000);
+    const label=paused?'Workflow paused':pausing?'Pausing after the current operation':stale?'Live status is stale':quiet?'No new model output':inFlight?g.outputChunks?'Receiving model output':'Waiting for first output':g.status==='completed'?'Model response received':g.status==='stopped'?'Generation cancelled':'Generation failed';
+    const count=value=>finite(value)?Math.floor(value).toLocaleString():'—';
+    const detail=paused?'Resume continues this run.':stale?'No recent status update reached this screen. Computation progress is unverified.':quiet?'Computation progress is unverified; silence does not prove a frozen model.':inFlight?g.outputChunks?'Output is arriving; this does not prove useful task progress.':'Waiting for first model output; computation progress is unverified.':'Received-output counters for this model request.';
+    const requestElapsed=inFlight&&when(g.startedAt)!==null?now-when(g.startedAt):g.elapsedMs;
+    state.generation.replaceChildren(el('strong','activity-generation-title',label),el('p','activity-generation-counts',count(g.answerCharacters)+' answer characters · '+count(g.reasoningCharacters)+' reasoning characters · '+count(g.outputChunks)+' output chunks'),el('p','activity-generation-last','Request time '+duration(requestElapsed)+' · '+(g.lastOutputAt?inFlight?'Last output '+duration(idle)+' ago':'Output receipt finished':'No output received yet')),el('p','activity-generation-note',detail));
+    if(g.longGeneration&&inFlight&&!paused)state.generation.append(el('p','activity-generation-warning','Long generation: this request has not returned a finished result. Cancel remains available.'));
+    if(data.active)state.generation.append(el('p','activity-generation-eta','Job ETA: unknown — response length and remaining work are not known.'));
+    state.generation.dataset.state=paused?'paused':stale||quiet||g.longGeneration&&inFlight?'attention':inFlight?'receiving':'ended';
+    if(paused||pausing){state.badge.textContent=paused?'Paused':'Pausing…';state.currentTitle.textContent=label;}
+  }
+  function tick(state){renderGeneration(state);const data=state.data;if(!data)return;const end=data.active?Date.now():data.endedAt;const elapsed=data.startedAt===null||end===null?null:Math.max(0,end-data.startedAt);state.elapsed.textContent=elapsed===null?'Time not recorded':duration(elapsed);state.elapsed.title=elapsed===null?'Start and end timestamps were not both recorded.':data.active?'Elapsed since this response started.':'Recorded response duration.';for(const row of state.rows.values())tickRow(row,data.active);}
   function manageClock(state){if(state.data.active){live.add(state);if(!clock)clock=setInterval(()=>{for(const item of live){if(!item.host.isConnected||!item.data.active){live.delete(item);continue;}tick(item);}if(!live.size){clearInterval(clock);clock=null;}},1000);}else live.delete(state);}
   function update(host,input={}){
     if(!host||typeof host.append!=='function')return null;

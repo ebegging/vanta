@@ -1,3 +1,4 @@
+import {createGenerationProgress} from './tools/generation-progress.mjs';
 import {createRunControl,bindRunControl,runControlFor,runCheckpoint} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
 import {acceptanceCriteria,executionReceipt,auditProjectEvidence,evidenceSummary,roleEvidenceSummary} from './tools/project-completion-audit.mjs';
@@ -4606,8 +4607,14 @@ async function chatTurn(request,signal,onPart){
 }
 async function activeChatTurn(request,signal,onPart){
   const context=modelActivityContexts.get(request),event=activityBegin(context,{type:'model',label:request._teamPlanning===true?(request._teamPlanningPolicy?.mode==='deliberate'?'Planning complex task':'Preparing brief team plan'):'Requesting model response'});
+  const progress=createGenerationProgress({publish:value=>{
+    if(context?.owner?.activity)context.owner.activity.generation=value;
+    if(event)event.generation=value;
+    publishActivity(context);
+  }});
   try{
     const receive=part=>{
+      progress.observe(part);
       if(part.waiting&&context?.owner?.activity){
         context.owner.activity.waiting=part.waiting;
         if(event){event.status=part.waiting.status==='waiting'?'waiting':'started';event.summary=part.waiting.message;}
@@ -4656,7 +4663,8 @@ async function activeChatTurn(request,signal,onPart){
       }
     }
     activityEnd(context,event);return result;
-  }catch(error){activityEnd(context,event,{status:signal?.aborted?'stopped':'failed',error:signal?.aborted?null:error.message});throw error;}
+  }catch(error){progress.finish(signal?.aborted?'stopped':'failed');activityEnd(context,event,{status:signal?.aborted?'stopped':'failed',error:signal?.aborted?null:error.message});throw error;}
+  finally{progress.finish();}
 }
 async function executeChatTurn(request,signal,onPart){
   await runCheckpoint(signal);

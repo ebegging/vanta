@@ -20,7 +20,7 @@ async function fixture(t,{team=false}={}){
   if(req.url==='/api/teams')return json({tasks:team?[task]:[]});if(req.url===`/api/teams/${taskId}`){requests.push(req.url);return json({task});}if(req.url?.startsWith('/api/team-memory'))return json({entries:[]});
   if(req.url==='/api/sessions')return json({sessions:[{...session,messages:undefined}]});if(req.url===`/api/sessions/${sessionId}`)return json({session});
   if(req.url===`/api/sessions/${sessionId}/messages`){let raw='';for await(const chunk of req)raw+=chunk;session.messages.push({id:'pending-user',role:'user',content:JSON.parse(raw).content});res.writeHead(200,{'content-type':'application/x-ndjson'});res.flushHeaders();stream=res;return;}
-  if(req.url===`/api/sessions/${sessionId}/stop`){requests.push(req.url);return json({stopped:true});}
+  if(req.url===`/api/sessions/${sessionId}/cancel`){requests.push(req.url);return json({stopped:true});}
   if(req.url?.startsWith('/api/'))return json({ok:true});
   const file={'/':'index.html','/app.js':'app.js','/teams.js':'teams.js','/research.js':'research.js','/activity.js':'activity.js','/activity.css':'activity.css','/project-hub.js':'project-hub.js','/project-hub.css':'project-hub.css','/styles.css':'styles.css','/favicon.svg':'favicon.svg'}[req.url];if(!file){res.writeHead(404);return res.end();}
   res.setHeader('content-type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':'text/html');let bytes=await readFile(path.join(root,'public',file));
@@ -53,7 +53,7 @@ test('plain chat activity uses backend events and keeps its live host through to
 test('waiting state remains explicit and Stop and actual failure state are not replaced by optimistic progress',options,async t=>{
  const f=await fixture(t);await f.start();const live=activity(),wait={status:'waiting',idleMs:900000,progressVerified:false,message:'No model data; computation progress is unverified. Stop remains available.'};live.phase='waiting';f.send({type:'activity',activity:live});f.send({type:'model_waiting',waiting:wait});
  const host=f.page.locator('.message.assistant:last-child .vanta-activity-host');await f.page.waitForFunction(()=>document.querySelector('.vanta-activity-host')?._fixtureActivity?.waiting?.idleMs===900000);assert.match(await host.textContent(),/unverified|unknown/i);assert.equal(await f.page.locator('#stop-button').isEnabled(),true);assert.equal(await host.evaluate(node=>node._fixtureActivity.active),true);
- await f.page.locator('#stop-button').click();assert.equal(f.requests.filter(url=>url.endsWith('/stop')).length,1);
+ await f.page.locator('#stop-button').click();assert.equal(f.requests.filter(url=>url.endsWith('/cancel')).length,1);
  f.send({type:'error',error:'Connection reset during the real request.'});f.finish({id:'failed-activity',role:'assistant',content:'Response interrupted.',activity:{...live,phase:'failed',endedAt:new Date().toISOString()},actions:[{tool:'site_task',kind:'command',success:false,error:'Actual build failed.'}],responseState:'interrupted',error:'Connection reset during the real request.'});
  await f.page.waitForFunction(()=>document.querySelector('#stop-button')?.hidden===true);assert.equal(await host.evaluate(node=>node._fixtureActivity.phase),'failed');assert.equal(await host.evaluate(node=>node._fixtureActivity.active),false);assert.match(await f.page.locator('.response-error').textContent(),/Connection reset/);assert.deepEqual(f.errors,[]);
 });

@@ -1613,7 +1613,7 @@ window.VantaSelfUpdate = (() => {
     if(host.parentNode!==article)article.insertBefore(host,article.querySelector('.message-body'));
     const currentRole=team?.currentRole,step=team?.steps?.find(item=>item.id===currentRole);
     const liveStart=message._streaming&&Number.isFinite(message._responseStartedAt)?new Date(message._responseStartedAt).toISOString():null;
-    viewer.update(host,{...activity,id:activity?.id||team?.id||message.id,active,phase,model:activity?.model||message.routing?.model||message.model||team?.model||state.selectedModel,agentRole:activity?.agentRole||currentRole||null,startedAt:activity?.startedAt||liveStart||undefined,endedAt:activity?.endedAt,events:Array.isArray(activity?.events)?activity.events:[],actions,stats:message.stats,waiting:message.modelWaiting||step?.modelWaiting||activity?.waiting||null});
+    viewer.update(host,{...activity,id:activity?.id||team?.id||message.id,active,phase,model:activity?.model||message.routing?.model||message.model||team?.model||state.selectedModel,agentRole:activity?.agentRole||currentRole||null,startedAt:activity?.startedAt||liveStart||undefined,endedAt:activity?.endedAt,events:Array.isArray(activity?.events)?activity.events:[],actions,control:team?.control||message.control,stats:message.stats,waiting:message.modelWaiting||step?.modelWaiting||activity?.waiting||null});
   }
 
   function updateWebProgress(article, message) {
@@ -2390,7 +2390,7 @@ window.VantaSelfUpdate = (() => {
           scheduleStreamingRender();
         }
         if (event.type === 'web_status') { placeholder.webStatus = event.text || ''; scheduleStreamingRender(); }
-        if(event.type==='run_control'){state.runControl=event.control;placeholder.control=event.control;renderRunControl();}
+        if(event.type==='run_control'){state.runControl=event.control;placeholder.control=event.control;renderRunControl();scheduleStreamingRender();}
         if (event.type === 'activity') { placeholder.activity=event.activity||null; scheduleStreamingRender(); }
         if (event.type === 'model_waiting') { placeholder.modelWaiting=event.waiting||null; scheduleStreamingRender(); }
         if (event.type === 'sources') { placeholder.sources = event.sources || []; scheduleStreamingRender(); }
