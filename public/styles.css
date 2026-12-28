@@ -478,3 +478,6 @@ details.inspector-section[open]>.inspector-section-summary>.settings-chevron{tra
 @media(max-width:380px){.composer-model-wrap select{max-width:140px}.composer-tools #composer-tools-count{display:none}.empty-state h1{font-size:32px}.breadcrumb-current{max-width:40vw}}
 @media(max-height:760px){.hero-orbit{width:70px;height:70px;margin-bottom:15px}.hero-orbit-inner{width:45px;height:45px}.hero-orbit:before{inset:9px}.empty-state{padding-top:20px;padding-bottom:22px}.empty-state>p{margin-bottom:20px}.prompt-card{min-height:68px}}
 @media(prefers-reduced-motion:reduce){.inspector{transition:none}.composer:focus-within{transition:none}}
+
+/* Explicit run controls: pause preserves the run; cancel ends it. */
+.run-pause-button,.stop-button.run-cancel-button,.response-team-control{width:auto;min-width:70px;min-height:36px;padding:8px 12px;border:1px solid var(--border,#494252);border-radius:10px;background:#30283e;color:#eee8ff;font:inherit;cursor:pointer}.stop-button.run-cancel-button{background:#412c31;color:#ffdbd3}.run-pause-button:disabled,.run-cancel-button:disabled{opacity:.55;cursor:default}.run-control-status{font-size:12px;color:#e5d6ff}.response-team-footer{flex-wrap:wrap}.team-control-status{color:#e5d6ff;font-size:13px}

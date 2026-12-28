@@ -20,7 +20,7 @@
   const updates=window.VantaSelfUpdate;
   const statusNames = {queued:'Queued',running:'In progress',completed:'Completed',awaiting_approval:'Approval required',needs_fixes:'Needs fixes',failed:'Failed',cancelled:'Cancelled',interrupted:'Interrupted',applied:'Approved',rolled_back:'Rolled back',rejected:'Rejected',...updates.labels};
   function updateState(update){return updates.phase(update);}
-  function taskBadge(task){return badge(updateState(task.update) || task.status);}
+  function taskBadge(task){const control=['queued','running'].includes(task.status)?task.control?.state:null;const result=badge(updateState(task.update)||task.status);if(control==='paused')result.textContent='Paused';if(control==='pause_requested')result.textContent='Pausing…';return result;}
   const state = {tasks:[],selected:null,detail:null,refreshing:false,submitting:false,token:0,visible:false,actionPending:null,handoff:null};
   const projectNames = {application:'Software application',desktop:'Windows desktop app',python:'Python program',website:'Website / web app'};
   let websiteVision = false;
@@ -180,7 +180,11 @@
     ids.detail.append(meta);
     if(window.VantaActivity&&(task.activity||task.actions?.length||['queued','running'].includes(task.status))){const host=activityHost||el('div','vanta-activity-host');ids.detail.append(host);updateTeamActivity(host,task);}
     const actions=el('div','team-actions');
-    if(['queued','running'].includes(task.status))actions.append(btn('Cancel task',()=>act(task,'cancel'),'subtle'));
+    if(['queued','running'].includes(task.status)){
+      const paused=['paused','pause_requested'].includes(task.control?.state);
+      actions.append(btn(paused?'Resume task':'Pause task',()=>act(task,paused?'resume':'pause'),'subtle'),btn('Cancel task',()=>act(task,'cancel'),'subtle'));
+      if(paused){const status=el('p','team-control-status',task.control.message);status.setAttribute('role','status');ids.detail.append(status);}
+    }
     if(!['queued','running','awaiting_approval','applied'].includes(task.status))actions.append(btn('Retry as new task',()=>act(task,'retry'),'subtle'));
     if(task.status==='awaiting_approval'){
       actions.append(task.approvalConflict?btn('Refresh proposal',()=>act(task,'retry'),'primary'):btn('Apply update',()=>act(task,'approve'),'primary'));

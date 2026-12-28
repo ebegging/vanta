@@ -1,3 +1,4 @@
+import {createRunControl,bindRunControl,runControlFor,runCheckpoint} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
 import {acceptanceCriteria,executionReceipt,auditProjectEvidence,evidenceSummary,roleEvidenceSummary} from './tools/project-completion-audit.mjs';
 import {addRequirements} from './tools/task-requirements.mjs';
@@ -4598,6 +4599,12 @@ async function refreshMaximumContext(request,signal,{force=false}={}){
   return Boolean(limit&&limit!==previous);
 }
 async function chatTurn(request,signal,onPart){
+  await runCheckpoint(signal);
+  const result=await activeChatTurn(request,signal,onPart);
+  try{await runCheckpoint(signal);}catch(error){error.partialTurn??=result;throw error;}
+  return result;
+}
+async function activeChatTurn(request,signal,onPart){
   const context=modelActivityContexts.get(request),event=activityBegin(context,{type:'model',label:request._teamPlanning===true?(request._teamPlanningPolicy?.mode==='deliberate'?'Planning complex task':'Preparing brief team plan'):'Requesting model response'});
   try{
     const receive=part=>{
@@ -4652,6 +4659,7 @@ async function chatTurn(request,signal,onPart){
   }catch(error){activityEnd(context,event,{status:signal?.aborted?'stopped':'failed',error:signal?.aborted?null:error.message});throw error;}
 }
 async function executeChatTurn(request,signal,onPart){
+  await runCheckpoint(signal);
   const routing=request._cloudRouting;
   if(isOllamaCloudModel(request.model)&&(routing?.mode==='local'||localOnlyIntent(routing?.text)))throw Object.assign(new Error('The selected model runs in Ollama Cloud. Choose a local Ollama model for a local-only request, or select Auto routing to use this cloud model.'),{code:'LOCAL_ONLY_CLOUD_MODEL'});
   const localRequest=candidate=>{const clean={...candidate};delete clean._cloudRouting;delete clean._preferenceTarget;return clean;};
@@ -5418,9 +5426,10 @@ async function generate(req, res, session, regenerate) {
   if (active.has(session.id)) return fail(res, 409, 'This chat is already generating.');
   const controller = new AbortController();
   if(selectedOriginals){const conflict=localSelectionConflict(localItems,{sessionId:session.id});if(conflict)return fail(res,409,conflict);}
-  const activeRequest = { controller, stopRequested: false, localFiles:selectedOriginals?localItems:[] };
+  const activeRequest = { controller, control:createRunControl(), stopRequested: false, localFiles:selectedOriginals?localItems:[] };
   session.localFiles=localItems;
   active.set(session.id, activeRequest);
+  bindRunControl(controller.signal,activeRequest.control);
   const previousModel = session.model;
   let removedAssistant = null;
   let removedAssistantIndex = -1;
@@ -5457,6 +5466,7 @@ async function generate(req, res, session, regenerate) {
     execution:{permissions:{agent:agentEnabled,web:webEnabled,run:runEnabled,publish:publishEnabled,computer:computerEnabled}}
   };
   assistant.activity=createActivity(assistant.id,model,new Date(responseStartedAt).toISOString());
+  activeRequest.control.subscribe(control=>{assistant.control=control;if(res.headersSent&&!res.writableEnded)streamEvent(res,{type:'run_control',control});});
   const activityContext={owner:assistant,signal:controller.signal,publish:()=>streamEvent(res,{type:'activity',activity:assistant.activity})};
   assistant.cloudEnabled=cloudConfig.enabled;
   assistant.localModel=model;
@@ -5780,6 +5790,7 @@ async function generate(req, res, session, regenerate) {
         const parallelReads=await parallelToolReads(turn.toolCalls,{tools:request.tools,signal:controller.signal,context:activityContext,originalRecovery,ids:localIds,projects:verifiedToolProjects,computer:computerEnabled,workspace:computerWorkspaceSetting,web:webEnabled});
         let workDecision=null;
         for (const call of turn.toolCalls) {
+          if(!parallelReads.has(call))await runCheckpoint(controller.signal);
           if (controller.signal.aborted&&!parallelReads.has(call)) break;
           const name = String(call?.function?.name || 'unknown');
           let args = parseToolArguments(call?.function?.arguments);
@@ -5951,6 +5962,8 @@ async function generate(req, res, session, regenerate) {
       assistant.hosting=cloudflareMissionEvidence(assistant.actions,hostingContext);
       if(!assistant.hosting.verified){assistant.hosting.draftText=assistant.content;assistant.content=assistant.hosting.message;}
     }
+    if(!controller.signal.aborted&&!streamError)try{await runCheckpoint(controller.signal);}catch(error){if(!controller.signal.aborted)throw error;}
+    activeRequest.control.finish();recordResponseDuration();assistant.responseState=responseState();ensureTerminalResponseContent();
     if (regenerate && (!completed || streamError || assistant.responseState !== 'completed' || !assistant.content.trim())) {
       const reason = streamError || (controller.signal.aborted ? 'Generation was interrupted before a final answer.' : 'The model returned no final answer.');
       preserveFailedRegeneration(session, previousModel, removedAssistant, removedAssistantIndex, assistant, reason, assistant.responseState === 'stopped');
@@ -6010,6 +6023,27 @@ const UPDATE_STATUS_FILE=path.join(UPDATE_ROOT,'status.json');
 const TRUSTED_UPDATE_FILES=['tools/build-unified.mjs','tools/unified-bootstrap.mjs','tools/apply-approved-update.mjs','tools/self-update-sources.mjs','tools/verify-self-update.mjs'];
 let sourceUpdateJob=null;
 const teamControllers = new Map();
+const teamRunControls = new Map();
+function teamRunControl(task, shared) {
+  if(teamRunControls.has(task.id))return teamRunControls.get(task.id).control;
+  const control=shared||createRunControl();
+  const unsubscribe=control.subscribe(value=>{task.control=value;void saveTeams().catch(error=>console.error('Could not save team control:',error.message));});
+  teamRunControls.set(task.id,{control,unsubscribe,shared:Boolean(shared)});
+  return control;
+}
+function finishTeamControl(task){
+  const record=teamRunControls.get(task.id);if(!record)return;
+  record.unsubscribe();record.control.finish();
+  task.control={state:'finished',message:'Run ended',changedAt:new Date().toISOString()};
+  teamRunControls.delete(task.id);
+}
+async function controlTeam(task,action){
+  if(!['queued','running'].includes(task.status))throw Object.assign(Error('This task is no longer active.'),{status:409});
+  const control=teamRunControl(task);
+  if(action==='pause')control.pause({idle:task.status==='queued'});else control.resume();
+  await saveTeams();if(action==='resume')void processTeamQueue();
+  return control.snapshot();
+}
 let teamStore = { tasks: [] };
 let agentMemory = { projects: {} };
 const teamSnapshotStore=createJsonSnapshotStore({filename:TEAM_FILE,snapshot:()=>teamStore});
@@ -6075,7 +6109,7 @@ async function prepareImprovementWorkspace(task) {
 }
 function teamSummary(task) {
   return { id: task.id, objective: task.objective, type: task.type, localFiles:task.localFiles||[], projectType:task.type==='self-improve'?'application':task.projectType||'application', project: task.project, model: task.model, profile:task.performance?.profile || DEFAULT_PROFILE,
-    web: task.web, run: task.run, vision:task.vision, status: task.status, currentRole: task.currentRole || null,changeReport:task.changeReport||null,
+    web: task.web, run: task.run, vision:task.vision, status: task.status, control:task.control||null, currentRole: task.currentRole || null,changeReport:task.changeReport||null,
     createdAt: task.createdAt, updatedAt: task.updatedAt, validation: task.validation?.passed ?? null,
     changedFiles: task.proposal?.changes?.length || 0,cloudMode:task.cloudMode||'local',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,automatic:task.automatic===true,reason:task.reason||null,sourceChat:task.sourceChat||null,readOnly:task.readOnly===true,computer:task.computer===true,publish:task.publish===true,
     completionAuditVersion:task.completionAuditVersion||null,completionAudit:task.completionAudit?Object.fromEntries(Object.entries(task.completionAudit).filter(([key])=>key!=='originalResult')):null,pendingToolActions:task.pendingToolActions||[],error:task.error||(['failed','interrupted'].includes(task.status)?task.steps.find(step=>step.status==='failed')?.output:null)||null };
@@ -6189,10 +6223,12 @@ async function createTeamTask(body,origin=null) {
   task.activity=createActivity(id,model,now,origin?.sourceActivity);
   if(type==='local-edit'&&origin?.originalRecovery)originalTeamRecovery.set(task,origin.originalRecovery);
   teamStore.tasks.unshift(task);
+  const control=teamRunControl(task,runControlFor(origin?.signal));
+  if(control.snapshot().state==='pause_requested')control.pause({idle:true});
   if(existing && requestedType!==projectType)task.events.push({at:now,role:'system',message:`Existing ${projectType} project preserved. To start a ${requestedType} project choose a new folder name; existing files were not converted.`});
   if (teamStore.tasks.length > TEAM_MAX_HISTORY) teamStore.tasks.splice(TEAM_MAX_HISTORY);
   await saveTeams();
-  if(origin?.signal?.aborted){task.status='cancelled';await teamEvent(task,'Stopped before any role or workspace started.');return task;}
+  if(origin?.signal?.aborted){task.status='cancelled';finishTeamControl(task);await teamEvent(task,'Stopped before any role or workspace started.');return task;}
   void processTeamQueue();
   return task;
 }
@@ -6201,6 +6237,7 @@ async function electronProjectCheck(project){
   return await inspectElectronProject({folder:await projectPath(project),runtimeRoot:process.env.VANTA_RUNTIME_ROOT});
 }
 async function checkProjectFiles(task){
+ await runCheckpoint(teamControllers.get(task.id)?.signal);
  if(task.projectAuditVersion!==2)return await checkProjectFilesRaw(task);
  const before=await refreshProjectIdentity(task),result=await checkProjectFilesRaw(task),after=await taskSourceSnapshot(task);
  retainProjectReceipt(task,before,after,'final_source_check',result);
@@ -6748,6 +6785,7 @@ async function agentRole(task, role, stageNotes) {
     const parallelReads=await parallelToolReads(turn.toolCalls,{tools,signal,context:{owner:task,role:role.id,signal,publish:()=>{}},originalRecovery,ids:task.localFiles?.map(item=>item.id),assignedProject:task.type==='local-edit'?null:task.project,computer:task.computer,workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):task.project?path.join(projectsDir,task.project):null):null,web:task.web});
     let workDecision=null,roleHandoff=null;
     for (const call of turn.toolCalls) {
+      if(!parallelReads.has(call))await runCheckpoint(signal);
       if (signal.aborted&&!parallelReads.has(call)) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });
       const name = String(call?.function?.name || 'unknown');
       let args = parseToolArguments(call?.function?.arguments);
@@ -6883,11 +6921,13 @@ async function agentRole(task, role, stageNotes) {
 async function runTeam(task) {
   const controller = new AbortController();
   teamControllers.set(task.id, controller);
+  bindRunControl(controller.signal,teamRunControl(task));
+  if(task.cancelRequested)controller.abort();
   task.status = 'running';
   task.activity??=createActivity(task.id,task.model,task.createdAt);
   const context={owner:task,signal:controller.signal,publish:()=>{}};
   try {
-    controller.signal.throwIfAborted();
+    await runCheckpoint(controller.signal);
     if(task.type!=='analysis')await beginChangeReport(task,task.type==='local-edit'?task.localFiles.map(item=>item.path):[path.join(projectsDir,task.project)]);
     if(task.type==='local-edit'){
       await localEditController();
@@ -6911,6 +6951,7 @@ async function runTeam(task) {
     }
     let notes = '';
     for (const role of TEAM_ROLES) {
+      await runCheckpoint(controller.signal);
       if (controller.signal.aborted) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });
       task.activity.agentRole=role.id;
       const roleEvent=activityBegin(context,{type:'role',role:role.id,label:role.name,phase:'model'});
@@ -6938,7 +6979,9 @@ async function runTeam(task) {
       activityEnd(context,roleEvent);
       notes = `${notes}\n${output}`.slice(-9000);
     }
+    await runCheckpoint(controller.signal);
     for(const requirement of task.requirements||[])if(requirement.contract&&task.run){
+      await runCheckpoint(controller.signal);
       let result;const args=task.type==='local-edit'?{selectionId:requirement.contract.selectionId||(task.localFiles.length===1?task.localFiles[0].id:null),url:requirement.contract.url,contract:requirement.contract}:{project:task.project,contract:requirement.contract};
       const name=task.type==='local-edit'?'local_behavior_test':'site_behavior_test';
       try{result=task.type==='local-edit'?await originalBehavior(task,args,controller.signal):await executeAgentTool({function:{name,arguments:args}},{runEnabled:true,teamTaskId:task.id,signal:controller.signal});}catch(error){result={...(error.commandResult||{}),success:false,error:error.message};}
@@ -6972,6 +7015,7 @@ async function runTeam(task) {
     reconcileTeamValidation(task);
     if(task.hostingRequested&&task.publish&&!task.readOnly){task.hosting=cloudflareMissionEvidence(task.actions,task.objective);if(!task.hosting.verified){task.validation.passed=false;task.validation.failures.push(task.hosting.message);}}
     await teamEvent(task, `Final checks: ${task.validation.passed ? 'passed' : 'issues found'}.`);
+    await runCheckpoint(controller.signal);
     let completionMessage;
     if (task.type === 'self-improve') {
       task.proposal = await getProposal(task);
@@ -7004,6 +7048,7 @@ async function runTeam(task) {
     task.currentRole=null;
     await teamEvent(task, `${task.status}: ${String(error.message).slice(0,250)}`);
   } finally {
+    finishTeamControl(task);
     await finishChangeReport(task);
     activityFinish(context,task.status);
     task.currentRole = null;
@@ -7018,7 +7063,7 @@ function processTeamQueue() {
   // for an unrelated running job to finish before using an available slot.
   while (teamJobs.size < MAX_TEAM_JOBS) {
     const busyProjects = new Set([...teamJobs.values()].map(record => record.task.project));
-    const next = [...teamStore.tasks].reverse().find(t => t.status === 'queued' && !busyProjects.has(t.project) && (!localEditInstance||!localSelectionConflict(localTaskTargets(t),{sessionId:t.sourceChat?.sessionId,taskId:t.id})));
+    const next = [...teamStore.tasks].reverse().find(t => t.status === 'queued' && !['paused','pause_requested'].includes(t.control?.state) && !busyProjects.has(t.project) && (!localEditInstance||!localSelectionConflict(localTaskTargets(t),{sessionId:t.sourceChat?.sessionId,taskId:t.id})));
     if (!next) break;
     next.status = 'running';
     const promise = Promise.resolve().then(() => runTeam(next)).catch(error => {
@@ -7033,8 +7078,9 @@ function processTeamQueue() {
   return teamRunner || Promise.resolve();
 }
 async function cancelTeam(task) {
-  if (task.status === 'queued') { task.status = 'cancelled'; activityFinish({owner:task},'stopped'); await teamEvent(task, 'Queued task cancelled.'); return; }
+  if (task.status === 'queued') { task.status = 'cancelled';finishTeamControl(task); activityFinish({owner:task},'stopped'); await teamEvent(task, 'Queued task cancelled.'); return; }
   if (task.status !== 'running') throw Object.assign(new Error('This task cannot be cancelled.'), { status: 409 });
+  task.cancelRequested=true;
   teamControllers.get(task.id)?.abort();
   closeInteractiveBrowser('team:'+task.id);
   await teamEvent(task, 'Cancellation requested; current Ollama request is stopping.');
@@ -7554,12 +7600,13 @@ server.on('request',async (req, res) => {
       const bytes=await readFile(full);
       res.writeHead(200,{'Content-Type':'image/png','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Length':bytes.length});res.end(bytes);return;
     }
-    const teamMatch = pathname.match(/^\/api\/teams\/([a-f0-9-]{36})(?:\/(cancel|retry|approve|install|reject|rollback))?$/i);
+    const teamMatch = pathname.match(/^\/api\/teams\/([a-f0-9-]{36})(?:\/(pause|resume|cancel|retry|approve|install|reject|rollback))?$/i);
     if(teamMatch){
       const task=teamStore.tasks.find(item=>item.id===teamMatch[1]);
       if(!task)return fail(res,404,'Agent team task not found.');
       const action=teamMatch[2];
       if(req.method==='GET'&&!action){await approvedUpdateState();let approvalConflict=null;if(task.type==='self-improve'&&task.status==='awaiting_approval')try{await sourcePatchRecords(task,'apply');}catch(error){approvalConflict=String(error.message).slice(0,800);}return json(res,200,{task:{...task,projectType:task.type==='self-improve'?'application':task.projectType||'application',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,approvalConflict}});}
+      if(req.method==='POST'&&['pause','resume'].includes(action)){await controlTeam(task,action);return json(res,200,{task:teamSummary(task)});}
       if(req.method==='POST'&&action==='cancel'){await cancelTeam(task);return json(res,200,{task:teamSummary(task)});}
       if(req.method==='POST'&&action==='retry'){
         if(['queued','running'].includes(task.status))return fail(res,409,'Current task is still active.');
@@ -7592,12 +7639,12 @@ server.on('request',async (req, res) => {
       await save();
       return json(res, 201, { session });
     }
-    const match = pathname.match(/^\/api\/sessions\/([a-f0-9-]{36})(?:\/(messages|regenerate|stop))?$/i);
+    const match = pathname.match(/^\/api\/sessions\/([a-f0-9-]{36})(?:\/(messages|regenerate|pause|resume|cancel|stop))?$/i);
     if (match) {
       const session = findSession(match[1]);
       if (!session) return fail(res, 404, 'Chat not found.');
       const action = match[2];
-      if (req.method === 'GET' && !action) return json(res, 200, { session });
+      if (req.method === 'GET' && !action) return json(res, 200, { session, control:active.get(session.id)?.control.snapshot()||null });
       if (req.method === 'PATCH' && !action) {
         const body = await bodyJson(req);
         if (typeof body.title !== 'string' || !body.title.trim()) return fail(res, 400, 'Enter a title.');
@@ -7614,7 +7661,14 @@ server.on('request',async (req, res) => {
         await save();
         return json(res, 200, { ok: true });
       }
-      if (req.method === 'POST' && action === 'stop') {
+      if(req.method==='POST'&&['pause','resume'].includes(action)){
+        const request=active.get(session.id);
+        if(!request||request.stopRequested||request.control.snapshot().state==='finished')return fail(res,409,'This response is no longer active.');
+        const team=teamStore.tasks.find(task=>task.sourceChat?.sessionId===session.id&&['queued','running'].includes(task.status));
+        const control=team?await controlTeam(team,action):action==='pause'?request.control.pause():request.control.resume();
+        return json(res,200,{control});
+      }
+      if (req.method === 'POST' && ['stop','cancel'].includes(action)) {
         const request = active.get(session.id);
         if (request) {
           request.stopRequested = true;

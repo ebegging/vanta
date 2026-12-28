@@ -40,12 +40,12 @@ function eventsFrom(text) { return text.split('\n').filter(line => line.trim()).
 
 // Every model response and all project files belong to a throwaway loopback fixture.
 // This suite never contacts a real model, installs packages, or changes production data.
-async function fixture(t, { blockOrchestrator = false, failDirectProject = null, directInspectProjects = [] } = {}) {
+async function fixture(t, { blockOrchestrator = false, failDirectProject = null, directInspectProjects = [], holdRole = null, holdAt = 1 } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'vanta-auto-teams-'));
   for (const file of ['server.mjs', 'package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs']) await cp(path.join(sourceRoot, file), path.join(root, file));
   for (const folder of ['public', 'tools']) await cp(path.join(sourceRoot, folder), path.join(root, folder), { recursive: true });
   const calls = [];
-  let blocked = false;
+  let blocked = false,releaseModel=null,heldModel=false;
   let holdTags = false;
   const pendingTags = [];
   const tags = () => JSON.stringify({ models: [MODEL, 'fixture-alternate:7b'].map(name => ({ name, capabilities: ['completion', 'tools', 'thinking'] })) });
@@ -72,6 +72,7 @@ async function fixture(t, { blockOrchestrator = false, failDirectProject = null,
       return; // Stop must abort this open inference stream, not silently finish the task.
     }
     try {
+      if(holdRole===role&&!heldModel&&calls.filter(call=>call.role===role).length===holdAt){heldModel=true;await new Promise(resolve=>releaseModel=resolve);}
       const hadTool = payload.messages.some(message => message.role === 'tool');
       let toolCalls = [];
       if (role === 'Direct' && !hadTool && latestUser.includes('TARGET-INSPECTION') && directInspectProjects.length) {
@@ -133,6 +134,7 @@ async function fixture(t, { blockOrchestrator = false, failDirectProject = null,
     return { events, done, saved, response };
   }
   return { root, base, calls, api, create, request, message, logs: () => logs,
+    modelHeld:()=>Boolean(releaseModel),releaseModel:()=>{releaseModel?.();releaseModel=null;},
     holdNextTags: () => { holdTags = true; }, discoveryBlocked: () => pendingTags.length > 0,
     releaseTags: () => { for (const response of pendingTags.splice(0)) response.end(tags()); } };
 }
@@ -597,4 +599,71 @@ test('ambiguous inspection and quoted example paths cannot choose a missing repa
   assert.equal(missing.saved.team, undefined);
   assert.equal(f.calls.length, beforeCalls, 'A quoted path is not evidence that this chat has inspected a project');
   assert.equal((await f.api('/api/teams')).data.tasks.length, 0);
+});
+
+test('pause during direct model work preserves its proposed edit until resume, without replay',async t=>{
+ const f=await fixture(t,{holdRole:'Direct'}),id=await f.create();
+ await mkdir(path.join(f.root,'projects','small-edit'),{recursive:true});
+ const file=path.join(f.root,'projects','small-edit','index.html');await writeFile(file,'<!doctype html><title>Before</title>');
+ const pending=f.message(id,'Change the title in index.html in project small-edit to After.');
+ await until(()=>f.modelHeld(),'Direct model did not start');
+ assert.equal((await f.api('/api/sessions/'+id+'/pause','POST',{})).data.control.state,'pause_requested');
+ f.releaseModel();await until(async()=>(await f.api('/api/sessions/'+id)).data.control?.state==='paused','Direct run did not reach checkpoint');
+ await wait(150);assert.match(await readFile(file,'utf8'),/<title>Before<\/title>/);assert.equal(f.calls.length,1);
+ assert.equal((await f.api('/api/sessions/'+id+'/resume','POST',{})).data.control.state,'running');
+ const result=await pending;assert.match(await readFile(file,'utf8'),/<title>After<\/title>/);
+ assert.equal(result.saved.actions.filter(a=>a.tool==='site_patch'&&a.success).length,1);
+ assert.equal(f.calls.length,2);assert.ok(result.events.some(e=>e.type==='run_control'&&e.control.state==='paused'));
+ assert.equal((await f.api('/api/sessions/'+id+'/pause','POST',{})).status,409);
+});
+test('chat and team share pause state; resuming continues all six roles and cancel wakes a paused run',async t=>{
+ for(const cancel of [false,true]){
+  const f=await fixture(t,{holdRole:'Orchestrator'}),id=await f.create();
+  const pending=f.message(id,'Analyze a Python desktop architecture with six roles. Do not create or edit files.');
+  await until(()=>f.modelHeld(),'Team model did not start');
+  const task=(await f.api('/api/teams')).data.tasks[0];
+  assert.equal((await f.api('/api/sessions/'+id+'/pause','POST',{})).data.control.state,'pause_requested');
+  f.releaseModel();await until(async()=>(await f.api('/api/teams/'+task.id)).data.task.control?.state==='paused','Team did not pause');
+  await wait(150);assert.equal(f.calls.length,1);assert.equal((await f.api('/api/sessions/'+id)).data.control.state,'paused');
+  if(cancel)await f.api('/api/teams/'+task.id+'/cancel','POST',{});else await f.api('/api/teams/'+task.id+'/resume','POST',{});
+  const result=await pending;
+  assert.equal(result.saved.team.status,cancel?'cancelled':'completed',result.response.text);
+  if(cancel)assert.equal(f.calls.length,1);else assert.deepEqual([...new Set(f.calls.map(c=>c.role))],ROLE_NAMES);
+ }
+});
+test('Cancel response ends a paused direct run without applying its retained tool proposal',async t=>{
+ const f=await fixture(t,{holdRole:'Direct'}),id=await f.create();
+ await mkdir(path.join(f.root,'projects','small-edit'),{recursive:true});
+ const file=path.join(f.root,'projects','small-edit','index.html');await writeFile(file,'<!doctype html><title>Before</title>');
+ const pending=f.message(id,'Change the title in index.html in project small-edit to After.');
+ await until(()=>f.modelHeld(),'Direct model did not start');await f.api('/api/sessions/'+id+'/pause','POST',{});
+ f.releaseModel();await until(async()=>(await f.api('/api/sessions/'+id)).data.control?.state==='paused','Direct run did not pause');
+ await f.api('/api/sessions/'+id+'/cancel','POST',{});const result=await pending;
+ assert.equal(result.saved.responseState,'stopped');assert.equal(f.calls.length,1);assert.equal((await f.api('/api/sessions/'+id)).data.control,null);
+ assert.match(await readFile(file,'utf8'),/<title>Before<\/title>/);assert.equal(result.saved.actions.length,0);
+});
+
+test('an edit completed before Pause is retained and never repeated on Resume',async t=>{
+ const f=await fixture(t,{holdRole:'Direct',holdAt:2}),id=await f.create();
+ await mkdir(path.join(f.root,'projects','small-edit'),{recursive:true});
+ const file=path.join(f.root,'projects','small-edit','index.html');await writeFile(file,'<!doctype html><title>Before</title>');
+ const pending=f.message(id,'Change the title in index.html in project small-edit to After.');
+ await until(()=>f.modelHeld(),'Second model request did not start');assert.match(await readFile(file,'utf8'),/<title>After<\/title>/);
+ await f.api('/api/sessions/'+id+'/pause','POST',{});f.releaseModel();
+ await until(async()=>(await f.api('/api/sessions/'+id)).data.control?.state==='paused','Run did not pause after its completed edit');
+ await f.api('/api/sessions/'+id+'/resume','POST',{});const result=await pending;
+ assert.equal(result.saved.responseState,'completed');assert.equal(result.saved.actions.filter(a=>a.tool==='site_patch').length,1);assert.equal(f.calls.length,2);
+});
+test('paused queued team stays queued after its project becomes free until explicit resume',async t=>{
+ const f=await fixture(t,{holdRole:'Orchestrator'});
+ const body={type:'project',project:'queued-fixture',projectType:'website',objective:'Build and review this small website.',model:MODEL,run:false,web:false,vision:false};
+ const first=(await f.api('/api/teams','POST',body)).data.task;await until(()=>f.modelHeld(),'First team did not start');
+ const second=(await f.api('/api/teams','POST',body)).data.task;assert.equal(second.status,'queued');
+ assert.equal((await f.api('/api/teams/'+second.id+'/pause','POST',{})).data.task.control.state,'paused');
+ await f.api('/api/teams/'+first.id+'/cancel','POST',{});f.releaseModel();
+ await until(async()=>(await f.api('/api/teams/'+first.id)).data.task.status==='cancelled','First team did not cancel');
+ await wait(150);assert.equal((await f.api('/api/teams/'+second.id)).data.task.status,'queued');assert.equal(f.calls.length,1);
+ await f.api('/api/teams/'+second.id+'/resume','POST',{});
+ await until(async()=>!['queued','running'].includes((await f.api('/api/teams/'+second.id)).data.task.status),'Resumed queued team did not finish');
+ assert.equal((await f.api('/api/teams/'+second.id)).data.task.status,'completed');
 });

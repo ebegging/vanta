@@ -40,7 +40,7 @@ window.VantaSelfUpdate = (() => {
     sessionCount: $('#session-count'), breadcrumb: $('#breadcrumb-title'),
     emptyState: $('#empty-state'), chatView: $('#chat-view'), chatTitle: $('#chat-title'),
     chatMeta: $('#chat-meta'), messages: $('#messages'), conversationArea: $('.conversation-area'),
-    input: $('#message-input'), send: $('#send-button'), stop: $('#stop-button'),
+    input: $('#message-input'), send: $('#send-button'), stop: $('#stop-button'), pause: $('#pause-button'), controlStatus: $('#run-control-status'),
     localFilesMenu: $('#local-files-menu'), localFilesToggle: $('#local-files-toggle'), localFilesOptions: $('#local-files-options'), localFilesChoose: $('#local-files-choose'), localFolderChoose: $('#local-folder-choose'), localFilesPath: $('#local-files-path'), localFilesAddPath: $('#local-files-add-path'), localFilesSelection: $('#local-files-selection'), localFilesStatus: $('#local-files-status'),
     modelSelect: $('#composer-model'), webToggle: $('#web-toggle'), webToggleLabel: $('#web-toggle-label'), agentToggle: $('#agent-toggle'), agentToggleLabel: $('#agent-toggle-label'), runToggle: $('#run-toggle'), runToggleLabel: $('#run-toggle-label'), computerToggle: $('#computer-toggle'), computerToggleLabel: $('#computer-toggle-label'), computerWorkspace: $('#computer-workspace'), behaviorProfile: $('#behavior-profile'), systemInstructions: $('#system-instructions'), instructionsCount: $('#instructions-count'), publishToggle: $('#publish-toggle'), publishToggleLabel: $('#publish-toggle-label'), webPrivacy: $('#composer-privacy-text'), toast: $('#toast'), offlineBanner: $('#offline-banner'),
     computerCard: $('#computer-capability-card'), computerCardTitle: $('#computer-capability-title'), computerCardDetail: $('#computer-capability-detail'), computerCardTools: $('#computer-capability-tools'), computerVisionStatus: $('#computer-vision-status'),
@@ -735,12 +735,33 @@ window.VantaSelfUpdate = (() => {
 
   window.VantaFeedback = { controls:createFeedbackControls,refresh:refreshPreferences };
 
+  function renderRunControl(){
+    const control=state.runControl||{state:'running'},paused=control.state==='paused',requested=control.state==='pause_requested';
+    els.pause.hidden=!state.streaming;els.controlStatus.hidden=!state.streaming||!(paused||requested);
+    els.pause.textContent=paused||requested?'Resume':'Pause';
+    els.pause.setAttribute('aria-label',paused||requested?'Resume response':'Pause response');
+    els.pause.title=paused?'Continue this run from the same point':requested?'Withdraw the pause request and keep running':'Pause after the current operation finishes';
+    els.pause.disabled=state.runControlBusy===true||state.stopRequested===true||control.state==='finished';
+    els.stop.disabled=state.stopRequested===true;
+    els.controlStatus.textContent=paused?'Paused':requested?'Pausing…':'';
+    els.controlStatus.title=control.message||'';
+  }
+  async function toggleRunPause(){
+    if(!state.streaming||!state.currentId||state.runControlBusy||state.stopRequested)return;
+    const action=['paused','pause_requested'].includes(state.runControl?.state)?'resume':'pause';
+    state.runControlBusy=true;renderRunControl();
+    try{const result=await request('/api/sessions/'+encodeURIComponent(state.currentId)+'/'+action,{method:'POST',body:'{}'});if((result.control?.revision??0)>=(state.runControl?.revision??0))state.runControl=result.control;}
+    catch(error){showToast(error.message);}
+    finally{state.runControlBusy=false;renderRunControl();}
+  }
   function setBusy(busy) {
     state.streaming = busy;
     renderLocalFiles();if(busy)closeLocalFilesMenu();
     scheduleChatTeamRefresh();
     els.send.hidden = busy;
     els.stop.hidden = !busy;
+    if(!busy)state.runControl=null;
+    renderRunControl();
     els.modelSelect.disabled = busy;
     els.webToggle.disabled = busy;
     els.agentToggle.disabled = busy;
@@ -1663,7 +1684,7 @@ window.VantaSelfUpdate = (() => {
   }
   function teamProgressSnapshot(task){
     const progress={};
-    for(const key of ['id','status','type','project','projectType','readOnly','steps','validation','pendingToolActions','completionAuditVersion','completionAudit','currentRole','updatedAt','error','actions','activity','model','createdAt','update'])if(task[key]!==undefined)progress[key]=task[key];
+    for(const key of ['id','status','type','project','projectType','readOnly','steps','validation','pendingToolActions','completionAuditVersion','completionAudit','currentRole','control','updatedAt','error','actions','activity','model','createdAt','update'])if(task[key]!==undefined)progress[key]=task[key];
     return progress;
   }
   function scheduleChatTeamRefresh(delay=0){
@@ -1745,7 +1766,7 @@ window.VantaSelfUpdate = (() => {
     panel.replaceChildren();
     const header = document.createElement('div'); header.className = 'response-team-heading';
     const heading = document.createElement('strong'); heading.append(icon('users'),document.createTextNode(team.automatic ? 'Automatic six-role team' : 'Six-role team'));
-    const badge = document.createElement('span'); badge.className = 'response-team-status'; badge.textContent = window.VantaSelfUpdate.labels[updatePhase]||statuses[status];
+    const badge = document.createElement('span'); badge.className = 'response-team-status'; badge.textContent = ['queued','running'].includes(status)&&team.control?.state==='paused'?'Paused':['queued','running'].includes(status)&&team.control?.state==='pause_requested'?'Pausing…':window.VantaSelfUpdate.labels[updatePhase]||statuses[status];
     header.append(heading,badge); panel.append(header);
     if(team.update){
       const update=document.createElement('p');update.className='response-team-update';update.setAttribute('role','status');update.textContent=window.VantaSelfUpdate.message(team.update);panel.append(update);
@@ -1796,7 +1817,17 @@ window.VantaSelfUpdate = (() => {
     } else note.textContent=team.readOnly?'Read-only review · no file edits or project scripts.':['queued','running'].includes(status)?'Roles work in order; findings pass to the next role.':'Role reports and tool evidence are saved with this task.';
     const open=document.createElement('button');open.type='button';open.className='response-team-open';open.textContent='View team details';
     open.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('vanta-open-team',{detail:{id:team.id}})));
-    footer.append(note,open);panel.append(footer);
+    footer.append(note,open);
+    if(['queued','running'].includes(status)){
+      const paused=['paused','pause_requested'].includes(team.control?.state);
+      for(const [label,action] of [[paused?'Resume':'Pause',paused?'resume':'pause'],['Cancel','cancel']]){
+        const button=document.createElement('button');button.type='button';button.className='response-team-control';button.textContent=label;
+        button.title=action==='pause'?'Pause after the current operation finishes':action==='resume'?'Continue this run from the same point':'End this run; completed work is retained';
+        button.addEventListener('click',async()=>{button.disabled=true;try{const result=await request('/api/teams/'+encodeURIComponent(team.id)+'/'+action,{method:'POST',body:'{}'});message.team={...message.team,...result.task};updateTeamPanel(article,message);document.dispatchEvent(new CustomEvent('vanta-team-updated',{detail:{team:message.team}}));}catch(error){button.disabled=false;showToast(error.message);}});
+        footer.append(button);
+      }
+    }
+    panel.append(footer);
   }
 
   function computerScreenshotUrl(value) {
@@ -2320,7 +2351,7 @@ window.VantaSelfUpdate = (() => {
     const placeholder = { id: `stream-${Date.now()}`, role: 'assistant', content: '', thinking: '', agentMode: settings.agent, _streaming: true };
     state.current.messages.push(placeholder);
     state.streamMessage = placeholder;
-    state.stopRequested = false;
+    state.stopRequested = false;state.runControl=null;
     setBusy(true); startResponseTimer(placeholder); renderConversation();
     state.streamController = new AbortController();
     let finished = false;
@@ -2359,6 +2390,7 @@ window.VantaSelfUpdate = (() => {
           scheduleStreamingRender();
         }
         if (event.type === 'web_status') { placeholder.webStatus = event.text || ''; scheduleStreamingRender(); }
+        if(event.type==='run_control'){state.runControl=event.control;placeholder.control=event.control;renderRunControl();}
         if (event.type === 'activity') { placeholder.activity=event.activity||null; scheduleStreamingRender(); }
         if (event.type === 'model_waiting') { placeholder.modelWaiting=event.waiting||null; scheduleStreamingRender(); }
         if (event.type === 'sources') { placeholder.sources = event.sources || []; scheduleStreamingRender(); }
@@ -2472,8 +2504,9 @@ window.VantaSelfUpdate = (() => {
   async function stopGeneration() {
     if (!state.streaming || !state.currentId) return;
     state.stopRequested = true;
-    try { await request(`/api/sessions/${encodeURIComponent(state.currentId)}/stop`, { method: 'POST', body: '{}' }); }
-    catch (error) { state.stopRequested = false; showToast(error.message); }
+    renderRunControl();
+    try { await request(`/api/sessions/${encodeURIComponent(state.currentId)}/cancel`, { method: 'POST', body: '{}' }); }
+    catch (error) { state.stopRequested = false;renderRunControl();showToast(error.message); }
   }
 
   let overlayReturnFocus = null;
@@ -2890,6 +2923,7 @@ window.VantaSelfUpdate = (() => {
     els.input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); submitMessage(); } });
     els.send.addEventListener('click', submitMessage);
     els.stop.addEventListener('click', stopGeneration);
+  els.pause.addEventListener('click',toggleRunPause);
     els.temperature.addEventListener('input', () => { settings.temperature = Number(els.temperature.value); updateSettingsUI(); saveSettings(); });
     els.context.addEventListener('change', () => { settings.num_ctx=normalizeContext(els.context.value);if(settings.automaticPerformance)settings.automaticContext=settings.num_ctx;updateSettingsUI();renderPerformanceHint();saveSettings();document.dispatchEvent(new CustomEvent('vanta-performance-updated')); });
     els.hardwareProfile.addEventListener('change', () => {
