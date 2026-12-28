@@ -69,11 +69,36 @@ console.log(JSON.stringify({id:request.id,ok:true,result}));}`);
   }
   async function task(name,objective,run=true){
     const created=await api('/api/teams',{type:'project',project:name,objective,run,web:false,model:'qwen3:14b',cloudMode:'local'});
-    for(let index=0;index<400;index++){const task=(await api('/api/teams/'+created.data.task.id)).data.task;if(!['running','queued'].includes(task.status))return task;await wait(50);}
+    for(let index=0;index<2000;index++){const task=(await api('/api/teams/'+created.data.task.id)).data.task;if(!['running','queued'].includes(task.status))return task;await wait(50);}
     throw Error('Team never finished: '+logs);
   }
   return {root,api,project,task,requests,setPlan:value=>{plan=value;},restart:async()=>{await stop();start();await ready();}};
 }
+
+test('fresh isolated focus timer workflow verifies actual unit, browser and ZIP evidence with selective recovery and reload', {timeout:120000},async t=>{
+ const f=await fixture(t),name='fresh-focus-timer',folder=await f.project(name,{},'website');await cp(path.join(sourceRoot,'tests/fixtures/focus-timer'),folder,{recursive:true});
+ const roles=new Set();f.setPlan((role,results,payload)=>{
+  roles.add(role);assert.equal(payload.tools.some(tool=>tool.function.name==='python_build'),false,'A website must not advertise Python build tools');
+  if(role==='Researcher'&&!results.length)return [call('python_project',{project:name,action:'inspect'}),call('site_task',{project:name,script:'node',args:['--test','timer.test.mjs']})];
+  if(role==='Coding agent'&&!results.length)return [call('site_write',{project:name,file:'README.md',content:'Isolated workflow: actual exported timer and controlled-clock browser verification.'})];
+  if(role==='Testing agent'&&!results.length)return [call('site_task',{project:name,script:'test-timer'}),call('site_behavior_test',{project:name,profile:'focus_timer'})];
+  if(role==='Review agent'&&!results.length)return [call('site_package',{project:name,file:'delivery.zip'})];
+  if(role==='Review agent'&&results.length===1)return [call('site_package_verify',{project:name,file:'delivery.zip'})];
+  return [];
+ });
+ const task=await f.task(name,'Verify the actual focus timer unit tests, browser behavior, and generate and verify a ZIP.');
+ assert.equal(task.status,'completed',JSON.stringify(task.validation));assert.equal(roles.size,6);assert.equal(task.projectIdentity.projectType,'website');assert.equal(task.validation.functionalityVerified,true);assert.equal(task.validation.evidence.categories.every(x=>x.status==='verified'),true);
+ const wrong=task.actions.find(a=>a.executionEvidence?.code==='PROJECT_TOOL_INELIGIBLE'),schema=task.actions.find(a=>a.executionEvidence?.code==='PROJECT_COMMAND_SCHEMA');assert.ok(wrong);assert.ok(schema);assert.equal(wrong.success,false);assert.equal(wrong.recovery.classification,'irrelevant_route');assert.equal(schema.recovery.classification,'same_operation');assert.ok(schema.recovery.byActionId);assert.equal(task.pendingToolActions.length,0);assert.ok(task.steps.every(step=>!step.output.includes('Summarized the actual')));
+ assert.equal(task.actions.find(a=>a.tool==='site_package').verified,false);assert.match(task.result,/Application behavior: verified/);assert.match(task.result,/not a production-readiness/);
+ const receipts=task.evidenceReceipts;await f.restart();const loaded=(await f.api('/api/teams/'+task.id)).data.task;assert.deepEqual(loaded.projectIdentity,task.projectIdentity);assert.deepEqual(loaded.evidenceReceipts,receipts);assert.deepEqual(loaded.actions.find(a=>a.id===schema.id).recovery,schema.recovery);
+ if(process.env.VANTA_DEMO_EVIDENCE)await writeFile(process.env.VANTA_DEMO_EVIDENCE,JSON.stringify({mode:'scripted role decisions; real dispatcher, Node tests, Chromium interactions and ZIP verification',task},null,2));
+});
+
+test('named-script recovery does not clear an unrelated failing command',async t=>{
+ const f=await fixture(t),name='selective-recovery';await f.project(name,{'package.json':JSON.stringify({type:'module',scripts:{'test-unit':'node --test unit.test.mjs',diagnose:'node fail.mjs'}}),'unit.test.mjs':'import {test} from "node:test"; test("actual assertion",()=>{});','fail.mjs':'process.exitCode=9;'},'application');
+ f.setPlan((role,results)=>role!=='Coding agent'||results.length?[]:[call('site_task',{project:name,script:'node',args:['--test','unit.test.mjs']}),call('site_task',{project:name,script:'diagnose'}),call('site_task',{project:name,script:'test-unit'})]);
+ const task=await f.task(name,'Execute unit tests and the diagnostic command.');assert.equal(task.status,'needs_fixes',JSON.stringify(task.validation));assert.equal(task.pendingToolActions.length,1);assert.equal(task.pendingToolActions[0].script,'diagnose');assert.equal(task.actions[0].recovery.classification,'same_operation');assert.equal(task.actions[1].recovery.status,'open');
+});
 
 test('team retains missing-input diagnostics and cannot complete after help instead of the requested run',pythonOptions,async t=>{
   const f=await fixture(t),folder=await f.project('input-blocked',{'main.py':main});

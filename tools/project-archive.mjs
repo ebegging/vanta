@@ -24,11 +24,11 @@ export function createProjectArchive({projectFolder,privateName,pythonCommand,ti
  }
  const inspector=createLocalFileInspector({pythonCommand,localFiles:async()=>({resolve})});
  async function list(project,file,options={}){const result=await inspector.archive(project,file,options);return {...result,project,file,original:false,selectionId:undefined,contentKind:'archive_inventory',functionalityVerified:false,...(result.entries?{entries:result.entries.map(({archiveReference,...entry})=>({...entry,...(archiveReference?{archiveReference:{project,file,entry:entry.name,filesystemPath:null}}:{})}))}:{})};}
- async function pack(project,{file,includeGenerated=false,signal}={}){
+ async function pack(project,{file,includeGenerated=false,signal,verifyExisting=false}={}){
   signal?.throwIfAborted();const folder=await root(project),name=relative(file??`${project}-${Date.now()}-${randomUUID().slice(0,8)}.zip`);
   // New archives go in the project root. Never overwrite source or an earlier delivery.
   if(name.includes('/')||!name.toLowerCase().endsWith('.zip')||privateName(name))throw error('The package filename must be a new .zip filename in the project root.','PROJECT_PACKAGE_NAME');
-  const destination=path.join(folder,name);try{await lstat(destination);throw error('That archive already exists. Choose a new filename; nothing was overwritten.','PROJECT_PACKAGE_EXISTS');}catch(e){if(e.code!=='ENOENT')throw e;}
+  const destination=path.join(folder,name);if(verifyExisting)await resolve(project,name);else try{await lstat(destination);throw error('That archive already exists. Choose a new filename; nothing was overwritten.','PROJECT_PACKAGE_EXISTS');}catch(e){if(e.code!=='ENOENT')throw e;}
   const files=[],skipped=[];
   async function walk(rel=''){
    signal?.throwIfAborted();for(const item of await readdir(path.join(folder,rel),{withFileTypes:true})){
@@ -40,7 +40,7 @@ export function createProjectArchive({projectFolder,privateName,pythonCommand,ti
   }
   await walk();if(!files.length)throw error('No eligible project files were found to package.','PROJECT_PACKAGE_EMPTY');
   files.sort();const temporary=path.join(folder,'.vanta-package-'+randomUUID()+'.tmp');
-  const [command,args]=pythonCommand(['-I',worker]);
+  const [command,args]=pythonCommand(['-I',verifyExisting?fileURLToPath(new URL('./project-package-verify.py',import.meta.url)):worker]);
   try{
    const result=await new Promise((resolveResult,reject)=>{
     const child=spawn(command,args,{windowsHide:true,shell:false,stdio:['pipe','pipe','pipe'],signal});let stdout='',stderr='',exceeded=false,timedOut=false;
@@ -50,11 +50,11 @@ export function createProjectArchive({projectFolder,privateName,pythonCommand,ti
     child.stderr.on('data',chunk=>{stderr=(stderr+chunk).slice(-12000);});
     child.stdin.on('error',()=>{});child.once('error',e=>{clearTimeout(timer);reject(e);});
     child.once('close',code=>{clearTimeout(timer);if(signal?.aborted)return reject(signal.reason);if(timedOut||exceeded||code!==0)return reject(error(timedOut?'Project packaging timed out; no success was verified.':exceeded?'The package helper response exceeded its transport budget.':`Project packaging failed (exit ${code}): ${stderr||'no diagnostic output'}`,'PROJECT_PACKAGE_FAILED'));try{resolveResult(JSON.parse(stdout));}catch{reject(error('The package helper did not return a valid verification receipt.','PROJECT_PACKAGE_PROTOCOL'));}});
-    child.stdin.end(JSON.stringify({root:folder,files,destination,temporary}));
+    child.stdin.end(JSON.stringify({root:folder,files,destination,temporary,archive:destination}));
    });
    if(result.success!==true||result.verified!==true||result.fileCount!==files.length||!Array.isArray(result.entries)||result.entries.length!==files.length)throw error('The archive verification receipt is incomplete.','PROJECT_PACKAGE_PROTOCOL');
-   return {...result,project,file:name,path:destination,savedTo:`projects/${project}/${name}`,skipped,functionalityVerified:false,message:'Created a new ZIP and reread every member to verify its CRC and SHA-256 against the source snapshot. This verifies archive integrity, not application behavior.'};
+   return {...result,verified:verifyExisting,generated:!verifyExisting,integrityChecked:true,includeGenerated,project,file:name,path:destination,savedTo:`projects/${project}/${name}`,skipped,functionalityVerified:false,...(!verifyExisting?{nextTool:{name:'site_package_verify',arguments:{project,file:name,includeGenerated}}}:{}),message:verifyExisting?'Independently opened the existing ZIP and verified every expected member against current project source. Application behavior is a separate check.':'Created the ZIP with an integrity self-check. Run site_package_verify independently before claiming delivery verification.'};
   }finally{await unlink(temporary).catch(e=>{if(e.code!=='ENOENT')throw e;});}
  }
- return Object.freeze({list,pack});
+ return Object.freeze({list,pack,verify:(project,options)=>pack(project,{...options,verifyExisting:true})});
 }

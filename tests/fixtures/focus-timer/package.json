@@ -1,0 +1,1 @@
+{"name":"isolated-focus-timer","type":"module","scripts":{"test-timer":"node --test timer.test.mjs"}}

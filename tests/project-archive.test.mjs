@@ -4,10 +4,17 @@ import {mkdtemp,mkdir,writeFile,readFile,readdir,rm,lstat,symlink} from 'node:fs
 import path from 'node:path';
 import os from 'node:os';
 import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import {createProjectArchive} from '../tools/project-archive.mjs';
 import {projectNodeArguments} from '../tools/project-node-command.mjs';
 
 const pythonCommand=args=>process.env.VANTA_PYTHON?[process.env.VANTA_PYTHON,args]:process.platform==='win32'?['py.exe',['-3',...args]]:['python3',args];
+test('independent verification rejects missing, corrupt, incomplete, self-containing and unsafe archives',async t=>{
+ const f=await fixture(t);await f.write('index.html','current source');await assert.rejects(()=>f.archive.verify('fixture',{file:'missing.zip'}));await f.write('corrupt.zip','corrupt');await assert.rejects(()=>f.archive.verify('fixture',{file:'corrupt.zip'}),/failed/i);
+ for(const [name,members] of [['incomplete.zip',{}],['self.zip',{'index.html':'current source','self.zip':'self'}],['unsafe.zip',{'index.html':'current source','../outside':'bad'}],['stale.zip',{'index.html':'old source'}]]){
+  const [command,args]=pythonCommand(['-I','-c','import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); [z.writestr(k,v) for k,v in json.loads(sys.argv[2]).items()]; z.close()',path.join(f.folder,name),JSON.stringify(members)]);execFileSync(command,args,{windowsHide:true});await assert.rejects(()=>f.archive.verify('fixture',{file:name}),/failed/i);
+ }
+});
 async function fixture(t){
  const base=await mkdtemp(path.join(os.tmpdir(),'vanta-archive-')),folder=path.join(base,'project');await mkdir(folder);
  t.after(async()=>{assert.equal(path.dirname(base),path.resolve(os.tmpdir()));assert.equal((await lstat(base)).isSymbolicLink(),false);await rm(base,{recursive:true,force:true,maxRetries:6,retryDelay:100});});
@@ -17,7 +24,8 @@ async function fixture(t){
 }
 test('packages real source and binary assets, verifies every byte and reports exclusions without overwriting',async t=>{
  const f=await fixture(t);await f.write('index.html','<title>Fixture</title>');await f.write('src/app.js','export const answer = 42;');await f.write('assets/bytes.bin',Buffer.from([0,1,255,18]));await f.write('.env','PRIVATE_FIXTURE');await f.write('node_modules/pkg/index.js','excluded');await f.write('dist/index.html','generated');await f.write('old.zip','not an archive');await f.write('.env.example','KEY=');
- const result=await f.archive.pack('fixture',{file:'delivery.zip'});assert.equal(result.success,true);assert.equal(result.verified,true);assert.equal(result.functionalityVerified,false);assert.equal(result.fileCount,4);assert.equal(result.verification,'all_members_crc_and_sha256');assert.deepEqual(result.skipped.map(x=>x.file).sort(),['.env','dist','node_modules','old.zip']);
+ const generated=await f.archive.pack('fixture',{file:'delivery.zip'});assert.equal(generated.generated,true);assert.equal(generated.verified,false);assert.equal(generated.nextTool.name,'site_package_verify');
+ const result=await f.archive.verify('fixture',{file:'delivery.zip'});assert.equal(result.success,true);assert.equal(result.verified,true);assert.equal(result.functionalityVerified,false);assert.equal(result.fileCount,4);assert.equal(result.verification,'independent_current_source_members_crc_sha256');assert.deepEqual(generated.skipped.map(x=>x.file).sort(),['.env','dist','node_modules','old.zip']);
  for(const entry of result.entries)assert.equal(entry.sha256,createHash('sha256').update(await readFile(path.join(f.folder,entry.file))).digest('hex'));
  assert.equal(result.sha256,createHash('sha256').update(await readFile(result.path)).digest('hex'));
  const list=await f.archive.list('fixture','delivery.zip',{limit:2});assert.equal(list.success,true);assert.equal(list.totalEntries,4);assert.equal(list.hasMore,true);assert.equal(list.memberPayloadsOpened,false);assert.equal(list.metadataOnly,true);assert.equal(list.functionalityVerified,false);

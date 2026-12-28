@@ -241,6 +241,16 @@
       const unverified=Boolean(task.validation.skipped?.length)||task.validation.functionalityVerified===false;
       const v=el('div',`team-validation ${task.type==='analysis'?'':task.validation.passed&&!unverified?'pass':'warn'}`);v.append(el('strong','',task.type==='analysis'?'No implementation checks were run':!task.validation.passed?'Issues need attention':task.validation.checks?.length?unverified?'Recorded checks passed · behavior unverified':'Recorded checks passed':'No execution checks recorded'));
       if(task.completionAudit?.historical)v.append(el('p','',task.completionAudit.reviewRequired?'Historical verification needs review. Only saved evidence was examined; application workflows were not rerun.':'Historical checks were reviewed from saved evidence; application behavior remains unverified.'));
+      if(task.validation.evidence){
+        const audit=task.validation.evidence,group=el('div','team-validation-group');
+        group.append(el('strong','','Evidence for current source revision '+audit.sourceRevision.slice(0,12)));
+        for(const item of audit.categories){
+          group.append(el('p','',`${item.label}: ${item.status}${item.required?' · required':''}. ${item.message}`));
+          if(item.coverage?.coverage)group.append(el('p','',item.coverage.coverage.join('; ')));
+        }
+        for(const recovery of audit.recoveries)group.append(el('p','',`Recovered attempt ${recovery.actionIndex+1} (${recovery.tool}): ${recovery.classification}. ${recovery.reason}`));
+        group.append(el('p','',audit.scope));v.append(group);
+      }
       if(task.validation.selfUpdate){
         const checks=task.validation.selfUpdate,integration=checks.integration||{},review=el('div','team-validation-group');
         review.append(el('strong','','Self-update validation'),el('p','',`Candidate snapshot: ${checks.sourceSnapshotVerified===true?'verified':'not verified'} · Syntax checks: ${checks.syntaxPassed===true?'passed':'not verified'}`),el('p','',`Required integration checks: ${{passed:'passed',not_run:'not run',failed:'failed'}[integration.status]||'not recorded'}`));
