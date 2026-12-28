@@ -175,3 +175,16 @@ test('a queued paused team can be cancelled with a specific cause before any mod
  const f=await fixture(t,{prepare:async home=>{await mkdir(path.join(home,'data'),{recursive:true});await writeFile(path.join(home,'data/agent-teams.json'),JSON.stringify({tasks:[{id:taskId,type:'analysis',project:'activity-fixture',objective:'Analyze an isolated queued fixture.',model:'qwen3:14b',status:'queued',control:{state:'paused'},createdAt:at,updatedAt:at,steps:[{id:'orchestrator',name:'Orchestrator',status:'pending'}],events:[],actions:[]}]}));}});
  const result=await f.api('/api/teams/'+taskId+'/cancel',{});assert.equal(result.status,200);assert.equal(result.data.task.runOutcome.reasonCode,'CANCEL_REQUESTED');assert.equal(result.data.task.runOutcome.causeSource,'team_cancel_api');assert.equal(result.data.task.status,'cancelled');assert.equal(f.submissions.length,0);
 });
+
+test('resource conflict reaches the live chat before model output and the corrected task continues',async t=>{
+ let release,first=true;const gate=new Promise(resolve=>release=resolve);t.after(()=>release());
+ const content='Use the six-role team to analyze a worker architecture.\nThroughput: sustain 250 events per second.\nMemory limit: 64 MiB RAM.\nStore the full raw JSON payload (average 1.5 KB each) of every event from the last 3 days in an in-memory dictionary.\nProvide a feasibility audit, corrected production code and a summary.';
+ const f=await fixture(t,{plan:async({res,role,body})=>{assert.notEqual(role,'orchestrator','Arithmetic handoff needs no planning generation');assert.match(body.messages.find(m=>m.role==='user').content,/97\.2 GB/);if(first){first=false;await gate;}finish(res,{content:role+': corrected design fixture; no implementation verification claimed.'});}}),id=await f.session(),stream=await f.start(id,{content,systemInstructions:''});
+ await until(()=>stream.events.some(e=>e.type==='team'&&e.team?.feasibility),'Early finding not published before first model output');
+ const early=stream.events.find(e=>e.type==='team'&&e.team?.feasibility).team;
+ assert.equal(early.feasibility.status,'constraint_conflict');assert.equal(early.feasibility.rawBytesMin,97200000000);assert.ok(!['cancelled','failed'].includes(early.status));
+ release();const final=await stream.complete;const task=(await f.api('/api/teams/'+final.message.team.id)).data.task;
+ assert.equal(task.status,'completed',task.error);assert.equal(task.steps[0].planning.mode,'computed');assert.equal(task.steps[0].planning.attempts,0);assert.equal(f.submissions.length,5);assert.ok(task.steps.every(s=>s.status==='completed'));
+ assert.equal(final.message.team.feasibility.rawBytesMin,97200000000);assert.match(final.message.content,/97\.2 GB/);assert.ok(task.validation.skipped.length>0,'Analysis does not invent implementation checks');
+ assert.equal((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).team.feasibility.rawBytesMin,97200000000);
+});

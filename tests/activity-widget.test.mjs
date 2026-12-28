@@ -8,6 +8,7 @@ import {readFile,readdir,stat,mkdir} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import http from 'node:http';
 import {explainRun} from '../tools/run-outcome.mjs';
+import {retentionMemoryAudit} from '../tools/resource-feasibility.mjs';
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source=await readFile(path.join(root,'public/activity.js'),'utf8'),context={window:{},Date,Intl,Map,Set,WeakMap,setInterval,clearInterval};
 vm.runInNewContext(source,context);const derive=context.window.VantaActivity.derive;
@@ -57,6 +58,17 @@ let runtime=process.env.VANTA_RUNTIME_ROOT;
 if(!runtime){const entry=(await readdir(path.join(root,'.vanta-runtime'),{withFileTypes:true}).catch(()=>[])).find(item=>item.isDirectory()&&item.name.startsWith('runtime-'));if(entry)runtime=path.join(root,'.vanta-runtime',entry.name);}
 const executable=process.env.VANTA_CHROMIUM_EXECUTABLE||(runtime&&path.join(runtime,'browser/chrome-win/headless_shell.exe'));
 const browserAvailable=Boolean(runtime&&executable&&(await stat(executable).catch(()=>null))?.isFile());
+
+test('early feasibility finding stays visible during generation and when the timeline is collapsed',{skip:browserAvailable?false:'Bundled Chromium required',timeout:20000},async t=>{
+ const require=createRequire(path.join(runtime,'package.json')),{chromium}=require('playwright');const browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());
+ const page=await browser.newPage({viewport:{width:390,height:1100}});await page.setContent('<main id="host"></main>');await page.addScriptTag({content:source});await page.addStyleTag({content:await readFile(path.join(root,'public/activity.css'),'utf8')});
+ const feasibility=retentionMemoryAudit('Throughput: sustain 250 events per second.\nMemory limit: 64 MiB RAM.\nStore the full raw JSON payload (average 1.5 KB each) of every event from the last 3 days in an in-memory dictionary.');
+ const input={active:true,phase:'model',feasibility};await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),value),input);
+ await page.locator('details.vanta-activity > summary').click();assert.equal(await page.locator('.activity-feasibility').isVisible(),true);assert.match(await page.locator('.activity-feasibility').innerText(),/97\.2 GB/);assert.match(await page.locator('.activity-feasibility').innerText(),/does not cancel/);assert.equal(await page.locator('.activity-outcome').isVisible(),false);
+ await page.locator('.activity-feasibility summary').click();await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),value),input);assert.equal(await page.locator('.activity-feasibility details').evaluate(n=>n.open),true);assert.match(await page.locator('.activity-feasibility').innerText(),/requires measurement/);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),{...value,active:false,phase:'completed'}),input);assert.equal(await page.locator('.activity-feasibility').isVisible(),true);
+ await page.evaluate(()=>window.VantaActivity.update(document.querySelector('#host'),{active:true,phase:'model'}));assert.equal(await page.locator('.activity-feasibility').isVisible(),false,'An unrelated task must not inherit the old finding');
+});
 test('termination explanation stays visible outside collapsed activity and renders evidence as text',{skip:browserAvailable?false:'Bundled Chromium required',timeout:20000},async t=>{
  const require=createRequire(path.join(runtime,'package.json')),{chromium}=require('playwright');const browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());
  const page=await browser.newPage({viewport:{width:390,height:1100}});await page.setContent('<main id="host"></main>');await page.addScriptTag({content:source});await page.addStyleTag({content:await readFile(path.join(root,'public/activity.css'),'utf8')});

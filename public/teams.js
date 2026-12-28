@@ -163,7 +163,7 @@
     if(!window.VantaActivity||!host||!task)return;
     const activity=task.activity,currentRole=task.currentRole,step=task.steps?.find(item=>item.id===currentRole);
     const terminalPhase=['failed','interrupted','needs_fixes'].includes(task.status)?'failed':['cancelled','stopped'].includes(task.status)?'stopped':null;
-    window.VantaActivity.update(host,{...activity,id:activity?.id||task.id,active:['queued','running'].includes(task.status),phase:terminalPhase||activity?.phase||(task.status==='queued'?'queued':undefined),model:activity?.model||step?.routing?.model||task.model,agentRole:activity?.agentRole||currentRole||null,startedAt:activity?.startedAt,endedAt:activity?.endedAt,events:Array.isArray(activity?.events)?activity.events:[],actions:Array.isArray(task.actions)?task.actions:[],outcome:task.runOutcome||null,control:task.control,stats:step?.stats,waiting:step?.modelWaiting||activity?.waiting||null});
+    window.VantaActivity.update(host,{...activity,id:activity?.id||task.id,active:['queued','running'].includes(task.status),phase:terminalPhase||activity?.phase||(task.status==='queued'?'queued':undefined),model:activity?.model||step?.routing?.model||task.model,agentRole:activity?.agentRole||currentRole||null,startedAt:activity?.startedAt,endedAt:activity?.endedAt,events:Array.isArray(activity?.events)?activity.events:[],actions:Array.isArray(task.actions)?task.actions:[],outcome:task.runOutcome||null,feasibility:task.feasibility||null,control:task.control,stats:step?.stats,waiting:step?.modelWaiting||activity?.waiting||null});
   }
   function renderDetail(task){
     const sameTask=task&&ids.detail.dataset.computerTask===task.id;

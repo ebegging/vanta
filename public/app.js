@@ -1613,7 +1613,7 @@ window.VantaSelfUpdate = (() => {
     if(host.parentNode!==article)article.insertBefore(host,article.querySelector('.message-body'));
     const currentRole=team?.currentRole,step=team?.steps?.find(item=>item.id===currentRole);
     const liveStart=message._streaming&&Number.isFinite(message._responseStartedAt)?new Date(message._responseStartedAt).toISOString():null;
-    viewer.update(host,{...activity,id:activity?.id||team?.id||message.id,active,phase,model:activity?.model||message.routing?.model||message.model||team?.model||state.selectedModel,agentRole:activity?.agentRole||currentRole||null,startedAt:activity?.startedAt||liveStart||undefined,endedAt:activity?.endedAt,events:Array.isArray(activity?.events)?activity.events:[],actions,outcome:message.runOutcome||team?.runOutcome||null,control:team?.control||message.control,stats:message.stats,waiting:message.modelWaiting||step?.modelWaiting||activity?.waiting||null});
+    viewer.update(host,{...activity,id:activity?.id||team?.id||message.id,active,phase,model:activity?.model||message.routing?.model||message.model||team?.model||state.selectedModel,agentRole:activity?.agentRole||currentRole||null,startedAt:activity?.startedAt||liveStart||undefined,endedAt:activity?.endedAt,events:Array.isArray(activity?.events)?activity.events:[],actions,outcome:message.runOutcome||team?.runOutcome||null,feasibility:team?.feasibility||null,control:team?.control||message.control,stats:message.stats,waiting:message.modelWaiting||step?.modelWaiting||activity?.waiting||null});
   }
 
   function updateWebProgress(article, message) {

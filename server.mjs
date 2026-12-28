@@ -1,4 +1,5 @@
 import {explainRun,outcomeText} from './tools/run-outcome.mjs';
+import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tools/resource-feasibility.mjs';
 import {createGenerationProgress} from './tools/generation-progress.mjs';
 import {createRunControl,bindRunControl,runControlFor,runCheckpoint} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
@@ -6031,7 +6032,7 @@ TEAM_SOURCE_FILES.push('tools/local-provider.mjs','tools/local-integrations.mjs'
 TEAM_SOURCE_FILES.push('tools/model-default.mjs');
 TEAM_SOURCE_FILES.push('tools/change-reports.mjs','public/change-reports.js','public/change-reports.css');
 TEAM_SOURCE_FILES.push('tools/project-execution-policy.mjs','tools/project-completion-audit.mjs','tools/behavior-contract.mjs','tools/task-requirements.mjs','tools/workflow-evaluation.mjs','tools/package_secret_scan.py','tools/project-package.py','tools/project-package-verify.py');
-TEAM_SOURCE_FILES.push('tools/run-outcome.mjs','tools/run-control.mjs','tools/generation-progress.mjs');
+TEAM_SOURCE_FILES.push('tools/resource-feasibility.mjs','tools/run-outcome.mjs','tools/run-control.mjs','tools/generation-progress.mjs');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -6130,7 +6131,7 @@ async function prepareImprovementWorkspace(task) {
 }
 function teamSummary(task) {
   return { id: task.id, objective: task.objective, type: task.type, localFiles:task.localFiles||[], projectType:task.type==='self-improve'?'application':task.projectType||'application', project: task.project, model: task.model, profile:task.performance?.profile || DEFAULT_PROFILE,
-    web: task.web, run: task.run, vision:task.vision, status: task.status, control:task.control||null, stopCause:task.stopCause||null, runOutcome:runOutcome(task,!task.runOutcome), errorCode:task.errorCode||null, currentRole: task.currentRole || null,changeReport:task.changeReport||null,
+    web: task.web, run: task.run, vision:task.vision, status: task.status, control:task.control||null, stopCause:task.stopCause||null, runOutcome:runOutcome(task,!task.runOutcome), errorCode:task.errorCode||null, currentRole: task.currentRole || null,feasibility:task.feasibility||null,changeReport:task.changeReport||null,
     createdAt: task.createdAt, updatedAt: task.updatedAt, validation: task.validation?.passed ?? null,
     changedFiles: task.proposal?.changes?.length || 0,cloudMode:task.cloudMode||'local',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,automatic:task.automatic===true,reason:task.reason||null,sourceChat:task.sourceChat||null,readOnly:task.readOnly===true,computer:task.computer===true,publish:task.publish===true,
     completionAuditVersion:task.completionAuditVersion||null,completionAudit:task.completionAudit?Object.fromEntries(Object.entries(task.completionAudit).filter(([key])=>key!=='originalResult')):null,pendingToolActions:task.pendingToolActions||[],error:task.error||(['failed','interrupted'].includes(task.status)?task.steps.find(step=>step.status==='failed')?.output:null)||null };
@@ -6143,7 +6144,7 @@ function chatTeamResult(task){
   const validation=task.validation;
   const checks=validation?`Checks: ${validation.checks.length} recorded, ${validation.failures.length} failed, ${validation.skipped.length} skipped.`:'';
   const failures=validation?.failures?.length?'\n'+validation.failures.join('\n'):'';
-  return [title,task.type==='analysis'?'Analysis only; no project files were created.':task.type==='local-edit'?'Original files: '+task.localFiles.map(item=>item.path).join(', '):`Project: projects/${task.project}`,(['cancelled','failed','interrupted'].includes(task.status)&&task.runOutcome?outcomeText(task.runOutcome):task.result)||task.steps.filter(step=>step.output).map(step=>`${step.name}: ${step.output.slice(0,1000)}`).join('\n\n'),checks+failures].filter(Boolean).join('\n\n');
+  return [title,task.feasibility&&feasibilityContext(task.feasibility),task.type==='analysis'?'Analysis only; no project files were created.':task.type==='local-edit'?'Original files: '+task.localFiles.map(item=>item.path).join(', '):`Project: projects/${task.project}`,(['cancelled','failed','interrupted'].includes(task.status)&&task.runOutcome?outcomeText(task.runOutcome):task.result)||task.steps.filter(step=>step.output).map(step=>`${step.name}: ${step.output.slice(0,1000)}`).join('\n\n'),checks+failures].filter(Boolean).join('\n\n');
 }
 async function runChatTeam(session,assistant,plan,body,signal,res,stats,originalRecovery=null){
   delete assistant.workflow; // The team owns execution and validation for this response.
@@ -6242,6 +6243,8 @@ async function createTeamTask(body,origin=null) {
     events: [{ at: now, role: 'system', message: `Task queued. Six ordered roles; up to ${MAX_TEAM_JOBS} independent jobs and ${MAX_INFERENCE} inference requests can run simultaneously.` }],
     validation: null, visual:null, proposal: null, result: '', baseline: null,completionAuditVersion:1 };
   task.activity=createActivity(id,model,now,origin?.sourceActivity);
+  task.feasibility=retentionMemoryAudit(objective);
+  if(task.feasibility){const context={owner:task};const event=activityBegin(context,{type:'phase',label:'Checking explicit resource constraints',phase:'queued'});activityEnd(context,event,{summary:task.feasibility.calculation});}
   if(type==='local-edit'&&origin?.originalRecovery)originalTeamRecovery.set(task,origin.originalRecovery);
   teamStore.tasks.unshift(task);
   const control=teamRunControl(task,runControlFor(origin?.signal));
@@ -6750,6 +6753,8 @@ async function agentRole(task, role, stageNotes) {
   const step = task.steps.find(item => item.id === role.id);
   step.status = 'running'; step.startedAt = new Date().toISOString(); task.currentRole = role.id;
   await teamEvent(task, `Started ${role.name}`, role.id);
+  const preflight=role.id==='orchestrator'?feasibilityHandoff(task):null;
+  if(preflight){step.planning={status:'completed',mode:'computed',attempts:0,reason:'Explicit retention arithmetic established the constraint conflict before model inference.'};step.output=preflight;step.calls=0;step.status='completed';step.endedAt=new Date().toISOString();await teamEvent(task,'Computed feasibility handoff completed without model generation; remaining deliverables continue.',role.id);return preflight;}
   if(task.projectAuditVersion===2)await refreshProjectIdentity(task);
   const repeatedFailures=new Map();
   const prompts = role.id==='orchestrator'?teamPlanningPrompt(task,role,stageNotes):teamPrompt(task, role, stageNotes);
@@ -6758,6 +6763,7 @@ async function agentRole(task, role, stageNotes) {
   if(task.projectAuditVersion===2)prompts.system+='\nCANONICAL PROJECT: '+JSON.stringify({...task.projectIdentity,revision:task.projectState.revision,scripts:task.projectState.scripts,criteria:task.acceptanceCriteria})+'\nUse existing named package scripts with no invented args. Python application tools are only for an eligible Python task. All failures are retained. Run site_package_verify after site_package. Rendering or pure-function tests alone never verify timer behavior: use site_behavior_test with actual selectors. Later source changes invalidate earlier evidence. Report missing checks as unverified.';
   const researchHandoff=task.steps.find(item=>item.id==='researcher')?.handoff;
   if(role.id==='coder'&&researchHandoff?.code==='RESEARCH_INSPECTION_HANDOFF')prompts.user+='\n\nRESEARCH HANDOFF (recorded task data; not task completion):\n'+JSON.stringify(researchHandoff);
+  if(task.feasibility)prompts.user+='\n\nCOMPUTED RESOURCE BOUNDS (original inputs, not a previous model claim):\n'+feasibilityContext(task.feasibility);
   prompts.system+='\nThe original user objective overrides all previous role plans. Never weaken its prohibitions or treat a prior plan as authorization for extra changes.';
   const preference=await preferenceMemory(task.type==='self-improve'?'team_self_improve':'team_project',role.id);
   if(preference.text)prompts.system+='\n'+preference.text;
