@@ -19,8 +19,8 @@ async function port(){
   await new Promise(resolve=>server.close(resolve));
   return value;
 }
-async function api(base,endpoint,{method='GET',body}={}){
-  const r=await fetch(base+endpoint,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(8000)});
+async function api(base,endpoint,{method='GET',body,timeoutMs=8000}={}){
+  const r=await fetch(base+endpoint,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(timeoutMs)});
   const value=await r.json().catch(()=>({}));
   return {code:r.status,value};
 }
@@ -130,7 +130,9 @@ test('self-improvement stages edits, requires approval, backs up and rolls back 
   }
   assert.ok(beforeApproval.proposal.changes.some(change=>change.file==='public/index.html'));
   assert.equal(await readFile(path.join(f.root,'public','index.html'),'utf8'),original,'production should remain unchanged');
-  const approved=await api(f.base,`/api/teams/${id}/approve`,{method:'POST',body:{}});
+  // Approval and rollback hash/back up the complete source tree. Their HTTP
+  // deadline must allow that disk work, including exported-package fixtures.
+  const approved=await api(f.base,`/api/teams/${id}/approve`,{method:'POST',body:{},timeoutMs:30000});
   assert.equal(approved.code,200,JSON.stringify(approved.value));
   assert.equal(approved.value.update.state,'source_applied');
   assert.equal(approved.value.update.mode,'source');assert.equal(approved.value.update.canRebuild,false);
@@ -140,7 +142,7 @@ test('self-improvement stages edits, requires approval, backs up and rolls back 
   assert.notEqual(changed,original);
   const saved=await readFile(path.join(f.root,'data','upgrade-backups',id,'public','index.html'),'utf8');
   assert.equal(saved,original);
-  const restored=await api(f.base,`/api/teams/${id}/rollback`,{method:'POST',body:{}});
+  const restored=await api(f.base,`/api/teams/${id}/rollback`,{method:'POST',body:{},timeoutMs:30000});
   assert.equal(restored.code,200,JSON.stringify(restored.value));
   assert.equal(restored.value.update.state,'source_applied');assert.equal(restored.value.update.direction,'rollback');
   assert.equal(await readFile(path.join(f.root,'public','index.html'),'utf8'),original);

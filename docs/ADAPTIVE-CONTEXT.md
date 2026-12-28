@@ -4,7 +4,7 @@ New installations use **Adaptive · grow when needed** for local Ollama requests
 
 Adaptive estimates the input from messages, tool schemas, structured output schemas and images, reserves output space, and chooses a context tier that fits. Large requests can grow beyond the hardware estimate up to the runtime's validated model limit. It reserves additional output space for analysis code and final deliverables. These are estimates, not tokenizer measurements or a guarantee of GPU fit. Larger requests can still require RAM offload and take longer.
 
-Growth is immediate; shrinking requires two consecutive substantially smaller requests to reduce repeated cache allocation. Continuations retain their context floor. If metadata is unavailable, Vanta uses the hardware ceiling and retries metadata discovery through the existing recovery path. Requests that cannot fit still retain their evidence and report the real budget problem.
+Growth is immediate; shrinking requires two consecutive substantially smaller requests to reduce repeated cache allocation. Adaptive generation uses segments sized to leave the input in context. A segment boundary continues automatically with a larger context floor and the full accumulated answer, rather than silently discarding its early text. This does not impose an overall answer-length cap. The existing recovery for a segment containing only reasoning requests a usable answer and retains the diagnostic output. If metadata is unavailable, Vanta uses the hardware ceiling and retries metadata discovery through the existing recovery path. Requests that cannot fit still retain their evidence and report the real budget problem.
 
 Other choices remain available:
 

@@ -104,6 +104,9 @@ async function fixture({provider='ollama',model=provider==='strata'?ATOMIC_MODEL
   const app=spawn(process.execPath,[path.join(dir,'server.mjs')],{cwd:dir,env:{...process.env,VANTA_HOME:dir,VANTA_SOURCE_ROOT:dir,VANTA_PUBLIC_ROOT:path.join(dir,'public'),VANTA_NODE_BINARY:process.execPath,PORT:String(port),OPEN_BROWSER:'0',OPENAI_API_KEY:'fixture-repeat-fixture-key',OLLAMA_BASE:`http://127.0.0.1:${ollama.address().port}`,VANTA_OPENAI_TEST_BASE:`http://127.0.0.1:${cloud.address().port}/v1`,VANTA_SPEC_TEST_ENDPOINT:provider==='llama'?`http://127.0.0.1:${compatible.address().port}`:'',VANTA_HEARTBEAT_MS:'50'},stdio:['ignore','pipe','pipe']});
   let logs='';app.stdout.on('data',chunk=>logs+=chunk);app.stderr.on('data',chunk=>logs+=chunk);
   async function api(route,method='GET',body){
+    // Legacy unlimited-generation assertions exercise explicit Maximum mode.
+    // Adaptive segmented growth is checked independently below.
+    if(method==='POST'&&body?.model&&body.options?.num_ctx===undefined)body={...body,options:{...body.options,num_ctx:'max'}};
     // Repetition fixtures retain one inference/tool owner; automatic-team routing has separate coverage.
     if(method==='POST'&&/\/api\/sessions\/[^/]+\/(?:messages|regenerate)$/.test(route)&&body?.agent===true&&!body.systemInstructions?.includes('Use six agents'))body={...body,systemInstructions:[body.systemInstructions,'Use a single agent for this request.'].filter(Boolean).join('\n')};
     const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});const text=await response.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:response.status,data,text};}
@@ -463,6 +466,16 @@ for(const provider of ['ollama','llama','strata']){
     }
   });
 }
+
+test('adaptive generation grows its window and retains the full answer across a length boundary',async t=>{
+  const prefix='BEGIN_COMPLETE_CODE\n'+'print("fixture")\n'.repeat(1000)+'END_COMPLETE_CODE\n';
+  const f=await fixture({respond:({index,length,finish})=>index===1?length({content:prefix}):finish('Final lines.')});t.after(f.cleanup);
+  const result=await f.chat({options:{num_ctx:'adaptive',think:false}});
+  assert.equal(result.done.complete,true,result.response.text);assert.equal(result.saved.content,prefix+'Final lines.');assert.equal(f.calls.length,2);
+  assert.ok(f.calls[1].body.options.num_ctx>f.calls[0].body.options.num_ctx);
+  assert.ok(f.calls[1].body.messages.some(message=>message.role==='assistant'&&message.content===prefix));
+  assert.ok(f.calls.every(call=>call.body.options.num_predict>0));assert.equal(f.cloudCalls.length,0);
+});
 
 test('a reasoning-only length stop continues to a completed answer and retains reasoning usage',async t=>{
   const f=await fixture({respond:({index,length,finish})=>index===1?length({thinking:'A distinct initial reasoning segment.'}):finish('The completed answer.')});t.after(f.cleanup);

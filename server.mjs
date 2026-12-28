@@ -354,7 +354,7 @@ function prepareLocalPerformance(request,preferenceTarget){
   const autoContextLimit=Number.isInteger(policy.autoContextLimit)&&policy.autoContextLimit>=512?Math.min(policy.autoContextLimit,65536):32768;
   const knownModelLimit=Number.isSafeInteger(policy.modelContextLimit)&&policy.modelContextLimit>=512&&policy.modelContextLimit<=16_777_216?policy.modelContextLimit:null,contextMode=policy.contextMode||'auto',maximum=contextMode==='max'&&knownModelLimit!==null,elastic=contextMode==='adaptive'&&knownModelLimit!==null,contextFallback=['max','adaptive'].includes(contextMode)&&!knownModelLimit?'model-context-unavailable':null;
   const modelLimit=maximum||elastic?knownModelLimit:Math.min(Number.isInteger(policy.contextLimit)&&policy.contextLimit>=512?policy.contextLimit:autoContextLimit,autoContextLimit,knownModelLimit||Infinity);
-  const reservedOutputTokens=request._teamPlanning===true?Math.min(request.options?.num_predict>0?request.options.num_predict:1536,Math.floor(modelLimit/2)):Math.min(contextMode==='adaptive'?Math.max(4096,Number.isSafeInteger(policy.outputReserveTokens)?policy.outputReserveTokens:0):request.tools?.length?4096:1024,Math.floor(modelLimit/2)),inputBudgetTokens=modelLimit-reservedOutputTokens;
+  const reservedOutputTokens=request._teamPlanning===true?Math.min(request.options?.num_predict>0?request.options.num_predict:1536,Math.floor(modelLimit/2)):Math.min(contextMode==='adaptive'?Math.max(4096,Number.isSafeInteger(policy.outputReserveTokens)?policy.outputReserveTokens:0):request.tools?.length?4096:1024,Math.floor(modelLimit/(contextMode==='adaptive'?2:4))),inputBudgetTokens=modelLimit-reservedOutputTokens;
   const minimum=Math.min(modelLimit,request.tools?.length?16384:4096),needed=Math.max(minimum,estimatedInput+reservedOutputTokens);
   if(estimatedInput>inputBudgetTokens){
     if(preferenceTarget)preferenceTarget.inferencePerformance={model:request.model,mode:policy.mode||'manual',source:policy.source||'estimated',contextMode,contextPreference:policy.contextPreference,contextFallback,context:modelLimit,autoContextLimit,contextLimit:modelLimit,contextDecision:'needs-compaction',modelContextLimit:knownModelLimit,contextLimitKnown:policy.contextLimitKnown===true,estimatedInputTokens:estimatedInput,inputBudgetTokens,reservedOutputTokens,contextEstimateExceedsLimit:true,dispatched:false,calibrated:policy.calibrated===true};
@@ -364,6 +364,13 @@ function prepareLocalPerformance(request,preferenceTarget){
   const selection=maximum?{context:modelLimit,smallerCount:0,decision:'model-maximum'}:selectAdaptiveContext(Math.min(modelLimit,needed),tiers,preferenceTarget&&adaptiveContextState.get(preferenceTarget),policy.contextFloor||0),selected=selection.context;
   if(preferenceTarget)adaptiveContextState.set(preferenceTarget,selection);
   clean.options={...clean.options,num_ctx:selected,...(request._teamPlanning===true?{num_predict:reservedOutputTokens}:{})};
+  // Adaptive allocations must leave the prompt intact while generating. A
+  // bounded segment resumes through continueLocalOutput; it is not a limit on
+  // the overall answer. Explicit shorter generation settings still apply.
+  if(contextMode==='adaptive'&&request._teamPlanning!==true){
+    const segmentBudget=Math.max(1,selected-estimatedInput-Math.min(512,Math.floor(selected/8)));
+    clean.options.num_predict=clean.options.num_predict>0?Math.min(clean.options.num_predict,segmentBudget):segmentBudget;
+  }
   if(request._teamPlanning===true&&preferenceTarget?.planning?.attemptSettings?.length)preferenceTarget.planning.attemptSettings.at(-1).maxTokens=reservedOutputTokens;
   if(preferenceTarget)preferenceTarget.inferencePerformance={model:request.model,mode:policy.mode||'manual',source:policy.source||'estimated',contextMode,contextPreference:policy.contextPreference,contextFallback,context:selected,autoContextLimit,contextLimit:modelLimit,contextDecision:contextFallback?'maximum-unavailable-adaptive-fallback':selection.decision,modelContextLimit:knownModelLimit,contextLimitKnown:policy.contextLimitKnown===true,estimatedInputTokens:estimatedInput,inputBudgetTokens,reservedOutputTokens,num_thread:clean.options.num_thread??'runtime-auto',num_batch:clean.options.num_batch??512,gpuLayers:clean.options.num_gpu??'auto',calibrated:policy.calibrated===true};
   return clean;
@@ -4452,15 +4459,16 @@ async function continueLocalOutput(request,signal,onPart,execute){
         error.partialTurn={content,thinking,stats};await publish('stalled',error.message);throw error;
       }
       seen.add(signature);segments++;
-      // Keep the full output in the saved response. Supply a rolling excerpt
-      // to inference so earlier unfinished chunks do not consume all context.
-      const excerpt=chunkContent.slice(-12000);
+      // Fixed contexts retain their rolling excerpt behavior. Adaptive
+      // contexts grow and keep the full accumulated answer in the next input.
+      const adaptive=request._performancePolicy?.contextMode==='adaptive';
+      const excerpt=adaptive?content:chunkContent.slice(-12000);
       next={...request,...(finalizingReasoning?{think:false}:{}),messages:[...request.messages,...(excerpt?[{role:'assistant',content:excerpt}]:[]),{role:'system',content:reasoningOnly?'The previous segment ended with reasoning but no usable answer or tool action. Finish now with a concise answer or the next complete, permitted tool call based on the original request and recorded evidence. Do not restart a reasoning monologue. Unfinished tool proposals were discarded and must not be replayed.': 'Continue the same unfinished response from the excerpt above. Earlier output is retained in the response log; continue after it without repeating it. All completed tools are recorded in the conversation. Do not repeat completed actions. Any provisional tool call from the length-stopped segment was discarded and never ran; emit a fresh complete call if it is still necessary. Finish the requested work or continue with the next tool. No new user authorization is implied.'}],options:{...request.options,num_predict:-1}};
       if(request._performancePolicy?.autoContext){
         const current=target?.inferencePerformance?.context||partial.context||request.options?.num_ctx||4096;
         const maximum=['max','adaptive'].includes(request._performancePolicy.contextMode)&&Number.isSafeInteger(request._performancePolicy.modelContextLimit)&&request._performancePolicy.modelContextLimit>=512&&request._performancePolicy.modelContextLimit<=16_777_216;
         const ceiling=maximum?request._performancePolicy.modelContextLimit:Math.min(request._performancePolicy.autoContextLimit||32768,request._performancePolicy.contextLimit||32768,65536);
-        next._performancePolicy={...request._performancePolicy,contextFloor:Math.min(ceiling,current)};
+        next._performancePolicy={...request._performancePolicy,contextFloor:Math.min(ceiling,adaptive?current*2:current)};
       }
       await publish('continuing','Continuing automatically after a runtime generation boundary; completed tool actions are retained.');
     }
@@ -4707,6 +4715,7 @@ async function executeChatTurn(request,signal,onPart){
   }
 }
 async function localChatTurn(request, signal, onPart, preferenceTarget=null, {ollamaOnly=false}={}) {
+  const adaptiveOutput=request._performancePolicy?.contextMode==='adaptive'&&request._performancePolicy?.autoContext===true;
   if(/^(?:lmstudio|basalt)::/.test(String(request.model)))return lmStudioTurn(prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
   const backend=ollamaOnly?null:await configuredLocalBackend(request.model);
   if(backend)return await strataChatTurn(backend,prepareLocalPerformance(request,preferenceTarget),signal,onPart,preferenceTarget);
@@ -4719,7 +4728,7 @@ async function localChatTurn(request, signal, onPart, preferenceTarget=null, {ol
     delete request.keep_alive;
   }
   request=prepareLocalPerformance(request,preferenceTarget);
-  if(!cloudModel)request.options={...request.options,num_predict:request._teamPlanning===true?(request.options?.num_predict||1536):-1};
+  if(!cloudModel&&!adaptiveOutput)request.options={...request.options,num_predict:request._teamPlanning===true?(request.options?.num_predict||1536):-1};
   delete request._teamPlanning;
   delete request._teamPlanningPolicy;
   delete request._teamPlanningFinalize;

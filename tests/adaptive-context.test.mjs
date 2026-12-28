@@ -16,9 +16,14 @@ function request(mode='adaptive',text='A short question.'){
 test('adaptive context fits small requests and grows beyond the hardware ceiling without altering evidence',()=>{
  const prepare=fixture(),small=request(),owner={};
  const result=prepare(small,owner);assert.equal(result.options.num_ctx,8192);assert.equal(result.messages,small.messages);assert.equal(owner.inferencePerformance.reservedOutputTokens,4096);
+ assert.equal(result.options.num_predict,8192-owner.inferencePerformance.estimatedInputTokens-512);
  const large=request('adaptive','Required unique evidence. '.repeat(8500));large.tools=[{function:{name:'inspect',parameters:{type:'object'}}}];
  const before=JSON.stringify(large),grown=prepare(large,owner);assert.equal(grown.options.num_ctx,131072);assert.equal(grown.messages,large.messages);assert.equal(grown.tools,large.tools);assert.equal(JSON.stringify(large),before);
  assert.equal(owner.inferencePerformance.contextLimit,262144);assert.equal(grown.options.think,true);
+});
+test('explicit shorter generation settings remain unchanged; maximum and manual allocations gain no segment limit',()=>{
+ const prepare=fixture(),r=request();r.options.num_predict=200;assert.equal(prepare(r,{}).options.num_predict,200);
+ for(const mode of ['max','manual']){const fixed=request(mode);fixed.options.num_ctx=65536;fixed.options.num_predict=-1;assert.equal(prepare(fixed,{}).options.num_predict,-1);}
 });
 test('adaptive sizing counts images and output space and does not drop evidence to force a fit',()=>{
  const prepare=fixture(),r=request();r.messages[0].images=['a'.repeat(1000000)];

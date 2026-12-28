@@ -5,6 +5,8 @@ import {createHash} from 'node:crypto';
 import vm from 'node:vm';
 import {compactLocalWorkMessages} from '../tools/local-work-progress.mjs';
 import {createLocalToolRecovery} from '../tools/local-tool-recovery.mjs';
+import {runCheckpoint} from '../tools/run-control.mjs';
+import {createGenerationProgress} from '../tools/generation-progress.mjs';
 
 // Source checkouts may use CRLF on Windows; fixture boundaries use LF.
 const source=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/\r\n/g,'\n');
@@ -12,7 +14,7 @@ function section(start,end){const from=source.indexOf(start),to=source.indexOf(e
 function fixture({speculative=false,respond,checkpointError,metadata={contextLimit:262144,metadataStatus:'known'}}={}){
   const observed={requests:[],snapshots:[],checkpoints:[],events:[],released:0,speculativeCalls:0};
   const context=vm.createContext({TextDecoder,Buffer,createHash,performanceHardwareSnapshot:null,adaptiveContextState:new WeakMap(),BUILD_MUTATIONS:new Set(['site_write','site_patch']),BUILD_COMMANDS:new Set(['site_task']),CLOUDFLARE_MUTATIONS:new Set(),parseToolArguments:value=>typeof value==='string'?JSON.parse(value):value,isOllamaCloudModel:()=>false,isAtomicDeepSeekModel:()=>false,configuredLocalBackend:async()=>null,speculative:{enabled:speculative},llamaChatTurn:async()=>{observed.speculativeCalls++;return {content:'Fixture speculative answer.'};},acquireInferenceSlot:async()=>()=>observed.released++,ollamaBase:'http://isolated-no-network',localInferenceTransport:()=>({}),capturePreferenceContext:()=>({}),markOllamaToolParseError:error=>error,modelResponseError:async()=>Error('Unexpected fixture HTTP failure'),modelStream:async(url,request)=>{observed.requests.push({url,request});return {statusCode:200,async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify({message:{content:'Fixture answer.'},done:true})+'\n');}};}});
-  Object.assign(context,{modelActivityContexts:new WeakMap(),activityBegin:()=>({}),activityEnd:()=>{},activityPhase:()=>{},recoverRepeatedTurn:async(request,signal,onPart,execute)=>execute(request),recoverToolCallTurn:async(request,signal,onPart,execute)=>execute(request)});
+  Object.assign(context,{runCheckpoint,createGenerationProgress,publishActivity:()=>{},localOllamaTarget:()=>false,modelActivityContexts:new WeakMap(),activityBegin:()=>({}),activityEnd:()=>{},activityPhase:()=>{},recoverRepeatedTurn:async(request,signal,onPart,execute)=>execute(request),recoverToolCallTurn:async(request,signal,onPart,execute)=>execute(request)});
   Object.assign(context,{ensurePerformanceModelMetadata:async()=>{observed.metadataCalls=(observed.metadataCalls||0)+1;},knownPerformanceMetadata:()=>metadata});
   if(respond)context.modelStream=async(url,request)=>{observed.requests.push({url,request});observed.snapshots.push(JSON.parse(JSON.stringify(request)));const parts=await respond(observed.requests.length,request);return {statusCode:200,async *[Symbol.asyncIterator](){for(const part of parts)yield Buffer.from(JSON.stringify(part)+'\n');}};};
   vm.runInContext(section('function selectAdaptiveContext(','function referenceIdenticalRead(')+section('function automaticContextCeiling(','function automaticPerformanceFor(')+section('function prepareLocalPerformance(','let activeInference =')+section('function requestPerformancePolicy(','// Budget belongs to')+section('async function continueLocalOutput(','async function localChatTurn(')+section('async function localChatTurn(','function accumulateStats(')+section('function accumulateStats(','const BUILD_MUTATIONS=') ,context);
@@ -24,6 +26,17 @@ function fixture({speculative=false,respond,checkpointError,metadata={contextLim
 }
 const automatic=(overrides={})=>({mode:'auto',provider:'ollama',autoContext:true,autoContextLimit:32768,contextLimit:32768,modelContextLimit:262144,contextLimitKnown:true,...overrides});
 const request=(content='A short local request.',policy=automatic())=>({model:'fixture-local',messages:[{role:'user',content}],options:{temperature:0.25},_performancePolicy:policy});
+
+test('adaptive continuation grows context with full cumulative content and preserves the original request',async()=>{
+ const chunks=['BEGIN\n'+'original code line\n'.repeat(1000)+'END\n','Second distinct portion.\n','Final answer.'];
+ const f=fixture({respond:index=>[{message:{content:chunks[index-1]},done:true,done_reason:index<3?'length':'stop',prompt_eval_count:20,eval_count:50,eval_duration:100000000}]});
+ const owner={},value=request('Preserve this exact original objective.',automatic({contextMode:'adaptive',contextPreference:'adaptive'}));value._preferenceTarget=owner;
+ const result=await f.chatTurn(value,new AbortController().signal);
+ assert.equal(result.content,chunks.join(''));assert.equal(f.observed.snapshots.length,3);
+ const contexts=f.observed.snapshots.map(r=>r.options.num_ctx);assert.deepEqual(contexts,[8192,16384,32768]);
+ assert.ok(f.observed.snapshots[2].messages.some(m=>m.role==='assistant'&&m.content===chunks[0]+chunks[1]));
+ for(const sent of f.observed.snapshots){assert.ok(sent.messages.some(m=>m.content===value.messages[0].content));assert.ok(sent.options.num_predict>0&&sent.options.num_predict<sent.options.num_ctx);}
+});
 
 test('persistently unavailable maximum stops honestly after one forced metadata refresh and retains full evidence',async()=>{
  const f=fixture({metadata:null}),owner={},value=request('Protected goal '.repeat(9000),automatic({contextMode:'max',contextPreference:'max',modelContextLimit:null,contextLimitKnown:false}));value._preferenceTarget=owner;
