@@ -1,0 +1,126 @@
+import {createHash} from 'node:crypto';
+
+const PATH_KEYS=new Set(['file','path','folder','directory']);
+const READ_ONLY_TOOLS=new Set([
+  'site_list','site_files','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status','site_archive_list',
+  'local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find',
+  'local_fs_list','local_fs_open','file_list','file_read',
+  'desktop_windows','desktop_snapshot','desktop_inspect','browser_screen','browser_recall',
+  'search_web','read_web_page','research_lookup','research_read','codex_status','noca_status','noca_schema','integration_status','knowledge_collections','knowledge_search'
+]);
+const STATE_CHANGING_TOOLS=new Set([
+  'site_create','site_write','site_patch','site_clone','site_import_source','site_install','site_task','site_dev_start','site_package',
+  'file_write','local_file_write','local_file_patch','local_file_data_import','local_file_android',
+  'python_dependencies','python_environment','python_ci_generate','python_build','python_project','git_repository',
+  'desktop_click','desktop_type','desktop_key','desktop_scroll','desktop_drag','desktop_launch','desktop_focus',
+  'browser_open','browser_connect','browser_automate','cloudflare_deploy','cloudflare_domain_attach'
+]);
+const TRANSIENT_STATUSES=new Set(['rate_limited','timeout','needs_snapshot','needs_target','waiting','busy','cancelled','stopped']);
+
+function canonicalValue(value,depth=0){
+  if(depth>128)throw new TypeError('Arguments too deep for a reliable retry signature.');
+  if(value===null||typeof value!=='object')return JSON.stringify(value)??'null';
+  if(Array.isArray(value))return '['+value.map(item=>canonicalValue(item,depth+1)).join(',')+']';
+  return '{'+Object.keys(value).sort().filter(key=>value[key]!==undefined).map(key=>{
+    const item=PATH_KEYS.has(key)&&typeof value[key]==='string'?value[key].replaceAll('\\','/').replace(/^(?:\.\/)+/,''):value[key];
+    return JSON.stringify(key)+':'+canonicalValue(item,depth+1);
+  }).join(',')+'}';
+}
+
+function callSignature(tool,args){
+  try{const normalized=typeof args==='string'?args:canonicalValue(args??{});
+    return createHash('sha256').update(String(tool||'unknown')+'\0'+normalized).digest('hex');
+  }catch{return null;}
+}
+
+function isStateMutationSuccess(tool,args,result){
+  if(!result||result.success===false||result.error||result.recoverable||result.noOp===true||result.written===false||result.patched===false)return false;
+  if(tool==='browser_automate')return Array.isArray(result.steps)&&result.steps.some(step=>step?.status==='completed');
+  if(tool==='local_file_data_import'||tool==='local_file_android')return (args?.action||'inspect')!=='inspect';
+  if(tool==='python_run')return result.exitCode===0;
+  return STATE_CHANGING_TOOLS.has(tool);
+}
+
+function isGuardableFailure(tool,result){
+  if(READ_ONLY_TOOLS.has(tool)||!result||typeof result!=='object')return false;
+  if(result.success!==false&&!result.error)return false;
+  if(result.status==='not_executed'||result.executed===false)return false;
+  if(TRANSIENT_STATUSES.has(result.status))return false;
+  if(/(?:TIMEOUT|TIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ABORT|HTTP_(?:429|5\d\d))/i.test(String(result.code||''))||/\b(?:timed?\s*out|timeout|temporarily unavailable|connection reset|rate limit)\b/i.test(String(result.error||result.message||'')))return false;
+  return true;
+}
+
+/**
+ * Prevents identical failed non-read tool calls from re-executing when nothing
+ * no state change has been observed. Original failures remain intact.
+ */
+export function createFailedCallGuard(){
+  let epoch=0;
+  const failures=new Map();
+  const observedVersions=new Map();
+
+  return {
+    epoch:()=>epoch,
+    reset(){
+      epoch++;
+      failures.clear();
+    },
+    check(tool,args){
+      if(READ_ONLY_TOOLS.has(tool))return null;
+      const key=callSignature(tool,args);
+      if(!key)return null;
+      const prior=failures.get(key);
+      if(!prior||prior.epoch!==epoch)return null;
+      prior.blockedCount++;
+      return {
+        success:false,
+        status:'not_executed',
+        executed:false,
+        recoverable:true,
+        code:'REPEATED_FAILED_CALL',
+        blockedRetries:prior.blockedCount,
+        originalFailure:{
+          tool:prior.tool,
+          code:prior.code,
+          status:prior.status,
+          error:prior.error,
+          at:prior.at
+        },
+        message:`Skipped identical retry of failed ${tool}: no state change has been observed since it failed (${prior.error}).`,
+        guidance:'Inspect the recorded error and current files/state, fix the root cause or change arguments/tool before retrying. Do not repeat identical failed calls.'
+      };
+    },
+    observe(tool,args,result){
+      if(READ_ONLY_TOOLS.has(tool)&&result?.success===true){
+        const version=result.fullFileSha256||result.sha256||result.fileVersion;
+        const key=callSignature(tool,args);
+        if(key&&typeof version==='string'){
+          const previous=observedVersions.get(key);observedVersions.set(key,version);
+          if(previous!==undefined&&previous!==version){epoch++;failures.clear();return {mutated:true,epoch};}
+        }
+      }
+      if(isStateMutationSuccess(tool,args,result)){
+        epoch++;
+        failures.clear();
+        return {mutated:true,epoch};
+      }
+      if(isGuardableFailure(tool,result)){
+        const key=callSignature(tool,args);
+        if(!key)return {recorded:false,epoch};
+        if(!failures.has(key)){
+          failures.set(key,{
+            tool,
+            epoch,
+            code:result.code||null,
+            status:result.status||'failed',
+            error:String(result.error||result.message||result.detail||'Tool call failed.').slice(0,500),
+            at:new Date().toISOString(),
+            blockedCount:0
+          });
+        }
+        return {recorded:true,epoch};
+      }
+      return {recorded:false,epoch};
+    }
+  };
+}

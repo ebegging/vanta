@@ -96,6 +96,16 @@ test('feedback serializes exact server context and arbitrary note characters as 
   assert.ok(bytes.endsWith('\n'));assert.equal(bytes.trim().split('\n').length,1,'Note newlines must be escaped inside one JSONL record.');
 });
 
+test('dashboard omits hidden contexts while restarted feedback restores exact tool definitions',async t=>{
+  const f=await fixture(t),target=await f.chat('Inspect fixture metadata.',{agent:true,systemInstructions:'Use a single agent.'});
+  assert.equal(target.message.preferenceContext,undefined);
+  const sent=f.captured.at(-1);assert.ok(sent.tools.length>0);
+  const stored=JSON.parse(await readFile(path.join(f.dir,'data/sessions.json'),'utf8')).sessions.find(item=>item.id===target.sessionId).messages.at(-1);
+  assert.equal(stored.preferenceContext.request.tools.kind,'tool_schema_reference');
+  await f.restart();assert.equal((await f.feedback(target,'up')).status,201);
+  assert.deepEqual((await f.rows())[0].context.request.tools,sent.tools);
+});
+
 test('cloud feedback captures the actual Responses payload and model without transport credentials',async t=>{
   const f=await fixture(t,{cloud:true});
   const enabled=await f.api('/api/cloud','POST',{enabled:true});assert.equal(enabled.status,200,enabled.text);

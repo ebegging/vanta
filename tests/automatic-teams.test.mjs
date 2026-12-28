@@ -64,7 +64,8 @@ async function fixture(t, { blockOrchestrator = false, failDirectProject = null,
     const user = payload.messages.find(message => message.role === 'user')?.content || '';
     const latestUser = payload.messages.filter(message => message.role === 'user').at(-1)?.content || '';
     const project = user.match(/^PROJECT:\s*([a-z0-9-]+)\s*$/m)?.[1];
-    calls.push({ role, project, payload });
+    const recordedCall={role,project,payload,transportClosed:false};calls.push(recordedCall);
+    res.once('close',()=>{recordedCall.transportClosed=true;});
     res.setHeader('content-type', 'application/x-ndjson');
     if (blockOrchestrator && !blocked && role === 'Orchestrator') {
       blocked = true;
@@ -325,7 +326,7 @@ test('Python architecture analysis completes all roles and retry without a proje
   assert.deepEqual(await readdir(path.join(f.root, 'projects')).catch(error => { if (error.code === 'ENOENT') return []; throw error; }), before);
 });
 
-test('repeated actual tool failures escalate a small project edit to the six-role team in the same chat turn', async t => {
+test('an unchanged failed proposal escalates to the six-role team without re-executing the failure', async t => {
   const f = await fixture(t, { failDirectProject: 'retry-site' }), id = await f.create();
   await mkdir(path.join(f.root, 'projects', 'retry-site'), { recursive: true });
   await writeFile(path.join(f.root, 'projects', 'retry-site', 'index.html'), '<!doctype html><title>Before retry</title><h1>Retry fixture</h1>');
@@ -334,7 +335,9 @@ test('repeated actual tool failures escalate a small project edit to the six-rol
   assert.match(result.saved.team.reason, /error|fail|recover/i);
   assert.equal(result.saved.team.project, 'retry-site');
   assert.equal(result.saved.team.status, 'completed');
-  assert.equal(f.calls.filter(call => call.role === 'Direct').length, 2, 'Escalate after the second real failed tool round');
+  assert.equal(f.calls.filter(call => call.role === 'Direct').length, 2, 'Escalate after the model repeats its failed proposal');
+  const skipped=result.saved.actions.filter(action=>action.code==='REPEATED_FAILED_CALL');
+  assert.equal(skipped.length,1);assert.equal(skipped[0].executed,false);assert.equal(skipped[0].success,false);
   assert.deepEqual(f.calls.map(call => call.role).filter((role, index, array) => role !== 'Direct' && role !== array[index - 1]), ROLE_NAMES);
   assert.match(await readFile(path.join(f.root, 'projects', 'retry-site', 'index.html'), 'utf8'), /<title>Updated title<\/title>/);
   assert.equal((await f.api('/api/teams')).data.tasks.length, 1);
@@ -615,19 +618,20 @@ test('ambiguous inspection and quoted example paths cannot choose a missing repa
   assert.equal((await f.api('/api/teams')).data.tasks.length, 0);
 });
 
-test('pause during direct model work preserves its proposed edit until resume, without replay',async t=>{
+test('pause interrupts direct inference, then resumes its edit without replay',async t=>{
  const f=await fixture(t,{holdRole:'Direct'}),id=await f.create();
  await mkdir(path.join(f.root,'projects','small-edit'),{recursive:true});
  const file=path.join(f.root,'projects','small-edit','index.html');await writeFile(file,'<!doctype html><title>Before</title>');
  const pending=f.message(id,'Change the title in index.html in project small-edit to After.');
  await until(()=>f.modelHeld(),'Direct model did not start');
- assert.equal((await f.api('/api/sessions/'+id+'/pause','POST',{})).data.control.state,'pause_requested');
+ assert.ok(['pause_requested','paused'].includes((await f.api('/api/sessions/'+id+'/pause','POST',{})).data.control.state));
+ await until(()=>f.calls[0].transportClosed,'Pause did not close the held model request');
  f.releaseModel();await until(async()=>(await f.api('/api/sessions/'+id)).data.control?.state==='paused','Direct run did not reach checkpoint');
  await wait(150);assert.match(await readFile(file,'utf8'),/<title>Before<\/title>/);assert.equal(f.calls.length,1);
  assert.equal((await f.api('/api/sessions/'+id+'/resume','POST',{})).data.control.state,'running');
  const result=await pending;assert.match(await readFile(file,'utf8'),/<title>After<\/title>/);
  assert.equal(result.saved.actions.filter(a=>a.tool==='site_patch'&&a.success).length,1);
- assert.equal(f.calls.length,2);assert.ok(result.events.some(e=>e.type==='run_control'&&e.control.state==='paused'));
+ assert.equal(f.calls.length,3,'Interrupted request, resumed tool proposal, then final answer');assert.ok(result.events.some(e=>e.type==='run_control'&&e.control.state==='paused'));
  assert.equal((await f.api('/api/sessions/'+id+'/pause','POST',{})).status,409);
 });
 test('chat and team share pause state; resuming continues all six roles and cancel wakes a paused run',async t=>{
@@ -636,13 +640,14 @@ test('chat and team share pause state; resuming continues all six roles and canc
   const pending=f.message(id,'Analyze a Python desktop architecture with six roles. Do not create or edit files.');
   await until(()=>f.modelHeld(),'Team model did not start');
   const task=(await f.api('/api/teams')).data.tasks[0];
-  assert.equal((await f.api('/api/sessions/'+id+'/pause','POST',{})).data.control.state,'pause_requested');
+  assert.ok(['pause_requested','paused'].includes((await f.api('/api/sessions/'+id+'/pause','POST',{})).data.control.state));
+  await until(()=>f.calls[0].transportClosed,'Team Pause did not close the held model request');
   f.releaseModel();await until(async()=>(await f.api('/api/teams/'+task.id)).data.task.control?.state==='paused','Team did not pause');
   await wait(150);assert.equal(f.calls.length,1);assert.equal((await f.api('/api/sessions/'+id)).data.control.state,'paused');
   if(cancel)await f.api('/api/teams/'+task.id+'/cancel','POST',{});else await f.api('/api/teams/'+task.id+'/resume','POST',{});
   const result=await pending;
   assert.equal(result.saved.team.status,cancel?'cancelled':'completed',result.response.text);
-  if(cancel)assert.equal(f.calls.length,1);else assert.deepEqual([...new Set(f.calls.map(c=>c.role))],ROLE_NAMES);
+  if(cancel)assert.equal(f.calls.length,1);else {assert.deepEqual([...new Set(f.calls.map(c=>c.role))],ROLE_NAMES);assert.equal(f.calls.length,ROLE_NAMES.length+1,'Only the interrupted role gets one continuation request');}
  }
 });
 test('Cancel response ends a paused direct run without applying its retained tool proposal',async t=>{
@@ -666,7 +671,7 @@ test('an edit completed before Pause is retained and never repeated on Resume',a
  await f.api('/api/sessions/'+id+'/pause','POST',{});f.releaseModel();
  await until(async()=>(await f.api('/api/sessions/'+id)).data.control?.state==='paused','Run did not pause after its completed edit');
  await f.api('/api/sessions/'+id+'/resume','POST',{});const result=await pending;
- assert.equal(result.saved.responseState,'completed');assert.equal(result.saved.actions.filter(a=>a.tool==='site_patch').length,1);assert.equal(f.calls.length,2);
+ assert.equal(result.saved.responseState,'completed');assert.equal(result.saved.actions.filter(a=>a.tool==='site_patch').length,1);assert.equal(f.calls.length,3,'The interrupted post-edit response is continued once');assert.equal(f.calls[1].transportClosed,true);assert.ok(f.calls[2].payload.messages.some(message=>message.role==='tool'),'Completed edit receipt reaches the continuation');
 });
 test('paused queued team stays queued after its project becomes free until explicit resume',async t=>{
  const f=await fixture(t,{holdRole:'Orchestrator'});

@@ -1,0 +1,11 @@
+# Inference and dashboard efficiency
+
+Adaptive context sizes local requests to their measured payload estimate and the known model window. A genuine runtime context-overflow response can increase the adaptive tier once, retaining the messages. Explicit context choices remain respected. If recovery cannot fit required evidence, Vanta saves the request and reports the unresolved limitation; it does not claim completion. Larger context consumes more memory and is not automatically faster.
+
+An identical failed non-read tool proposal is not executed again until changed arguments or observed state changes justify it. The timeline retains the original failure and records skipped proposals as unsuccessful and not executed. If the model repeats that proposal after recovery guidance, Vanta saves a checkpoint and explains that progress stopped. Transient transport failures and fresh browser observation requests are not classified as unchanged permanent failures. This prevents a retry loop; it cannot guarantee that every generated action is correct.
+
+Dashboard responses omit hidden inference-context snapshots, while feedback still resolves its exact context on the server. Repeated tool definitions are stored once by content hash under local `data/preference-tool-schemas/`. Feedback restores and verifies these definitions, including after restart. If the schema cannot be saved, the original context keeps the full definitions. If a saved reference is missing or damaged, feedback reports that problem rather than recording an incomplete payload as exact. Keep this directory with the rest of `data/` in local backups; it is never published.
+
+Chat mirrors of agent tasks avoid rebuilding unchanged snapshots on every polling tick. Control-state changes and the final task state are still synchronized. Pause interrupts model transport and freezes active-generation counters; see [Pause and resume](PAUSE-AND-RESUME.md).
+
+Tests cover real HTTP overflow responses, failed-proposal recovery, exact feedback restoration, dashboard projections, and Pause/Resume through local HTTP model fixtures. Historical tokens-per-second comparisons across different contexts are not a controlled benchmark or a guaranteed speedup. Publishing this source does not update an existing executable; install a verified rebuilt executable to use the changes.

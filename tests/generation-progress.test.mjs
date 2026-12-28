@@ -23,3 +23,13 @@ test('heartbeats do not reset output age, quiet does not claim a frozen model, a
 test('a failed telemetry observer cannot fail inference',()=>{
  const progress=createGenerationProgress({publish:()=>{throw Error('observer failure');}});assert.doesNotThrow(()=>{progress.observe({message:{content:'ok'}});progress.finish('failed');});assert.equal(progress.snapshot().status,'failed');
 });
+
+test('paused inference freezes receipts and active time while wall time remains explicit',()=>{
+ let time=1000;const progress=createGenerationProgress({now:()=>time,intervalMs:1000000});
+ try{
+   time+=100;progress.observe({message:{content:'abc'}});progress.pause();const paused=progress.snapshot();
+   time+=5000;progress.observe({message:{content:'late chunk'}});const later=progress.snapshot();
+   assert.equal(later.status,'paused');assert.equal(later.answerCharacters,3);assert.equal(later.elapsedMs,paused.elapsedMs);assert.equal(later.idleMs,paused.idleMs);assert.equal(later.wallElapsedMs,5100);
+   progress.resume();time+=100;progress.observe({message:{content:'d'}});assert.equal(progress.snapshot().elapsedMs,200);assert.equal(progress.snapshot().pausedMs,5000);assert.equal(progress.snapshot().answerCharacters,4);
+ }finally{progress.finish();}
+});

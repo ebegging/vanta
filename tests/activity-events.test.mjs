@@ -71,6 +71,73 @@ async function fixture(t,{plan,prepare}={}){
 
 const snapshots=events=>events.filter(event=>event.type==='activity').map(event=>event.activity);
 
+test('real HTTP context overflow grows the adaptive request and retains the complete prompt',async t=>{
+ const f=await fixture(t,{plan:async({res,index})=>{
+  if(index===1){res.statusCode=400;return res.end(JSON.stringify({error:'request (17500 tokens) exceeds the available context size (16384 tokens)'}));}
+  finish(res,{content:'Overflow recovered.'});
+ }}),id=await f.session(),stream=await f.start(id,{agent:false,performance:{profile:'auto',contextPreference:'adaptive'}}),final=await stream.complete;
+ assert.equal(final.complete,true);assert.equal(final.message.content,'Overflow recovered.');assert.equal(f.submissions.length,2);
+ assert.equal(f.submissions[1].options.num_ctx,32768);assert.deepEqual(f.submissions[1].messages,f.submissions[0].messages);
+});
+
+for(const team of [false,true])test((team?'team':'chat')+' stops repeated failed proposals without executing them or declaring success',async t=>{
+ const f=await fixture(t,{plan:async({res,role,index})=>{
+  if(team&&role!=='researcher')return finish(res,{content:'Fixture analysis handoff.'});
+  assert.ok(index<12,'Repeated failure must not loop indefinitely');
+  finish(res,{content:'',calls:[tool('site_patch',{project:'projects/activity-fixture',file:'projects/activity-fixture/index.html',search:'MISSING EXACT TEXT',replacement:'MUST NOT APPEAR'})]});
+ }}),id=await f.session(),stream=await f.start(id,team?{content:'Use six agents to inspect and improve project activity-fixture.',systemInstructions:'Use six agents.'}:{}),final=await stream.complete;
+ if(!team)assert.equal(final.complete,false); // Team report transport can finish even when its task fails.
+ const actions=final.message.actions.filter(action=>action.tool==='site_patch');
+ assert.equal(actions.filter(action=>action.executed===false).length,2);
+ assert.equal(actions.filter(action=>action.executed!==false).length,1);
+ assert.ok(actions.every(action=>action.success===false));
+ assert.equal(await readFile(path.join(f.home,'projects/activity-fixture/index.html'),'utf8'),'<h1>Existing activity fixture</h1>\n');
+ const saved=await f.api('/api/sessions/'+id);assert.ok(!saved.data.session.messages.at(-1).preferenceContext);
+ if(team){const task=(await f.api('/api/teams/'+final.message.team.id)).data.task;assert.ok(task.steps.every(step=>!step.preferenceContext));assert.equal(task.status,'failed');assert.equal(task.errorCode,'MODEL_TOOL_RETRY_STALLED');assert.match(final.message.content,/failed/i);}
+});
+
+test('pause closes the active model transport and resume continues retained output',async t=>{
+ let closed=false,emitted=0;
+ const f=await fixture(t,{plan:async({res,index,body})=>{
+   if(index>1){assert.ok(body.messages.some(m=>m.role==='assistant'&&m.content==='Retained prefix.'));return finish(res,{content:' Continued answer.'});}
+   frame(res,{message:{content:'Retained prefix.'},done:false});
+   const timer=setInterval(()=>{emitted++;frame(res,{message:{thinking:'fixture'},done:false});},20);
+   await new Promise(resolve=>res.once('close',()=>{clearInterval(timer);closed=true;resolve();}));
+ }}),id=await f.session(),stream=await f.start(id,{agent:false});
+ await until(()=>emitted>1,'Model never started streaming');
+ assert.equal((await f.api('/api/sessions/'+id+'/pause',{})).status,200);
+ await until(()=>closed&&snapshots(stream.events).some(a=>a.generation?.status==='paused'),'Pause did not close inference transport');
+ const count=emitted,paused=snapshots(stream.events).at(-1).generation;await pause(1200);
+ const latest=snapshots(stream.events).at(-1).generation;assert.equal(emitted,count);assert.equal(f.submissions.length,1);assert.equal(latest.answerCharacters,paused.answerCharacters);assert.equal(latest.reasoningCharacters,paused.reasoningCharacters);assert.equal(latest.elapsedMs,paused.elapsedMs);
+ assert.equal((await f.api('/api/sessions/'+id+'/resume',{})).status,200);const final=await stream.complete;
+ assert.equal(final.complete,true);assert.equal(final.message.content,'Retained prefix. Continued answer.');assert.equal(f.submissions.length,2);assert.ok(final.message.activity.generation.pausedMs>=1000);
+});
+
+test('cancel after inference pause retains output and never resumes the provider',async t=>{
+ let closed=false;
+ const f=await fixture(t,{plan:async({res})=>{frame(res,{message:{content:'Retained cancelled prefix.'},done:false});await new Promise(resolve=>res.once('close',()=>{closed=true;resolve();}));}}),id=await f.session(),stream=await f.start(id,{agent:false});
+ await until(()=>snapshots(stream.events).some(a=>a.generation?.answerCharacters>0),'No output before pause');
+ await f.api('/api/sessions/'+id+'/pause',{});await until(()=>closed&&snapshots(stream.events).some(a=>a.generation?.status==='paused'),'Model did not pause');
+ await f.api('/api/sessions/'+id+'/cancel',{});const final=await stream.complete;
+ assert.equal(final.message.runOutcome.status,'cancelled');assert.match(final.message.content,/Retained cancelled prefix/);assert.equal(f.submissions.length,1);
+});
+
+test('six-role team pause interrupts its current role and resumes the same task',async t=>{
+ let researchCalls=0,closed=false;
+ const f=await fixture(t,{plan:async({res,role,body})=>{
+   if(role==='researcher'&&++researchCalls===1){frame(res,{message:{content:'Research prefix.'},done:false});await new Promise(resolve=>res.once('close',()=>{closed=true;resolve();}));return;}
+   if(role==='researcher'){assert.ok(body.messages.some(m=>m.role==='assistant'&&m.content==='Research prefix.'));return finish(res,{content:' Continued research.'});}
+   finish(res,{content:'The fixture analysis is complete. No code was executed.'});
+ }}),id=await f.session(),stream=await f.start(id,{content:'Use six agents for analysis-only discussion of this isolated specification.',systemInstructions:'Use six agents for analysis only.'});
+ await until(()=>stream.events.some(e=>e.type==='team'&&e.team.currentRole==='researcher'),'Researcher did not start');
+ const taskId=stream.events.findLast(e=>e.type==='team').team.id;await f.api('/api/teams/'+taskId+'/pause',{});
+ await until(async()=>closed&&(await f.api('/api/teams/'+taskId)).data.task.control.state==='paused','Team did not reach a paused model checkpoint');
+ const count=f.submissions.length;await pause(200);assert.equal(f.submissions.length,count);
+ await f.api('/api/teams/'+taskId+'/resume',{});const final=await stream.complete;
+ assert.equal(final.message.team.id,taskId);const task=(await f.api('/api/teams/'+taskId)).data.task;
+ assert.equal(task.status,'completed');assert.equal(task.steps.find(s=>s.id==='researcher').output,'Research prefix. Continued research.');assert.equal(researchCalls,2);
+});
+
 test('live generation counters arrive before completion, remain private, and finish with the saved response',async t=>{
  const reasoningMarker='PRIVATE_REASONING_SENTINEL';
  const f=await fixture(t,{plan:async({res,delay})=>{

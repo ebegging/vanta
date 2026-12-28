@@ -2,7 +2,9 @@ import {analysisRoleFocus,analysisHandoff,analysisResult} from './tools/analysis
 import {explainRun,outcomeText} from './tools/run-outcome.mjs';
 import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tools/resource-feasibility.mjs';
 import {createGenerationProgress} from './tools/generation-progress.mjs';
-import {createRunControl,bindRunControl,runControlFor,runCheckpoint} from './tools/run-control.mjs';
+import {createFailedCallGuard} from './tools/failed-call-guard.mjs';
+import {createPreferenceSchemaStore} from './tools/preference-tool-schemas.mjs';
+import {createRunControl,bindRunControl,runControlFor,runCheckpoint,runPausableModel} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
 import {acceptanceCriteria,executionReceipt,auditProjectEvidence,evidenceSummary,roleEvidenceSummary} from './tools/project-completion-audit.mjs';
 import {addRequirements} from './tools/task-requirements.mjs';
@@ -34,6 +36,7 @@ const sourceRoot = process.env.VANTA_SOURCE_ROOT ? path.resolve(process.env.VANT
 const nodeBinary = process.env.VANTA_NODE_BINARY || 'node';
 const publicDir = process.env.VANTA_PUBLIC_ROOT ? path.resolve(process.env.VANTA_PUBLIC_ROOT) : path.join(root, 'public');
 const dataDir = path.join(root, 'data');
+const preferenceSchemas=createPreferenceSchemaStore(path.join(dataDir,'preference-tool-schemas'));
 const changeReports = createChangeReports({directory:path.join(dataDir,'change-reports')});
 const changeReportRoots = new WeakMap();
 async function beginChangeReport(owner,roots){
@@ -591,14 +594,14 @@ function preferenceImageReferences(payload){
   });return {text,referenced};
 }
 function capturePreferenceContext(request,{provider='ollama',protocol='ollama-chat'}={}){
-  const payload={};for(const [field,value] of Object.entries(request))if(!field.startsWith('_')&&value!==undefined)payload[field]=value;
+  const payload={};for(const [field,value] of Object.entries(request))if(!field.startsWith('_')&&value!==undefined)payload[field]=field==='tools'?preferenceSchemas.capture(value):value;
   const stored=preferenceImageReferences(payload),text=stored.text;let fidelity=stored.referenced?'images_referenced':'captured',result;
   if(Buffer.byteLength(text)<=2_000_000)result=JSON.parse(text);
   else{
     fidelity='limited';
     result={model:request.model,messages:(request.messages||[]).slice(-100).map(message=>({role:message.role,content:String(message.content||'').slice(0,4000),...(message.tool_name?{tool_name:message.tool_name}:{})})),options:request.options,omitted:'Images, oversized content and older messages omitted from this context snapshot.'};
   }
-  return {fidelity,provider,protocol,request:result,capturedAt:new Date().toISOString()};
+  return {fidelity,provider,protocol,request:result,...(result.tools?.kind==='tool_schema_reference'?{toolSchemaStorage:'content_addressed'}:{}),capturedAt:new Date().toISOString()};
 }
 function captureCloudPreferenceContext(body){
   const stored=preferenceImageReferences(body),text=stored.text,capturedAt=new Date().toISOString();
@@ -651,6 +654,7 @@ async function submitFeedback(body){
       return {feedback:preferenceSummary(before.found),duplicate:true,stats:before.stats};
     }
     const selected=resolveFeedbackSource(body);
+    selected.context=await preferenceSchemas.hydrate(selected.context);
     let chosen='',rejected='';
     if(body.rating==='up')chosen=selected.original;
     else if(body.rating==='down')rejected=selected.original;
@@ -4232,6 +4236,21 @@ async function recoverRepeatedTurn(request,signal,onPart,execute,{ollamaSampling
 const toolCallRecoveryStates=new WeakMap();
 function markOllamaToolParseError(error,request){
   if(!isOllamaCloudModel(request.model)&&/\bXML syntax error\b|\b(?:qwen(?:3(?:\.5)?|35)?\s+)?tool[- ]call(?:\s+(?:XML|JSON))?\s+(?:parsing|parse)\s+(?:failed|error)\b/i.test(String(error.message||'')))error.code='MODEL_TOOL_CALL_PARSE';
+  return markLocalContextOverflowError(error,request);
+}
+function markLocalContextOverflowError(error,request){
+  if(!error||error.code&&!['MODEL_HTTP_400','MODEL_HTTP_413'].includes(error.code)||isOllamaCloudModel(request?.model))return error;
+  const message=String(error.message||'');
+  const sized=message.match(/request\s*\((\d+)\s+tokens\)\s+exceeds\s+(?:the\s+)?available\s+context\s+size\s*\((\d+)\s+tokens\)/i);
+  if(!sized&&!/\b(?:exceeds\s+(?:the\s+)?(?:available\s+)?context\s+(?:size|length|window)|prompt\s+(?:is\s+)?too\s+long|context\s+length\s+exceeded)\b/i.test(message))return error;
+  const positive=value=>Number.isSafeInteger(Number(value))&&Number(value)>0?Number(value):null;
+  const actualInputTokens=sized?positive(sized[1]):null;
+  const actualContextSize=sized?positive(sized[2]):positive(request?.options?.num_ctx);
+  if(sized&&(!actualInputTokens||!actualContextSize||actualInputTokens<=actualContextSize))return error;
+  const policy=request?._performancePolicy||{};
+  const contextLimit=actualContextSize||policy.contextLimit||policy.modelContextLimit||policy.autoContextLimit||32768;
+  const reservedOutputTokens=Math.min(request?._teamPlanning===true?(request.options?.num_predict>0?request.options.num_predict:1536):(policy.contextMode==='adaptive'?Math.max(4096,Number.isSafeInteger(policy.outputReserveTokens)?policy.outputReserveTokens:0):request?.tools?.length?4096:1024),Math.floor(contextLimit/(request?._teamPlanning===true||policy.contextMode==='adaptive'?2:4)));
+  Object.assign(error,{transportCode:error.code||null,code:'MODEL_CONTEXT_BUDGET',status:'needs_compaction',recoverable:true,runtimeContextOverflow:true,actualInputTokens,actualContextSize,estimatedInputTokens:actualInputTokens||contextLimit,contextLimit,inputBudgetTokens:Math.max(512,contextLimit-reservedOutputTokens),reservedOutputTokens});
   return error;
 }
 async function recoverToolCallTurn(request,signal,onPart,execute){
@@ -4572,7 +4591,10 @@ async function recoverLocalContext(request,error,signal,onPart){
   const prefixMessage=partialContent?{role:'assistant',content:partialContent}:null;
   const images=(request.messages||[]).reduce((sum,message)=>sum+(Array.isArray(message.images)?message.images.length:0),0);
   const metadataChars=JSON.stringify(request.tools||[]).length+JSON.stringify(request.format||'').length;
-  const maxChars=Math.max(0,Math.floor((Number(error.inputBudgetTokens)-images*2048)*3)-metadataChars-instruction.length-(prefixMessage?JSON.stringify(prefixMessage).length:0)-512);
+  const observedMessageChars=(request.messages||[]).reduce((sum,message)=>sum+JSON.stringify({...message,images:undefined}).length,0);
+  const observedTokens=Number(error.actualInputTokens)>0?Math.max(1,Number(error.actualInputTokens)-images*2048):0;
+  const charsPerToken=observedTokens>0?Math.min(3,Math.max(1.2,((observedMessageChars+metadataChars)/observedTokens)*0.94)):3;
+  const maxChars=Math.max(0,Math.floor((Number(error.inputBudgetTokens)-images*2048)*charsPerToken)-metadataChars-instruction.length-(prefixMessage?JSON.stringify(prefixMessage).length:0)-512);
   const support=await localWorkSupport();
   let compacted=support.compactLocalWorkMessages(request.messages,{maxChars,archiveReference:checkpoint.checkpointPath});
   if(!compacted.resolved&&['unique_evidence_exceeds_budget','protected_context_exceeds_budget'].includes(compacted.reason))compacted=support.compactLocalWorkMessages(request.messages,{maxChars,archiveReference:checkpoint.checkpointPath,retainLatestReads:0});
@@ -4642,22 +4664,39 @@ async function activeChatTurn(request,signal,onPart){
       return onPart?.(part);
     };
     await refreshMaximumContext(request,signal);
+    const executeModel=()=>runPausableModel({request,signal,onPart:receive,execute:executeChatTurn,
+      onPause:()=>{progress.pause();if(event){event.status='paused';event.summary='Model request interrupted for Pause. Received output and completed work are retained.';}publishActivity(context);},
+      onResume:()=>{progress.resume();if(event){event.status='started';event.summary='Resuming generation from retained output and tool receipts.';}publishActivity(context);}});
     let result;
-    try{result=await executeChatTurn(request,signal,receive);}
+    try{result=await executeModel();}
     catch(error){
       if(error.code==='MODEL_IDLE_TIMEOUT'&&!signal?.aborted&&request._cloudRouting?.provider!=='openai'&&!isOllamaCloudModel(request.model)){
         if(!await recoverSilentLocalTurn(request,error,signal,receive))throw error;
-        try{result=await executeChatTurn(request,signal,receive);}
+        try{result=await executeModel();}
         catch(retryError){const progress=request._preferenceTarget?.workProgress||error.workProgress;Object.assign(progress,{status:signal?.aborted?'stopped':'blocked',message:'The single smaller-prompt recovery did not finish: '+retryError.message});retryError.workProgress=progress;throw retryError;}
         if(request._preferenceTarget?.workProgress)Object.assign(request._preferenceTarget.workProgress,{status:'resumed',message:'The model responded after a single smaller-prompt recovery. Task completion still requires its recorded checks.'});
         activityEnd(context,event);return result;
       }
       if(error.code!=='MODEL_CONTEXT_BUDGET'||signal?.aborted)throw error;
+      // A runtime context-overflow at a lower adaptive tier can grow cleanly
+      // without discarding any messages when the model window has headroom.
+      const overflowPolicy=request._performancePolicy;
+      const hasPartialOutput=Boolean(error.partialTurn?.content||error.partialTurn?.thinking||error.partialTurn?.toolCalls?.length);
+      if(error.runtimeContextOverflow===true&&!hasPartialOutput&&overflowPolicy?.contextMode==='adaptive'&&overflowPolicy?.autoContext===true&&Number.isSafeInteger(overflowPolicy.modelContextLimit)){
+        const currentSize=error.actualContextSize||error.contextLimit||0;
+        const needed=(error.actualInputTokens||currentSize)+(error.reservedOutputTokens||4096);
+        if(currentSize<overflowPolicy.modelContextLimit&&needed<=overflowPolicy.modelContextLimit){
+          overflowPolicy.contextFloor=Math.min(overflowPolicy.modelContextLimit,Math.max(overflowPolicy.contextFloor||0,needed));
+          if(event)event.summary='Runtime prompt exceeded the current adaptive tier; growing context without dropping evidence.';
+          try{result=await executeModel();activityEnd(context,event);return result;}
+          catch(grownError){if(grownError.code!=='MODEL_CONTEXT_BUDGET'||signal?.aborted)throw grownError;error=grownError;}
+        }
+      }
       // A missed metadata lookup is recoverable without archiving any context.
       // Retry only before any partial output, so generated text is never replayed.
-      if(!error.partialTurn&&!request._performancePolicy?.modelContextLimit&&await refreshMaximumContext(request,signal,{force:true})){
+      if(!(error.partialTurn?.content||error.partialTurn?.thinking||error.partialTurn?.toolCalls?.length)&&!request._performancePolicy?.modelContextLimit&&await refreshMaximumContext(request,signal,{force:true})){
         if(event)event.summary='Recovered the model-reported maximum context; retrying with the full request.';
-        try{result=await executeChatTurn(request,signal,receive);activityEnd(context,event);return result;}
+        try{result=await executeModel();activityEnd(context,event);return result;}
         catch(refreshedError){if(refreshedError.code!=='MODEL_CONTEXT_BUDGET'||signal?.aborted)throw refreshedError;error=refreshedError;}
       }
       const retainPartial=(later={})=>{
@@ -4670,7 +4709,7 @@ async function activeChatTurn(request,signal,onPart){
       try{restoreMessages=await recoverLocalContext(request,error,signal,receive);}
       catch(recoveryError){if(error.partialTurn&&!recoveryError.partialTurn)recoveryError.partialTurn=retainPartial();throw recoveryError;}
       if(event){event.summary='Compacted archived request; retrying once within the selected context budget.';event.status='started';}
-      try{result=await executeChatTurn(request,signal,receive);}
+      try{result=await executeModel();}
       catch(retryError){if(error.partialTurn)retryError.partialTurn=retainPartial(retryError.partialTurn);if(request._preferenceTarget?.workProgress){Object.assign(request._preferenceTarget.workProgress,{status:signal?.aborted?'stopped':'blocked',message:'The context recovery attempt did not finish: '+String(retryError.message)});retryError.workProgress=request._preferenceTarget.workProgress;}throw retryError;}
       finally{restoreMessages?.();}
       if(request._preferenceTarget?.workProgress)Object.assign(request._preferenceTarget.workProgress,{status:'resumed',message:'The model returned a response after context recovery. Overall task completion still requires its recorded implementation and checks.'});
@@ -5727,6 +5766,7 @@ async function generate(req, res, session, regenerate) {
     } else {
       const roundLimit = Infinity;
       let totalToolCalls = 0;
+      const failedCallGuard=createFailedCallGuard();
       const originalRecovery=selectedOriginals?await createOriginalRecoveryState():null;
       const workTracker=originalRecovery?.tracker||(agentEnabled?(await localWorkSupport()).createLocalWorkProgress():null);
       const verifiedToolProjects=new Set(projectContext.projects);
@@ -5828,6 +5868,19 @@ async function generate(req, res, session, regenerate) {
           let tool;
           let commandAttempted=false;
           if(!parallelReads.has(call)&&await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:localIds,tools:request.tools,request,owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})})){workDecision=null;break;}
+          const guardArgs=structuredClone(args);
+          const blockedRetry=!parallelReads.has(call)?failedCallGuard.check(name,guardArgs):null;
+          if(blockedRetry){
+            const blockedEvent=activityBegin(activityContext,{tool:name,label:'Skipped identical retry: '+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
+            activityEnd(activityContext,blockedEvent,{status:'failed',error:blockedRetry.message});
+            request.messages.push(modelToolMessage(name,blockedRetry,call,false));
+            assistant.actions.push({tool:name,...blockedRetry});
+            streamEvent(res,{type:'agent_actions',actions:assistant.actions});
+            streamEvent(res,{type:'web_status',text:blockedRetry.message});
+            routing.consecutiveToolErrors++;
+            if(blockedRetry.blockedRetries>=2){const checkpoint=await saveModelCheckpoint(request,'MODEL_TOOL_RETRY_STALLED',controller.signal);throw Object.assign(Error(blockedRetry.message+' The model repeated the unchanged failed proposal after recovery guidance. Completed work is saved; the task remains incomplete.'),{code:'MODEL_TOOL_RETRY_STALLED',...checkpoint});}
+            continue;
+          }
           await parallelReads.start(call);
           const activityEvent=parallelReads.event(call)||activityBegin(activityContext,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
           try {
@@ -5933,6 +5986,7 @@ async function generate(req, res, session, regenerate) {
             tool.value=await recoverOriginalTool(originalRecovery,{name,args,value:tool.value,ids:localIds,tools:request.tools,signal:controller.signal,context:activityContext,record:async action=>{assistant.actions.push(action);streamEvent(res,{type:'agent_actions',actions:assistant.actions});}});
             if(tool.value.automaticRecovery&&originalAction?.tool===name){originalAction.automaticRecovery=tool.value.automaticRecovery;streamEvent(res,{type:'agent_actions',actions:assistant.actions});}
           }
+          failedCallGuard.observe(name,guardArgs,tool?.value);
           const toolMessage=modelToolMessage(tool.name,tool.value,call,Boolean(tool.value?.imageBase64)&&await modelHasVision(model));
           request.messages.push(referenceIdenticalRead(request.messages,toolMessage));
           const observed=workTracker?.observe({tool:name,args,result:tool.value});
@@ -6042,7 +6096,7 @@ TEAM_SOURCE_FILES.push('tools/local-provider.mjs','tools/local-integrations.mjs'
 TEAM_SOURCE_FILES.push('tools/model-default.mjs');
 TEAM_SOURCE_FILES.push('tools/change-reports.mjs','public/change-reports.js','public/change-reports.css');
 TEAM_SOURCE_FILES.push('tools/project-execution-policy.mjs','tools/project-completion-audit.mjs','tools/behavior-contract.mjs','tools/task-requirements.mjs','tools/workflow-evaluation.mjs','tools/package_secret_scan.py','tools/project-package.py','tools/project-package-verify.py');
-TEAM_SOURCE_FILES.push('tools/analysis-handoff.mjs','tools/resource-feasibility.mjs','tools/run-outcome.mjs','tools/run-control.mjs','tools/generation-progress.mjs');
+TEAM_SOURCE_FILES.push('tools/analysis-handoff.mjs','tools/resource-feasibility.mjs','tools/run-outcome.mjs','tools/run-control.mjs','tools/generation-progress.mjs','tools/failed-call-guard.mjs','tools/preference-tool-schemas.mjs');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -6169,8 +6223,12 @@ async function runChatTeam(session,assistant,plan,body,signal,res,stats,original
   const sourceMessage=[...session.messages].reverse().find(message=>message.role==='user');
   const context=session.messages.filter(message=>!message.regenerationAttempt).slice(-6).map(({role,content})=>({role,content:String(content||'').slice(0,9000)}));
   const task=await createTeamTask({...body,...plan,vision:body.vision===true},{sourceChat:{sessionId:session.id,messageId:sourceMessage.id,assistantId:assistant.id},sourceActivity:assistant.activity,signal,readOnly:plan.readOnly,reason:plan.reason,requiresImplementation:plan.requiresImplementation,chatContext:JSON.stringify({messages:context,completedActions:assistant.actions}).slice(-22000),originalRecovery});
-  const initialStats={...stats};let lastSnapshot='',cancelRequested=false,cancelAt=0;
-  const sync=()=>{
+  const initialStats={...stats};let lastSnapshot='',lastRevision='',cancelRequested=false,cancelAt=0;
+  const teamRevision=()=>[task.status,task.updatedAt,task.currentRole||'',JSON.stringify(task.control),task.actions?.length||0,task.sources?.length||0,task.activity?.updatedAt||'',task.activity?.generation?.observedAt||'',...(task.steps||[]).map(step=>`${step.status}:${step.calls||0}:${step.output?.length||0}:${step.stats?.outputTokens||0}`)].join('|');
+  const sync=(force=false)=>{
+    const rev=teamRevision();
+    if(!force&&rev===lastRevision)return;
+    lastRevision=rev;
     assistant.team=chatTeamSnapshot(task);
     assistant.activity=task.activity||assistant.activity;
     assistant.actions=[...priorActions,...(task.actions||[])];
@@ -6187,7 +6245,7 @@ async function runChatTeam(session,assistant,plan,body,signal,res,stats,original
     if(cancelRequested&&Date.now()-cancelAt>10000)break;
     await new Promise(resolve=>setTimeout(resolve,150));sync();
   }
-  sync();assistant.content=chatTeamResult(task);
+  sync(true);assistant.content=chatTeamResult(task);
   streamEvent(res,{type:'agent_actions',actions:assistant.actions});streamEvent(res,{type:'sources',sources:assistant.sources});
   streamEvent(res,{type:'delta',content:assistant.content});
 }
@@ -6788,6 +6846,7 @@ async function agentRole(task, role, stageNotes) {
   const limit = Infinity;
   let toolCalls = 0,planningRounds=0,planningFinalization=false;
   const planningResults=[];
+  const failedCallGuard=createFailedCallGuard();
   const workTracker=originalRecovery?.tracker||(await localWorkSupport()).createLocalWorkProgress();
   // Each role starts a new model context and may revalidate its inputs. Keep
   // shared typed failure/capability evidence, but not another role's read-loop counters.
@@ -6831,6 +6890,17 @@ async function agentRole(task, role, stageNotes) {
       let result;
       const context={owner:task,role:role.id,signal,publish:()=>{}};
       if(!parallelReads.has(call)&&await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:task.localFiles?.map(item=>item.id),tools,request,owner:task,context,signal,publish:progress=>teamEvent(task,progress.message,role.id)})){workDecision=null;break;}
+      const guardArgs=structuredClone(args);
+      const blockedRetry=!parallelReads.has(call)?failedCallGuard.check(name,guardArgs):null;
+      if(blockedRetry){
+        const blockedEvent=activityBegin(context,{tool:name,label:'Skipped identical retry: '+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
+        activityEnd(context,blockedEvent,{status:'failed',error:blockedRetry.message});
+        messages.push({role:'tool',tool_name:name,...(call.id?{tool_call_id:call.id}:{}),content:JSON.stringify(blockedRetry)});
+        task.actions.push({tool:name,agentRole:role.id,...blockedRetry});
+        await teamEvent(task,blockedRetry.message,role.id);
+        if(blockedRetry.blockedRetries>=2){const checkpoint=await saveModelCheckpoint(request,'MODEL_TOOL_RETRY_STALLED',signal);throw Object.assign(Error(blockedRetry.message+' The model repeated the unchanged failed proposal after recovery guidance. Completed work is saved; the task remains incomplete.'),{code:'MODEL_TOOL_RETRY_STALLED',...checkpoint});}
+        continue;
+      }
       await parallelReads.start(call);
       const activityEvent=parallelReads.event(call)||activityBegin(context,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
       try {
@@ -6903,6 +6973,7 @@ async function agentRole(task, role, stageNotes) {
         result=await recoverOriginalTool(originalRecovery,{name,args,value:result,ids:task.localFiles.map(item=>item.id),tools,signal,context,record:async action=>{task.actions??=[];task.actions.push({...action,agentRole:role.id});await teamEvent(task,'Read-only recovery: '+action.tool,role.id);}});
         if(result.automaticRecovery&&originalAction?.tool===name)originalAction.automaticRecovery=result.automaticRecovery;
       }
+      failedCallGuard.observe(name,guardArgs,result);
       if(COMPUTER_TOOL_NAMES.has(name))messages.push(referenceIdenticalRead(messages,modelToolMessage(name,result,call,Boolean(result?.imageBase64)&&await modelHasVision(task.model))));
       else messages.push(referenceIdenticalRead(messages,{ role: 'tool', tool_name: name, ...(call.id?{tool_call_id:call.id}:{}), content: JSON.stringify(result) }));
       if(roleHandoff){
@@ -7646,7 +7717,7 @@ server.on('request',async (req, res) => {
       const task=teamStore.tasks.find(item=>item.id===teamMatch[1]);
       if(!task)return fail(res,404,'Agent team task not found.');
       const action=teamMatch[2];
-      if(req.method==='GET'&&!action){await approvedUpdateState();let approvalConflict=null;if(task.type==='self-improve'&&task.status==='awaiting_approval')try{await sourcePatchRecords(task,'apply');}catch(error){approvalConflict=String(error.message).slice(0,800);}return json(res,200,{task:{...task,runOutcome:runOutcome(task,!task.runOutcome),projectType:task.type==='self-improve'?'application':task.projectType||'application',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,approvalConflict}});}
+      if(req.method==='GET'&&!action){await approvedUpdateState();let approvalConflict=null;if(task.type==='self-improve'&&task.status==='awaiting_approval')try{await sourcePatchRecords(task,'apply');}catch(error){approvalConflict=String(error.message).slice(0,800);}const {preferenceContext:_omittedTaskPref,...publicTask}=task;const publicSteps=(task.steps||[]).map(({preferenceContext:_omittedStepPref,...step})=>step);return json(res,200,{task:{...publicTask,steps:publicSteps,runOutcome:runOutcome(task,!task.runOutcome),projectType:task.type==='self-improve'?'application':task.projectType||'application',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,approvalConflict}});}
       if(req.method==='POST'&&['pause','resume'].includes(action)){await controlTeam(task,action);return json(res,200,{task:teamSummary(task)});}
       if(req.method==='POST'&&action==='cancel'){await cancelTeam(task,{code:'CANCEL_REQUESTED',source:'team_cancel_api'});return json(res,200,{task:teamSummary(task)});}
       if(req.method==='POST'&&action==='retry'){
@@ -7685,7 +7756,7 @@ server.on('request',async (req, res) => {
       const session = findSession(match[1]);
       if (!session) return fail(res, 404, 'Chat not found.');
       const action = match[2];
-      if (req.method === 'GET' && !action) return json(res, 200, { session:{...session,messages:session.messages.map(messageOutcome)}, control:active.get(session.id)?.control.snapshot()||null });
+      if (req.method === 'GET' && !action) return json(res, 200, { session:{...session,messages:session.messages.map(message=>{const {preferenceContext:_omittedPref,...rest}=messageOutcome(message);return rest;})}, control:active.get(session.id)?.control.snapshot()||null });
       if (req.method === 'PATCH' && !action) {
         const body = await bodyJson(req);
         if (typeof body.title !== 'string' || !body.title.trim()) return fail(res, 400, 'Enter a title.');
