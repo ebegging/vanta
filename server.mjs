@@ -2,7 +2,7 @@ import {analysisRoleFocus,analysisHandoff,analysisResult} from './tools/analysis
 import {explainRun,outcomeText} from './tools/run-outcome.mjs';
 import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tools/resource-feasibility.mjs';
 import {createGenerationProgress} from './tools/generation-progress.mjs';
-import {createRunControl,bindRunControl,runControlFor,runCheckpoint} from './tools/run-control.mjs';
+import {createRunControl,bindRunControl,runControlFor,runCheckpoint,runPausableModel} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
 import {acceptanceCriteria,executionReceipt,auditProjectEvidence,evidenceSummary,roleEvidenceSummary} from './tools/project-completion-audit.mjs';
 import {addRequirements} from './tools/task-requirements.mjs';
@@ -4642,12 +4642,15 @@ async function activeChatTurn(request,signal,onPart){
       return onPart?.(part);
     };
     await refreshMaximumContext(request,signal);
+    const executeModel=()=>runPausableModel({request,signal,onPart:receive,execute:executeChatTurn,
+      onPause:()=>{progress.pause();if(event){event.status='paused';event.summary='Model request interrupted for Pause. Received output and completed work are retained.';}publishActivity(context);},
+      onResume:()=>{progress.resume();if(event){event.status='started';event.summary='Resuming generation from retained output and tool receipts.';}publishActivity(context);}});
     let result;
-    try{result=await executeChatTurn(request,signal,receive);}
+    try{result=await executeModel();}
     catch(error){
       if(error.code==='MODEL_IDLE_TIMEOUT'&&!signal?.aborted&&request._cloudRouting?.provider!=='openai'&&!isOllamaCloudModel(request.model)){
         if(!await recoverSilentLocalTurn(request,error,signal,receive))throw error;
-        try{result=await executeChatTurn(request,signal,receive);}
+        try{result=await executeModel();}
         catch(retryError){const progress=request._preferenceTarget?.workProgress||error.workProgress;Object.assign(progress,{status:signal?.aborted?'stopped':'blocked',message:'The single smaller-prompt recovery did not finish: '+retryError.message});retryError.workProgress=progress;throw retryError;}
         if(request._preferenceTarget?.workProgress)Object.assign(request._preferenceTarget.workProgress,{status:'resumed',message:'The model responded after a single smaller-prompt recovery. Task completion still requires its recorded checks.'});
         activityEnd(context,event);return result;
@@ -4657,7 +4660,7 @@ async function activeChatTurn(request,signal,onPart){
       // Retry only before any partial output, so generated text is never replayed.
       if(!error.partialTurn&&!request._performancePolicy?.modelContextLimit&&await refreshMaximumContext(request,signal,{force:true})){
         if(event)event.summary='Recovered the model-reported maximum context; retrying with the full request.';
-        try{result=await executeChatTurn(request,signal,receive);activityEnd(context,event);return result;}
+        try{result=await executeModel();activityEnd(context,event);return result;}
         catch(refreshedError){if(refreshedError.code!=='MODEL_CONTEXT_BUDGET'||signal?.aborted)throw refreshedError;error=refreshedError;}
       }
       const retainPartial=(later={})=>{
@@ -4670,7 +4673,7 @@ async function activeChatTurn(request,signal,onPart){
       try{restoreMessages=await recoverLocalContext(request,error,signal,receive);}
       catch(recoveryError){if(error.partialTurn&&!recoveryError.partialTurn)recoveryError.partialTurn=retainPartial();throw recoveryError;}
       if(event){event.summary='Compacted archived request; retrying once within the selected context budget.';event.status='started';}
-      try{result=await executeChatTurn(request,signal,receive);}
+      try{result=await executeModel();}
       catch(retryError){if(error.partialTurn)retryError.partialTurn=retainPartial(retryError.partialTurn);if(request._preferenceTarget?.workProgress){Object.assign(request._preferenceTarget.workProgress,{status:signal?.aborted?'stopped':'blocked',message:'The context recovery attempt did not finish: '+String(retryError.message)});retryError.workProgress=request._preferenceTarget.workProgress;}throw retryError;}
       finally{restoreMessages?.();}
       if(request._preferenceTarget?.workProgress)Object.assign(request._preferenceTarget.workProgress,{status:'resumed',message:'The model returned a response after context recovery. Overall task completion still requires its recorded implementation and checks.'});

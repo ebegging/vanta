@@ -86,10 +86,11 @@ test('generation panel distinguishes output, waiting, stale transport, pause and
  const update=async(value,extra={})=>{await page.evaluate(({generation,extra})=>window.VantaActivity.update(document.querySelector('#host'),{active:true,phase:'model',startedAt:generation.startedAt,generation,...extra}),{generation:value,extra});return page.locator('.activity-generation').innerText();};
  assert.match(await update(g),/Receiving model output/);assert.match(await page.locator('.activity-generation').innerText(),/12 answer characters · 345 reasoning characters · 9 output chunks/);assert.match(await page.locator('.activity-generation').innerText(),/Job ETA: unknown/);assert.match(await page.locator('.activity-generation').innerText(),/does not prove useful task progress/);
  assert.match(await update({...g,startedAt:new Date(now).toISOString(),lastOutputAt:null,answerCharacters:0,reasoningCharacters:0,outputChunks:0,longGeneration:false}),/Waiting for first model output/);
- assert.match(await update({...g,lastOutputAt:new Date(now-40000).toISOString()}),/No new model output/);
+ assert.match(await update({...g,lastOutputAt:new Date(now-40000).toISOString(),idleMs:40000}),/No new model output/);
  assert.match(await update({...g,observedAt:new Date(now-20000).toISOString()}),/Live status is stale/);
- assert.match(await update(g,{control:{state:'pause_requested'}}),/Pausing after the current operation/);
- assert.match(await update(g,{control:{state:'paused'}}),/Workflow paused/);assert.equal(await page.locator('.activity-badge').innerText(),'Paused');
+ assert.match(await update(g,{control:{state:'pause_requested'}}),/Pausing generation or finishing the current tool/);
+ assert.match(await update({...g,status:'paused'},{control:{state:'paused'}}),/Workflow paused/);assert.equal(await page.locator('.activity-badge').innerText(),'Paused');
+ const pausedTime=await page.locator('.activity-generation-last').innerText();await page.waitForTimeout(1100);assert.equal(await page.locator('.activity-generation-last').innerText(),pausedTime);assert.match(pausedTime,/Request active time.*Output paused/);
  assert.match(await update({...g,status:'completed',endedAt:new Date(now).toISOString()},{active:false,phase:'completed'}),/Model response received/);assert.doesNotMatch(await page.locator('.activity-generation').innerText(),/Job ETA|Last output.*ago/);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
 });

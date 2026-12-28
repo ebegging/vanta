@@ -145,15 +145,15 @@ window.VantaActionDisplay=(()=>{
   function renderGeneration(state){
     const data=state.data,g=data.generation,paused=data.control?.state==='paused',pausing=data.control?.state==='pause_requested';
     state.generation.hidden=!g;if(!g)return;
-    const inFlight=data.active&&!g.endedAt,observed=when(g.observedAt),last=when(g.lastOutputAt)||when(g.startedAt),now=Date.now();
+    const inFlight=data.active&&!g.endedAt,observed=when(g.observedAt),last=when(g.lastOutputAt)||when(g.startedAt),now=Date.now(),generationPaused=g.status==='paused';
     const stale=inFlight&&observed!==null&&now-observed>15000;
-    const idle=inFlight&&last!==null?Math.max(0,now-last):g.idleMs;
+    const idle=inFlight&&!generationPaused&&observed!==null?g.idleMs+Math.max(0,now-observed):g.idleMs;
     const quiet=inFlight&&idle>=(g.quietAfterMs||30000);
-    const label=paused?'Workflow paused':pausing?'Pausing after the current operation':stale?'Live status is stale':quiet?'No new model output':inFlight?g.outputChunks?'Receiving model output':'Waiting for first output':g.status==='completed'?'Model response received':g.status==='stopped'?'Generation cancelled':'Generation failed';
+    const label=paused?'Workflow paused':pausing?'Pausing generation or finishing the current tool':stale?'Live status is stale':quiet?'No new model output':inFlight?g.outputChunks?'Receiving model output':'Waiting for first output':g.status==='completed'?'Model response received':g.status==='stopped'?'Generation cancelled':'Generation failed';
     const count=value=>finite(value)?Math.floor(value).toLocaleString():'—';
-    const detail=paused?'Resume continues this run.':stale?'No recent status update reached this screen. Computation progress is unverified.':quiet?'Computation progress is unverified; silence does not prove a frozen model.':inFlight?g.outputChunks?'Output is arriving; this does not prove useful task progress.':'Waiting for first model output; computation progress is unverified.':'Received-output counters for this model request.';
-    const requestElapsed=inFlight&&when(g.startedAt)!==null?now-when(g.startedAt):g.elapsedMs;
-    state.generation.replaceChildren(el('strong','activity-generation-title',label),el('p','activity-generation-counts',count(g.answerCharacters)+' answer characters · '+count(g.reasoningCharacters)+' reasoning characters · '+count(g.outputChunks)+' output chunks'),el('p','activity-generation-last','Request time '+duration(requestElapsed)+' · '+(g.lastOutputAt?inFlight?'Last output '+duration(idle)+' ago':'Output receipt finished':'No output received yet')),el('p','activity-generation-note',detail));
+    const detail=paused?'Generation is interrupted. Resume starts a continuation using retained output and completed tool receipts.':stale?'No recent status update reached this screen. Computation progress is unverified.':quiet?'Computation progress is unverified; silence does not prove a frozen model.':inFlight?g.outputChunks?'Output is arriving; this does not prove useful task progress.':'Waiting for first model output; computation progress is unverified.':'Received-output counters for this model request.';
+    const requestElapsed=inFlight&&!generationPaused&&observed!==null?g.elapsedMs+Math.max(0,now-observed):g.elapsedMs;
+    state.generation.replaceChildren(el('strong','activity-generation-title',label),el('p','activity-generation-counts',count(g.answerCharacters)+' answer characters · '+count(g.reasoningCharacters)+' reasoning characters · '+count(g.outputChunks)+' output chunks'),el('p','activity-generation-last','Request active time '+duration(requestElapsed)+' · '+(g.lastOutputAt?generationPaused?'Output paused':inFlight?'Last output '+duration(idle)+' ago':'Output receipt finished':'No output received yet')),el('p','activity-generation-note',detail));
     if(g.longGeneration&&inFlight&&!paused)state.generation.append(el('p','activity-generation-warning','Long generation: this request has not returned a finished result. Cancel remains available.'));
     if(data.active)state.generation.append(el('p','activity-generation-eta','Job ETA: unknown — response length and remaining work are not known.'));
     state.generation.dataset.state=paused?'paused':stale||quiet||g.longGeneration&&inFlight?'attention':inFlight?'receiving':'ended';

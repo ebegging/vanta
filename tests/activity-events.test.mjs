@@ -71,6 +71,48 @@ async function fixture(t,{plan,prepare}={}){
 
 const snapshots=events=>events.filter(event=>event.type==='activity').map(event=>event.activity);
 
+test('pause closes the active model transport and resume continues retained output',async t=>{
+ let closed=false,emitted=0;
+ const f=await fixture(t,{plan:async({res,index,body})=>{
+   if(index>1){assert.ok(body.messages.some(m=>m.role==='assistant'&&m.content==='Retained prefix.'));return finish(res,{content:' Continued answer.'});}
+   frame(res,{message:{content:'Retained prefix.'},done:false});
+   const timer=setInterval(()=>{emitted++;frame(res,{message:{thinking:'fixture'},done:false});},20);
+   await new Promise(resolve=>res.once('close',()=>{clearInterval(timer);closed=true;resolve();}));
+ }}),id=await f.session(),stream=await f.start(id,{agent:false});
+ await until(()=>emitted>1,'Model never started streaming');
+ assert.equal((await f.api('/api/sessions/'+id+'/pause',{})).status,200);
+ await until(()=>closed&&snapshots(stream.events).some(a=>a.generation?.status==='paused'),'Pause did not close inference transport');
+ const count=emitted,paused=snapshots(stream.events).at(-1).generation;await pause(1200);
+ const latest=snapshots(stream.events).at(-1).generation;assert.equal(emitted,count);assert.equal(f.submissions.length,1);assert.equal(latest.answerCharacters,paused.answerCharacters);assert.equal(latest.reasoningCharacters,paused.reasoningCharacters);assert.equal(latest.elapsedMs,paused.elapsedMs);
+ assert.equal((await f.api('/api/sessions/'+id+'/resume',{})).status,200);const final=await stream.complete;
+ assert.equal(final.complete,true);assert.equal(final.message.content,'Retained prefix. Continued answer.');assert.equal(f.submissions.length,2);assert.ok(final.message.activity.generation.pausedMs>=1000);
+});
+
+test('cancel after inference pause retains output and never resumes the provider',async t=>{
+ let closed=false;
+ const f=await fixture(t,{plan:async({res})=>{frame(res,{message:{content:'Retained cancelled prefix.'},done:false});await new Promise(resolve=>res.once('close',()=>{closed=true;resolve();}));}}),id=await f.session(),stream=await f.start(id,{agent:false});
+ await until(()=>snapshots(stream.events).some(a=>a.generation?.answerCharacters>0),'No output before pause');
+ await f.api('/api/sessions/'+id+'/pause',{});await until(()=>closed&&snapshots(stream.events).some(a=>a.generation?.status==='paused'),'Model did not pause');
+ await f.api('/api/sessions/'+id+'/cancel',{});const final=await stream.complete;
+ assert.equal(final.message.runOutcome.status,'cancelled');assert.match(final.message.content,/Retained cancelled prefix/);assert.equal(f.submissions.length,1);
+});
+
+test('six-role team pause interrupts its current role and resumes the same task',async t=>{
+ let researchCalls=0,closed=false;
+ const f=await fixture(t,{plan:async({res,role,body})=>{
+   if(role==='researcher'&&++researchCalls===1){frame(res,{message:{content:'Research prefix.'},done:false});await new Promise(resolve=>res.once('close',()=>{closed=true;resolve();}));return;}
+   if(role==='researcher'){assert.ok(body.messages.some(m=>m.role==='assistant'&&m.content==='Research prefix.'));return finish(res,{content:' Continued research.'});}
+   finish(res,{content:'The fixture analysis is complete. No code was executed.'});
+ }}),id=await f.session(),stream=await f.start(id,{content:'Use six agents for analysis-only discussion of this isolated specification.',systemInstructions:'Use six agents for analysis only.'});
+ await until(()=>stream.events.some(e=>e.type==='team'&&e.team.currentRole==='researcher'),'Researcher did not start');
+ const taskId=stream.events.findLast(e=>e.type==='team').team.id;await f.api('/api/teams/'+taskId+'/pause',{});
+ await until(async()=>closed&&(await f.api('/api/teams/'+taskId)).data.task.control.state==='paused','Team did not reach a paused model checkpoint');
+ const count=f.submissions.length;await pause(200);assert.equal(f.submissions.length,count);
+ await f.api('/api/teams/'+taskId+'/resume',{});const final=await stream.complete;
+ assert.equal(final.message.team.id,taskId);const task=(await f.api('/api/teams/'+taskId)).data.task;
+ assert.equal(task.status,'completed');assert.equal(task.steps.find(s=>s.id==='researcher').output,'Research prefix. Continued research.');assert.equal(researchCalls,2);
+});
+
 test('live generation counters arrive before completion, remain private, and finish with the saved response',async t=>{
  const reasoningMarker='PRIVATE_REASONING_SENTINEL';
  const f=await fixture(t,{plan:async({res,delay})=>{
