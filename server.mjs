@@ -1,5 +1,7 @@
-import {createProjectExecutionPolicy,commandPlan,pythonEligibility} from './tools/project-execution-policy.mjs';
+import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
 import {acceptanceCriteria,executionReceipt,auditProjectEvidence,evidenceSummary,roleEvidenceSummary} from './tools/project-completion-audit.mjs';
+import {addRequirements} from './tools/task-requirements.mjs';
+import {verifyBehaviorContract} from './tools/behavior-contract.mjs';
 import {planningHandoffProgress} from './tools/team-planning-progress.mjs';
 import {resolvePythonEnvironment} from './tools/python-environment.mjs';
 import {isolatedBrowserTaskUrl,ISOLATED_BROWSER_TASK_GUIDANCE,createBrowserToolCatalog,createBrowserObservationMemory,BROWSER_RECALL_TOOL,fullBrowserGameRequested,unfinishedBrowserGame} from './tools/browser-task-context.mjs';
@@ -1833,7 +1835,7 @@ const SITE_IMPORT_TOOL = { name: 'site_import_source', description: 'Import a co
 const SITE_CLONE_TOOL = { name: 'site_clone', description: 'Import public HTML plus same-origin CSS, JS and image assets (up to 25 pages and 180 assets). This cannot recover a private backend or database; use site_import_source if you have an original source export.', required: ['url','project'], properties: { url: { type: 'string', description: 'Full public HTTP(S) URL, not localhost.' }, project: { type: 'string', description: 'New project slug.' } } };
 const SITE_RUN_TOOLS = [
   {name:'site_package_verify',description:'Independently reopen an existing source ZIP and compare every expected member, CRC and SHA-256 with current project source. Missing, unsafe, self-containing, stale or corrupt archives fail. Requires Run.',required:['project','file'],properties:{project:{type:'string'},file:{type:'string'},includeGenerated:{type:'boolean'}}},
-  {name:'site_behavior_test',description:'Run trusted deterministic interactions against the actual local focus timer: countdown, pause/resume, reset to selected preset, 5/25-minute presets, zero, and repeated Start without duplicate intervals. Requires Run. Other applications need their own explicit behavior evidence; this profile cannot certify them.',required:['project','profile'],properties:{project:{type:'string'},profile:{type:'string',enum:['focus_timer']},selectors:{type:'object',properties:Object.fromEntries(['display','start','pause','reset','preset5','preset25'].map(key=>[key,{type:'string'}]))}}},
+  {name:'site_behavior_test',description:'Verify real behavior. Prefer requirementId to execute a registered task acceptance contract exactly. Otherwise supply contract={schema:1,kind:browser|api|files|electron,steps:[...]}. Browser steps: click/fill/select/check with selector and value; text/value/count assertions with selector and equals; reload; storage with key and equals. API: request with path, method, json followed by response with status, field (array of property names), equals. File: file with file, json, field, equals. Electron uses a project-relative executable and args, then the same UI assertions. The focus_timer profile is only for actual timer applications; never use it for forms or other apps. No arbitrary JavaScript or printed success claims. Requires Run.',required:['project'],properties:{project:{type:'string'},requirementId:{type:'string'},profile:{type:'string',enum:['focus_timer']},contract:{type:'object'},selectors:{type:'object',properties:Object.fromEntries(['display','start','pause','reset','preset5','preset25'].map(key=>[key,{type:'string'}]))}}},
   {name:'site_package',description:'Create a new local project source ZIP using the installed archive helper; no dependency installation or project scripts. Verifies every member CRC and SHA-256, returns the exact path and exclusions. Never overwrites an existing archive. Excludes credentials by filename, linked paths, dependencies, caches and prior archives; this is not a secret-content scanner. Generated dist/build/coverage are excluded unless includeGenerated=true. Packaging verifies integrity, not app behavior. Requires Run.',required:['project'],properties:{project:{type:'string'},file:{type:'string',description:'Optional new ZIP basename in the project root; otherwise a unique name is generated.'},includeGenerated:{type:'boolean'}}},
   { name: 'site_install', description: 'Install project dependencies: npm for desktop/web or pip requirements.txt for Python. Requires Run. Package installation can execute code as the local account. If Windows native compilation fails, report the exact package and missing C++ toolchain and suggest a prebuilt/pure-JS alternative or the required Build Tools; do not repeat the same install unchanged.', required: ['project'], properties: { project: {type:'string'} } },
   { name: 'site_task', description: 'Run a project build/check/test command and return actual logs. Use script="node" with args such as ["--test","test/timer.test.js"] to run existing JavaScript with the bundled Node runtime, without installing dependencies. Tests must import the production code, not a duplicated implementation. Use site_package for ZIP delivery rather than guessing zip shell commands. start/dev launch managed apps; run is a bounded Python entry command. Python run/start/dev accept literal args, e.g. ["--site","config/my_store.json"]. Missing required arguments return needs_input without starting the app. Inspect README/main.py and use user-specified inputs; never invent a target or treat help output as application verification. Requires Run. Use site_install for dependencies.', required: ['project','script'], properties: {project:{type:'string'}, script:{type:'string',description:'Named package script, or node for a direct JavaScript entry. Not a shell command. start/dev are managed launches; install is dependency installation.'},args:{type:'array',items:{type:'string'},description:'Literal argument values for node or Python run/start/dev, not a shell command. No shell interpolation is performed.'}} },
@@ -3821,12 +3823,41 @@ async function managedProjectStart(project,script,signal,cliArgs=[]){
 let projectPolicyInstance;
 function projectPolicy(){return projectPolicyInstance??=createProjectExecutionPolicy({projectFolder:projectPath,inspectType:projectTypeDetails,privateName:isCredentialFileName});}
 async function refreshProjectIdentity(task){
- const state=await projectPolicy().snapshot(task.project),problem=projectPolicy().bind(state,task.projectIdentity);
+ const state=await taskSourceSnapshot(task),problem=projectPolicy().bind(state,task.projectIdentity);
  if(problem)throw Object.assign(Error(problem.message),{code:problem.code});
  task.projectState=state;task.projectType=state.projectType;
  task.projectIdentity??={project:state.project,projectId:state.projectId,projectType:state.projectType};
  task.acceptanceCriteria??=acceptanceCriteria(task.objective,{readOnly:task.readOnly,projectType:state.projectType});
  task.evidenceReceipts??=[];return state;
+}
+async function taskSourceSnapshot(task){
+ if(task.type!=='local-edit')return await projectPolicy().snapshot(task.project);
+ const registry=await localFileRegistry(),states=[];
+ for(const item of task.localFiles){const resolved=await registry.resolve(item.id,'',{directory:item.kind==='folder'});states.push({...await projectPolicy().snapshot(item.id,{originalPath:resolved.full,kind:item.kind}),detectedType:item.kind==='folder'?(await projectTypes().inspectProjectType(resolved.full)).projectType:null});}
+ states.sort((a,b)=>a.project.localeCompare(b.project));
+ const files=states.flatMap(state=>state.files.map(file=>({...file,path:state.project+'/'+file.path}))),revision=sha(JSON.stringify(files));
+ return {schema:1,project:task.project,projectId:sha(JSON.stringify(states.map(state=>[state.project,state.projectId]))),projectType:'originals',pythonPrimary:states.some(state=>state.detectedType==='python'),revision,operationRevision:revision,files,pythonFiles:files.filter(file=>/\.pyw?$/i.test(file.path)).map(file=>file.path),scripts:{},typeEvidence:['Registered original selections; dependencies, private filenames and generated output excluded from folder snapshots.']};
+}
+async function receiptOperation(task,name,args,operation){
+ if(task?.projectAuditVersion!==2)return await operation();
+ const before=await refreshProjectIdentity(task);let result,failure;
+ try{result=await operation();}catch(error){failure=error;result={...(error.commandResult||{}),success:false,error:error.message,code:error.code};}
+ retainProjectReceipt(task,before,await taskSourceSnapshot(task),name,result,{operationIdentity:{key:name+':'+JSON.stringify(args),projectId:before.projectId},script:args.script});
+ if(failure){failure.commandResult=result;throw failure;}return result;
+}
+const REQUIREMENTS_TOOL={type:'function',function:{name:'task_requirements',description:'Record specific acceptance requirements with an exact quote from the user objective. Add only; existing requirements cannot be weakened. Application behavior requires a schema 1 executable contract (browser, api, files or electron). Each requirement is linked to current-revision execution evidence. No model statement counts as proof.',parameters:{type:'object',required:['requirements'],properties:{requirements:{type:'array',items:{type:'object',properties:{id:{type:'string'},description:{type:'string'},quote:{type:'string'},category:{type:'string'},contract:{type:'object'}},required:['id','description','quote']}}}}}};
+const ORIGINAL_BEHAVIOR_TOOL={type:'function',function:{name:'local_behavior_test',description:'Execute an explicit schema 1 behavior contract against the selected original project folder. Browser/API checks require its running local preview URL. Electron checks launch the actual relative executable and interact with its window. File checks assert actual saved content. Requires Run. Scope is only the supplied assertions.',parameters:{type:'object',required:['selectionId','contract'],properties:{selectionId:{type:'string'},url:{type:'string'},contract:{type:'object'}}}}};
+async function originalBehavior(task,args,signal){
+ if(!task.run)throw Error('Enable Run before behavior verification.');
+ const item=task.localFiles.find(item=>item.id===args.selectionId&&item.kind==='folder');if(!item)throw Error('Choose a selected original folder.');
+ const resolved=await(await localFileRegistry()).resolve(item.id,'',{directory:true});
+ return await receiptOperation(task,'local_behavior_test',args,()=>verifyBehaviorContract({folder:resolved.full,url:args.url,contract:args.contract,signal}));
+}
+let workflowEvaluationInstance;
+async function workflowEvaluations(){
+ if(workflowEvaluationInstance)return workflowEvaluationInstance;
+ const {createWorkflowEvaluation}=await import('./tools/workflow-evaluation.mjs');
+ return workflowEvaluationInstance=createWorkflowEvaluation({dataDir,projectsDir,createTask:createTeamTask,getTask:id=>teamStore.tasks.find(task=>task.id===id),stopTask:async id=>{const task=teamStore.tasks.find(task=>task.id===id);if(task)await cancelTeam(task);},preview:async project=>(await previewSite(project)).url,pythonCommand,isBusy:()=>active.size>0||teamJobs.size>0||activeInference>0||teamStore.tasks.some(task=>task.status==='queued'),modelInfo:async name=>(await ollamaGet('/api/tags')).models?.find(model=>model.name===name)});
 }
 function retainProjectReceipt(task,before,after,name,result,options){
  const receipt=executionReceipt(before,after,name,result,options);result.executionEvidence=receipt;
@@ -3847,12 +3878,12 @@ async function executeAgentTool(call,context={}){
  const before=await projectPolicy().snapshot(args.project),mismatch=projectPolicy().bind(before,task?.projectIdentity);
  let plan=null,result,error;
  if(mismatch)result=mismatch;
+ else if(name==='site_task'&&before.projectType==='python'){plan=pythonCommandPlan(before,args.script,args.args||[]);if(!plan.allowed)result=plan.response;}
  else if(name==='site_task'&&before.projectType!=='python'&&!['install','start','dev'].includes(args.script)){
   plan=commandPlan(before,args.script,args.args||[]);if(!plan.allowed)result=plan.response;
  }
  if(!result)try{result=await executeAgentToolRaw(call,context);}catch(cause){error=cause;result={...(cause.commandResult||{}),success:false,error:cause.message,code:cause.code||cause.commandResult?.code};}
- if(name==='site_inspect')Object.assign(result,{projectIdentity:{project:before.project,projectId:before.projectId,projectType:before.projectType},sourceRevision:before.revision,commandRoutes:Object.keys(before.scripts).map(script=>({name:'site_task',arguments:{project:args.project,script}}))});
- if(before.projectType==='python'){if(error){error.commandResult=result;throw error;}return result;}
+ if(name==='site_inspect')Object.assign(result,{projectIdentity:{project:before.project,projectId:before.projectId,projectType:before.projectType},sourceRevision:before.revision,commandRoutes:before.projectType==='python'?pythonCommandRoutes(before):Object.keys(before.scripts).map(script=>({name:'site_task',arguments:{project:args.project,script}}))});
  const after=await projectPolicy().snapshot(args.project);
  retainProjectReceipt(task,before,after,name,result,{operationIdentity:plan?.operationIdentity||{key:name+':'+JSON.stringify(args),projectId:before.projectId},script:args.script});
  if(error){error.commandResult=result;throw error;}return result;
@@ -3874,9 +3905,16 @@ async function executeAgentToolRaw(call, { webEnabled, publishEnabled, runEnable
     case 'site_archive_list': {const target=await siteProjectFile(args.project,args.file);return await(await projectArchive()).list(args.project,target.rel,{prefix:args.prefix,offset:args.offset,limit:args.limit,signal});}
     case 'site_package_verify': if(!runEnabled)throw Error('Enable Run permission first.');return await(await projectArchive()).verify(args.project,{file:args.file,includeGenerated:args.includeGenerated,signal});
     case 'site_behavior_test': {
-      if(!runEnabled)throw Error('Enable Run permission first.');if(args.profile!=='focus_timer')throw Error('Unsupported behavior contract; use focus_timer only for an actual focus timer.');
+      if(!runEnabled)throw Error('Enable Run permission first.');
+      if(args.requirementId){
+        if(args.contract||args.profile)throw Error('Use a requirementId alone, or supply a separate contract/profile.');
+        const registered=teamJobs.get(teamTaskId)?.task.requirements?.find(item=>item.id===args.requirementId);
+        if(!registered?.contract)throw Error('This task has no executable contract for that requirementId. Inspect task_requirements before retrying.');
+        args.contract=registered.contract;
+      }
+      if(!args.contract&&args.profile!=='focus_timer')throw Error('Provide a registered requirementId, an explicit behavior contract, or focus_timer only for a timer application.');
       const hadPreview=siteServers.has(args.project),dev=devServers.get(args.project)?.url;
-      try{const preview=dev?{url:dev}:await previewSite(args.project);const {verifyFocusTimer}=await import('./tools/project-behavior.mjs');return {project:args.project,...await verifyFocusTimer({url:preview.url,selectors:args.selectors,signal})};}
+      try{const needsPreview=!args.contract||['browser','api'].includes(args.contract.kind);const preview=needsPreview?(dev?{url:dev}:await previewSite(args.project)):null;if(args.contract)return {project:args.project,...await verifyBehaviorContract({folder:await projectPath(args.project),url:preview?.url,contract:args.contract,signal})};const {verifyFocusTimer}=await import('./tools/project-behavior.mjs');return {project:args.project,...await verifyFocusTimer({url:preview.url,selectors:args.selectors,signal})};}
       finally{if(!hadPreview&&!dev)await stopSite(args.project).catch(()=>{});}
     }
     case 'site_package': if(!runEnabled)throw Error('Enable Run permission first.');return await(await projectArchive()).pack(args.project,{file:args.file,includeGenerated:args.includeGenerated,signal});
@@ -4827,6 +4865,9 @@ async function pythonTarget(args={},options={}){
 }
 function pythonFolderOverlap(a,b){const x=path.resolve(a).toLowerCase(),y=path.resolve(b).toLowerCase();return x===y||x.startsWith(y+path.sep)||y.startsWith(x+path.sep);}
 async function executePythonPipeline(name,args,context={}){
+ return await receiptOperation(context.task,name,args,()=>executePythonPipelineRaw(name,args,context));
+}
+async function executePythonPipelineRaw(name,args,context={}){
  const denied=await rejectPythonRoute(name,args,context);if(denied)return denied;
  const services=await pythonPipeline(),target=await pythonTarget(args,context);context.signal?.throwIfAborted();
  const owner=[...teamJobs.values()].find(({task})=>task.id!==context.task?.id&&localTaskTargets(task).some(item=>pythonFolderOverlap(target.folder,item.path)));
@@ -5958,6 +5999,7 @@ TEAM_SOURCE_FILES.push('tools/noca-client.mjs','tools/noca-tools.mjs','public/no
 TEAM_SOURCE_FILES.push('tools/local-provider.mjs','tools/local-integrations.mjs','tools/coding-harness.mjs','tools/coding-artifacts.mjs','tools/knowledge-services.mjs','tools/lmstudio-runtime.mjs','tools/bionic-agent.mjs','tools/ollama-compatible-bridge.mjs','public/integrations.js','public/integrations.css');
 TEAM_SOURCE_FILES.push('tools/model-default.mjs');
 TEAM_SOURCE_FILES.push('tools/change-reports.mjs','public/change-reports.js','public/change-reports.css');
+TEAM_SOURCE_FILES.push('tools/project-execution-policy.mjs','tools/project-completion-audit.mjs','tools/behavior-contract.mjs','tools/task-requirements.mjs','tools/workflow-evaluation.mjs','tools/package_secret_scan.py','tools/project-package.py','tools/project-package-verify.py');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -6135,7 +6177,7 @@ async function createTeamTask(body,origin=null) {
   rememberPerformanceModels(models);await ensurePerformanceModelMetadata(model);
   const performance = cleanPerformanceOptions({...body,model});
   if(await pythonPipelineAvailable())await pythonPipeline();
-  const task = { id, type, project, projectType, localFiles, objective, model, web: body.web === true, run: body.run === true, vision:body.vision===true&&(type==='self-improve'||projectType==='website'),
+  const task = { id, type, project, projectType, localFiles, objective, requirements:addRequirements([],body.requirements||[],{objective}),model, web: body.web === true, run: body.run === true, vision:body.vision===true&&(type==='self-improve'||projectType==='website'),
     computer:(Boolean(origin)||type==='local-edit')&&body.computer===true,publish:(Boolean(origin)||type==='local-edit')&&body.publish===true&&(/\b(?:publish|deploy|public (?:url|link)|share (?:it|this) (?:publicly|online))\b/i.test(objective)||cloudflareMissionIntent(objective)),hostingRequested:cloudflareMissionIntent(objective),
     automatic:Boolean(origin),reason:origin?.reason||null,sourceChat:origin?.sourceChat||null,chatContext:origin?.chatContext||'',requiresImplementation:originalScope?!originalReadOnly&&originalScope.requiresImplementation:origin?.requiresImplementation===true,readOnly:originalScope?originalReadOnly:origin?.readOnly===true,executionRequested:originalScope?.executionRequested===true,
     systemInstructions:origin?String(body.systemInstructions||'').slice(0,6000):'',actions:[],sources:[],webUsed:false,
@@ -6160,7 +6202,7 @@ async function electronProjectCheck(project){
 }
 async function checkProjectFiles(task){
  if(task.projectAuditVersion!==2)return await checkProjectFilesRaw(task);
- const before=await refreshProjectIdentity(task),result=await checkProjectFilesRaw(task),after=await projectPolicy().snapshot(task.project);
+ const before=await refreshProjectIdentity(task),result=await checkProjectFilesRaw(task),after=await taskSourceSnapshot(task);
  retainProjectReceipt(task,before,after,'final_source_check',result);
  return result;
 }
@@ -6223,11 +6265,11 @@ async function checkProjectFilesRaw(task) {
       if(!task.run)skipped.push('Python project commands not run. Run permission was off.');
       else {
         for(const script of [...(hasTests?['test']:[]),...(wantsPackagedOutput(task.objective)?['build']:[])]) {
-          try {const result=await projectPython(task.project,script,teamControllers.get(task.id)?.signal,[],{task,validation:true});if(result.testReport)testReports.push({project:task.project,script,...result.testReport});if(result.success)checks.push(`Python ${script}: passed${result.testReport?' — '+pythonTestSummary(result.testReport):''}${result.artifacts?.length?' — '+result.artifacts.map(a=>a.savedTo).join(', '):''}`);else failures.push(`Python ${script}: ${result.testReport?pythonTestSummary(result.testReport)+'; ':''}${String(result.output||result.diagnostics||result.message||'did not complete').slice(-1600)}`);}
+          try {const args={project:task.project,script};const result=await receiptOperation(task,'site_task',args,()=>projectPython(task.project,script,teamControllers.get(task.id)?.signal,[],{task,validation:true}));if(task.projectAuditVersion===2)task.actions.push(teamActionRecord(task,'tester','site_task',args,result));if(result.testReport)testReports.push({project:task.project,script,...result.testReport});if(result.success)checks.push(`Python ${script}: passed${result.testReport?' — '+pythonTestSummary(result.testReport):''}${result.artifacts?.length?' — '+result.artifacts.map(a=>a.savedTo).join(', '):''}`);else failures.push(`Python ${script}: ${result.testReport?pythonTestSummary(result.testReport)+'; ':''}${String(result.output||result.diagnostics||result.message||'did not complete').slice(-1600)}`);}
           catch(error){if(error.commandResult?.testReport)testReports.push({project:task.project,script,...error.commandResult.testReport});failures.push(`Python ${script}: ${error.message}`);}
         }
       }
-      return {passed:failures.length===0&&!skipped.some(s=>s.includes('syntax check unavailable')),checks,failures,skipped,testReports,date:new Date().toISOString()};
+      return {passed:failures.length===0&&!skipped.some(s=>s.includes('syntax check unavailable')),sourceSyntaxPassed:checks.includes('Python source syntax: passed')&&!failures.some(item=>item.startsWith('Python source/API check:')),checks,failures,skipped,testReports,date:new Date().toISOString()};
     }
   }
   if (task.type === 'project') {
@@ -6433,11 +6475,12 @@ function unboundRoleTools(task, roleId) {
     if(task.web)tools.push(...WEB_TOOLS);
     if(task.hostingRequested&&task.localFiles.length===1&&task.localFiles[0].kind==='folder')tools.push(...cloudflareTools(task.publish===true&&!task.readOnly));
     if(pythonPipelineDefinitions.length)tools.push(...(task.readOnly&&task.executionRequested&&task.run?selectedOriginalReadTools(pythonPipelineDefinitions,true):pythonRoleTools(task,roleId)));
-    return tools;
+    tools.push(REQUIREMENTS_TOOL);if(task.run)tools.push(ORIGINAL_BEHAVIOR_TOOL);return tools;
   }
   const all = siteTools(task.web, task.publish===true, task.run);
   const allowed=['site_behavior_test','site_package_verify','site_package','site_archive_list','site_list','site_files','site_read','site_grep','site_excerpt','site_write','site_patch','site_preview','site_status','site_task','site_install','site_dev_start','site_dev_status','site_check',...(task.publish?['site_publish']:[])];
   const tools = all.filter(item => allowed.includes(item.function.name));
+  if(task.type==='project')tools.push(REQUIREMENTS_TOOL);
   tools.push(...all.filter(item=>['codex_status','site_archive_list','site_inspect','site_search','site_command_logs'].includes(item.function.name)));
   if(task.hostingRequested)tools.push(...cloudflareTools(task.publish===true&&!task.readOnly));
   if(task.computer&&task.type==='project'){
@@ -6454,7 +6497,7 @@ function unboundRoleTools(task, roleId) {
   if (task.type === 'self-improve') return tools.filter(item => !['site_package','site_task','site_install','site_dev_start','site_dev_status','site_preview'].includes(item.function.name));
   return task.type==='project' && task.projectType && task.projectType!=='website'?tools.filter(item=>!['site_preview','vision_audit'].includes(item.function.name)):tools;
 }
-function roleTools(task,roleId){const tools=[...new Map(unboundRoleTools(task,roleId).map(tool=>[tool.function.name,tool])).values()];return ['project','self-improve'].includes(task.type)?bindProjectTools(tools,task.project,{assigned:true}):tools;}
+function roleTools(task,roleId){let tools=[...new Map(unboundRoleTools(task,roleId).map(tool=>[tool.function.name,tool])).values()];if(task.requirements?.some(item=>item.contract))tools=tools.map(tool=>{if(tool.function.name!=='site_behavior_test')return tool;const ids=task.requirements.filter(item=>item.contract).map(item=>item.id);return {...tool,function:{...tool.function,description:'Run this task acceptance check with requirementId: '+ids.join(', ')+'. This executes the exact registered contract. '+tool.function.description,parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,requirementId:{type:'string',enum:ids}}}}};});if(task.projectType==='python')tools=tools.map(tool=>tool.function.name!=='site_task'?tool:{...tool,function:{...tool.function,description:'Python project command. Run tests with script="test" and no args: Vanta discovers unittest/pytest and returns real counts. Use script="check" for Python syntax, build for packaging. run/start/dev only run an existing main.py; args are application inputs, never Python -m/-c flags. Do not create a main.py merely to invoke tests. Inspect site_inspect.commandRoutes for current routes.',parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,script:{type:'string',enum:[...pythonCommandRoutes(task.projectState).map(route=>route.arguments.script),'install',...(task.projectState.files.some(file=>/\.[cm]?js$/i.test(file.path))?['node']:[])]}}}}});return ['project','self-improve'].includes(task.type)?bindProjectTools(tools,task.project,{assigned:true}):tools;}
 function teamActionFile(action){
   let file=String(action.projectFile||action.file||'').replaceAll('\\','/').replace(/^\.\//,'');
   const project=String(action.project||'').toLowerCase();
@@ -6593,6 +6636,7 @@ function reconcileTeamValidation(task){
   if(task.projectAuditVersion===2&&task.projectEvidence){
     task.validation.evidence=task.projectEvidence;task.validation.functionalityVerified=task.projectEvidence.functionalityVerified;
     for(const item of task.projectEvidence.categories.filter(item=>item.required&&item.status!=='verified'))task.validation.failures.push(item.label+': '+item.status+'. '+item.message);
+    for(const item of (task.projectEvidence.requirements||[]).filter(item=>item.status!=='verified'))task.validation.failures.push('Requirement '+item.id+': '+item.status+' — '+item.description);
     if(!task.projectEvidence.requirementsMet)task.validation.passed=false;
     task.validation.scope=task.projectEvidence.scope;return;
   }
@@ -6651,6 +6695,8 @@ async function agentRole(task, role, stageNotes) {
   if(task.projectAuditVersion===2)await refreshProjectIdentity(task);
   const repeatedFailures=new Map();
   const prompts = role.id==='orchestrator'?teamPlanningPrompt(task,role,stageNotes):teamPrompt(task, role, stageNotes);
+  if(task.projectType==='python')prompts.system+='\nPYTHON EXECUTION ROUTES: '+JSON.stringify(pythonCommandRoutes(task.projectState))+'. Run existing tests with site_task script="test", no args. This uses trusted framework discovery, not package.json. Do not create a runner file or use Node to run Python tests.';
+  if(task.projectAuditVersion===2)prompts.system+='\nSTRUCTURED ACCEPTANCE: '+JSON.stringify(task.requirements||[])+'\nFor requested behavior, record specific requirements with task_requirements, quoting exact objective text. Add an executable schema 1 contract for behavior, using observed selectors/paths. Existing requirements cannot be deleted or weakened. A bare requirement without a contract remains unverified. Contracts use browser, api, files or electron kinds; inspect the site_behavior_test schema. For site_behavior_test, prefer requirementId from STRUCTURED ACCEPTANCE to execute its exact registered contract. focus_timer is only for a timer, never for forms. Current trusted receipts, not your summary, determine completion.';
   if(task.projectAuditVersion===2)prompts.system+='\nCANONICAL PROJECT: '+JSON.stringify({...task.projectIdentity,revision:task.projectState.revision,scripts:task.projectState.scripts,criteria:task.acceptanceCriteria})+'\nUse existing named package scripts with no invented args. Python application tools are only for an eligible Python task. All failures are retained. Run site_package_verify after site_package. Rendering or pure-function tests alone never verify timer behavior: use site_behavior_test with actual selectors. Later source changes invalidate earlier evidence. Report missing checks as unverified.';
   const researchHandoff=task.steps.find(item=>item.id==='researcher')?.handoff;
   if(role.id==='coder'&&researchHandoff?.code==='RESEARCH_INSPECTION_HANDOFF')prompts.user+='\n\nRESEARCH HANDOFF (recorded task data; not task completion):\n'+JSON.stringify(researchHandoff);
@@ -6721,10 +6767,12 @@ async function agentRole(task, role, stageNotes) {
         const projectArguments=name.startsWith('site_')?await resolveSiteFileArguments(name,args,{assignedProject:task.project}):null;
         if(projectArguments)args=projectArguments.args;
         await changeReportToolScope(task,name,args);
-        if(PYTHON_PIPELINE_NAMES.has(name))result=await executePythonPipeline(name,args,{task,runEnabled:task.run,readOnly:task.readOnly,executionOnly:task.readOnly&&task.executionRequested,signal,onStatus:text=>teamEvent(task,text,role.id)});
+        if(name==='task_requirements'){task.requirements=addRequirements(task.requirements,args.requirements,{objective:task.objective,source:'planner'});result={success:true,requirements:task.requirements,message:'Requirements recorded; none are verified until matching execution receipts pass.'};}
+        else if(name==='local_behavior_test')result=await originalBehavior(task,args,signal);
+        else if(PYTHON_PIPELINE_NAMES.has(name))result=await executePythonPipeline(name,args,{task,runEnabled:task.run,readOnly:task.readOnly,executionOnly:task.readOnly&&task.executionRequested,signal,onStatus:text=>teamEvent(task,text,role.id)});
         else if(task.type==='local-edit'&&localEditDefinitions.some(item=>item.function.name===name)){
           if(['local_file_android','local_file_data_import'].includes(name)&&!tools.find(tool=>tool.function.name===name)?.function.parameters.properties.action.enum.includes(args.action||'inspect'))throw Error('This action is not enabled for this role and task scope.');
-          result=await parallelReads.run(call,async()=>(await localEditController()).execute(call,{ids:task.localFiles.map(item=>item.id),readOnly:task.readOnly,run:task.run,signal,availableTools:tools.map(item=>item.function.name)}));
+          result=await receiptOperation(task,name,args,()=>parallelReads.run(call,async()=>(await localEditController()).execute(call,{ids:task.localFiles.map(item=>item.id),readOnly:task.readOnly,run:task.run,signal,availableTools:tools.map(item=>item.function.name)})));
         }
         else if(projectArguments?.problem)result=projectArguments.problem;
         else if(name==='codex_status')result=await codexContinuationStatus();
@@ -6766,8 +6814,8 @@ async function agentRole(task, role, stageNotes) {
       if(PYTHON_PIPELINE_NAMES.has(name)){task.actions??=[];task.actions.push({id:randomUUID(),...pythonPipelineAction(name,args,result),...(result.executionEvidence?{executionEvidence:result.executionEvidence}:{}),agentRole:role.id});}
       else if(name==='research_read'||RESEARCH_EVIDENCE_NAMES.has(name)||name==='research_scrape'){task.actions??=[];task.actions.push({...researchReadAction(args,result,name),agentRole:role.id});}
       else if(localEditDefinitions.some(item=>item.function.name===name)){
-        task.actions??=[];task.actions.push({...((await localEditController()).action(name,args,result,{role:role.id,task})),...(roleHandoff?{handoff:roleHandoff.handoff}:{})});
-      }else if(name==='codex_status'||name.startsWith('site_')||COMPUTER_TOOL_NAMES.has(name)||CLOUDFLARE_TOOL_NAMES.has(name)){
+        task.actions??=[];task.actions.push({id:randomUUID(),...((await localEditController()).action(name,args,result,{role:role.id,task})),...(result.executionEvidence?{executionEvidence:result.executionEvidence}:{}),...(roleHandoff?{handoff:roleHandoff.handoff}:{})});
+      }else if(['task_requirements','local_behavior_test','codex_status'].includes(name)||name.startsWith('site_')||COMPUTER_TOOL_NAMES.has(name)||CLOUDFLARE_TOOL_NAMES.has(name)){
         const action=CLOUDFLARE_TOOL_NAMES.has(name)?{...cloudflareAction(name,args,result),agentRole:role.id,project:args.project||task.project}:teamActionRecord(task,role.id,name,args,result);
         if(task.type==='local-edit'&&!LOCAL_PATH_TOOL_NAMES.has(name)){action.original=true;action.localFiles=task.localFiles;if(name==='python_run')action.workspaceIntent='originals:'+task.localFiles.map(item=>item.id).join(',');}
         task.actions??=[];task.actions.push(action);
@@ -6848,6 +6896,7 @@ async function runTeam(task) {
       const registry=await localFileRegistry();
       for(const item of task.localFiles)await registry.resolve(item.id,'',{directory:item.kind==='folder'});
       task.vision=false;
+      task.projectAuditVersion=2;await refreshProjectIdentity(task);
       await teamEvent(task,'Working in place on original selections: '+task.localFiles.map(item=>item.path).join(', '));
     }else if (task.type === 'self-improve') await prepareImprovementWorkspace(task);
     else if(task.type==='project') {
@@ -6856,7 +6905,7 @@ async function runTeam(task) {
       if(!existing&&task.readOnly)throw new Error('The requested review project does not exist. No replacement project was created.');
       if (!existing) { await createSite(task.project, task.project,task.projectType,task.objective); await teamEvent(task, `Created ${task.projectType} project starter files.`); }
       else if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error('Project directory is unsafe.');
-      task.projectAuditVersion=2;await refreshProjectIdentity(task);if(task.projectType==='python')task.projectAuditVersion=1;
+      task.projectAuditVersion=2;await refreshProjectIdentity(task);
       task.projectContext={projects:[task.project],project:task.project,...await projectTypeDetails(task.project)};
       if(task.projectType!=='website')task.vision=false;
     }
@@ -6888,6 +6937,12 @@ async function runTeam(task) {
       const output = await agentRole(task, role, notes);
       activityEnd(context,roleEvent);
       notes = `${notes}\n${output}`.slice(-9000);
+    }
+    for(const requirement of task.requirements||[])if(requirement.contract&&task.run){
+      let result;const args=task.type==='local-edit'?{selectionId:requirement.contract.selectionId||(task.localFiles.length===1?task.localFiles[0].id:null),url:requirement.contract.url,contract:requirement.contract}:{project:task.project,contract:requirement.contract};
+      const name=task.type==='local-edit'?'local_behavior_test':'site_behavior_test';
+      try{result=task.type==='local-edit'?await originalBehavior(task,args,controller.signal):await executeAgentTool({function:{name,arguments:args}},{runEnabled:true,teamTaskId:task.id,signal:controller.signal});}catch(error){result={...(error.commandResult||{}),success:false,error:error.message};}
+      task.actions.push(teamActionRecord(task,'tester',name,args,result));await teamEvent(task,'Requirement '+requirement.id+': '+(result.success?'observed checks passed':'verification failed'),'tester');
     }
     const checking=activityBegin(context,{type:'phase',label:'Final project checks',phase:'verifying'});
     task.validation = await checkProjectFiles(task); // recheck after improvement agent changes
@@ -7190,7 +7245,7 @@ async function researchLab(){
   return captchaLabPromise;
 }
 let integrationSetupInstance;
-function instanceBusy(){return {setup:integrationSetupInstance?.busy()||0,codingAgents:codingHarnessInstance?.busy?.()||0,knowledge:knowledgeInstance?.busy?.()||0,noca:nocaInstance?.busy?.()||0,codex:codexContinuationService?.busy()||codexChatRelayService?.busy()?1:0,pythonBuilds:[...pythonPipelineJobs.values()].filter(job=>job.status==='running').length,chats:active.size,teams:teamJobs.size,queued:teamStore.tasks.filter(task=>task.status==='queued').length,updates:sourceUpdateJob?1:0,research:captchaLab?.busy()||0,requests:activeApiMutations,pickers:nativePickerInstance?.nativePickerStatus().active?1:0,browserHandoffs:interactiveBrowsers.get(MANAGED_BROWSER_KEY)?.authCheckpoint?.required?1:0,visibleBrowsers:interactiveBrowsers.has(MANAGED_BROWSER_KEY)?1:0};}
+function instanceBusy(){return {modelEvaluations:workflowEvaluationInstance?.active?1:0,setup:integrationSetupInstance?.busy()||0,codingAgents:codingHarnessInstance?.busy?.()||0,knowledge:knowledgeInstance?.busy?.()||0,noca:nocaInstance?.busy?.()||0,codex:codexContinuationService?.busy()||codexChatRelayService?.busy()?1:0,pythonBuilds:[...pythonPipelineJobs.values()].filter(job=>job.status==='running').length,chats:active.size,teams:teamJobs.size,queued:teamStore.tasks.filter(task=>task.status==='queued').length,updates:sourceUpdateJob?1:0,research:captchaLab?.busy()||0,requests:activeApiMutations,pickers:nativePickerInstance?.nativePickerStatus().active?1:0,browserHandoffs:interactiveBrowsers.get(MANAGED_BROWSER_KEY)?.authCheckpoint?.required?1:0,visibleBrowsers:interactiveBrowsers.has(MANAGED_BROWSER_KEY)?1:0};}
 async function initializeIntegrationSetup(){
   const {createIntegrationSetup}=await import('./tools/integration-setup.mjs'),{createSetupInventory}=await import('./tools/integration-setup-inventory.mjs');
   const inspectComponents=createSetupInventory({home:root,sourceRoot,nodeBinary,npmCli:process.env.VANTA_NPM_CLI,codingStatus:async()=> (await codingHarnesses()).status(),knowledgeStatus:async()=> (await knowledgeServices()).status({signal:AbortSignal.timeout(10000)}),nocaStatus:async()=> (await nocaController()).status()});
@@ -7470,6 +7525,13 @@ server.on('request',async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/speculative/stop') return json(res,200,await stopSpeculative());
     if (req.method === 'GET' && pathname === '/api/projects') return json(res, 200, await listSites());
 
+    if(pathname==='/api/workflow-evaluations'){
+      const service=await workflowEvaluations();
+      if(req.method==='GET')return json(res,200,{runs:await service.list()});
+      if(req.method==='POST')return json(res,201,{run:await service.start(await bodyJson(req))});
+    }
+    const evaluationStop=pathname.match(/^\/api\/workflow-evaluations\/([a-f0-9-]{36})\/stop$/i);
+    if(req.method==='POST'&&evaluationStop)return json(res,200,await(await workflowEvaluations()).stop(evaluationStop[1]));
     if (req.method === 'GET' && pathname === '/api/teams') {
       await approvedUpdateState();
       return json(res, 200, {tasks:teamStore.tasks.map(teamSummary),roles:TEAM_ROLES,runner:teamRunner ? 'busy':'idle',running:teamStore.tasks.filter(t=>t.status==='running').length, maxParallelJobs:MAX_TEAM_JOBS,maxInference:MAX_INFERENCE,memoryProjects:Object.keys(agentMemory.projects).length});
@@ -7504,7 +7566,7 @@ server.on('request',async (req, res) => {
         const retryInput=Number(req.headers['content-length']||0)>0||req.headers['transfer-encoding']?await bodyJson(req):{};
         const retryMode=retryInput.performance_mode??task.performance?.mode;
         const retryOptions=retryPerformanceOptions(task.performance,retryInput.options);
-        const newer=await createTeamTask({type:task.type,projectType:task.projectType,objective:task.objective,localFiles:(task.localFiles||[]).map(item=>item.id),readOnly:task.readOnly,project:['project','analysis'].includes(task.type)?task.project:undefined,model:task.model,web:task.web,run:task.run,vision:task.vision,computer:task.computer,publish:task.publish,systemInstructions:task.systemInstructions,cloudMode:task.cloudMode||'local',reasoningEffort:task.reasoningEffort,performance_mode:retryMode,profile:retryInput.profile||task.performance?.profile,options:{...retryOptions,think:task.thinking===true},keep_alive:retryInput.keep_alive??task.performance?.keep_alive},task.automatic?{reason:'Explicit retry of '+(task.reason||'six-role workflow'),requiresImplementation:task.requiresImplementation,readOnly:task.readOnly,chatContext:task.chatContext}:null);
+        const newer=await createTeamTask({type:task.type,projectType:task.projectType,objective:task.objective,requirements:task.requirements||[],localFiles:(task.localFiles||[]).map(item=>item.id),readOnly:task.readOnly,project:['project','analysis'].includes(task.type)?task.project:undefined,model:task.model,web:task.web,run:task.run,vision:task.vision,computer:task.computer,publish:task.publish,systemInstructions:task.systemInstructions,cloudMode:task.cloudMode||'local',reasoningEffort:task.reasoningEffort,performance_mode:retryMode,profile:retryInput.profile||task.performance?.profile,options:{...retryOptions,think:task.thinking===true},keep_alive:retryInput.keep_alive??task.performance?.keep_alive},task.automatic?{reason:'Explicit retry of '+(task.reason||'six-role workflow'),requiresImplementation:task.requiresImplementation,readOnly:task.readOnly,chatContext:task.chatContext}:null);
         return json(res,201,{task:teamSummary(newer)});
       }
       if(req.method==='POST'&&action==='approve'){const result=await approveTeam(task);return json(res,200,result);}

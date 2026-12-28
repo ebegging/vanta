@@ -123,7 +123,7 @@ test('a real successful same-command run with supplied input resolves the histor
   const task=await f.task('input-fixed','Run the safe Python fixture using the selected.json argument.');
   assert.equal(task.status,'completed');assert.equal(task.validation.passed,true);assert.deepEqual(task.pendingToolActions,[]);
   assert.equal(task.actions[0].success,false);assert.equal(task.actions[0].status,'needs_input');assert.equal(task.actions[1].success,true);assert.equal(task.actions[1].launched,true);
-  assert.equal(await readFile(path.join(folder,'ran.txt'),'utf8'),'selected.json');assert.equal(task.validation.scope,'checks_passed_behavior_unverified');
+  assert.equal(await readFile(path.join(folder,'ran.txt'),'utf8'),'selected.json');assert.equal(task.projectAuditVersion,2);assert.equal(task.validation.functionalityVerified,false);assert.equal(task.actions[0].recovery.classification,'supplied_required_input');assert.match(task.validation.evidence.sourceRevision,/^[a-f0-9]{64}$/);
 });
 
 test('a blocked patch remains incomplete after an unrelated write and resolves only on the same file',pythonOptions,async t=>{
@@ -266,4 +266,13 @@ test('a managed application that crashes after the initial running probe blocks 
   const task=await f.task('late-crash','Start the local Python fixture and inspect its runtime state.');assert.equal(task.status,'needs_fixes');assert.equal(task.validation.passed,false);
   const action=task.actions.find(action=>action.tool==='site_task');assert.equal(action.launched,true);assert.equal(action.status,'failed');assert.equal(action.running,false);assert.equal(action.exitCode,1);assert.match(action.diagnostics,/controlled late crash/);assert.ok(action.startedAt);
   assert.ok(task.pendingToolActions.some(pending=>pending.tool==='site_task'&&pending.script==='start'));assert.match(task.result,/^Workflow incomplete/);
+});
+
+test('planner requirements persist and final execution verifies their exact contract',async t=>{
+ const f=await fixture(t);await f.project('requirement-fixture',{'saved.json':'{"value":1}'},'application');
+ const objective='Change the saved value to seven and verify the saved file.';
+ const contract={schema:1,kind:'files',steps:[{action:'file',file:'saved.json',json:true,field:['value'],equals:7}]};
+ f.setPlan((role,results,payload)=>{assert.ok(payload.tools.some(item=>item.function.name==='task_requirements'));if(results.length)return [];if(role==='Orchestrator')return [call('task_requirements',{requirements:[{id:'saved-seven',description:'Saved value is seven',quote:'saved value to seven',contract}]})];if(role==='Coding agent')return [call('site_write',{project:'requirement-fixture',file:'saved.json',content:'{"value":7}'})];if(role==='Testing agent'){const schema=payload.tools.find(item=>item.function.name==='site_behavior_test');assert.deepEqual(schema.function.parameters.properties.requirementId.enum,['saved-seven']);return [call('site_behavior_test',{project:'requirement-fixture',requirementId:'saved-seven'})];}return [];});
+ const task=await f.task('requirement-fixture',objective);assert.equal(task.status,'completed',JSON.stringify(task.validation));assert.equal(task.requirements[0].source,'planner');assert.equal(task.validation.evidence.requirements[0].status,'verified');assert.equal(task.validation.evidence.requirements[0].receiptIds.length,1);
+ await f.restart();const reloaded=(await f.api('/api/teams/'+task.id)).data.task;assert.deepEqual(reloaded.requirements,task.requirements);assert.deepEqual(reloaded.validation.evidence.requirements,task.validation.evidence.requirements);
 });

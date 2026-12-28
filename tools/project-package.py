@@ -5,6 +5,8 @@ import os
 import pathlib
 import sys
 import zipfile
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from package_secret_scan import scan_archive
 
 
 def identity(info):
@@ -59,6 +61,7 @@ def run(spec):
                     versions[name] = identity(opened)
                     entries.append(dict(file=name, bytes=before.st_size, sha256=digest.hexdigest()))
         with zipfile.ZipFile(temporary, 'r') as archive:
+            secret_scan = scan_archive(archive)
             if archive.namelist() != spec['files']:
                 raise RuntimeError('Archive membership mismatch')
             for entry in entries:
@@ -80,7 +83,7 @@ def run(spec):
         os.link(temporary, destination)
         return dict(success=True, verified=True, status='completed', fileCount=len(entries),
                     entries=entries, bytes=destination.stat().st_size, sha256=digest.hexdigest(),
-                    verification='all_members_crc_and_sha256')
+                    verification='all_members_crc_and_sha256', secretScan=secret_scan)
     finally:
         temporary.unlink(missing_ok=True)
 

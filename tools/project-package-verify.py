@@ -6,6 +6,8 @@ import pathlib
 import stat
 import sys
 import zipfile
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from package_secret_scan import scan_archive
 
 
 def digest(stream):
@@ -40,6 +42,7 @@ def run(spec):
                     raise ValueError('Unsafe or self-containing archive member: ' + name)
             if len(set(names)) != len(names) or set(names) != set(expected):
                 raise ValueError('Archive membership does not match current eligible project files')
+            secret_scan = scan_archive(archive)
             for name in expected:
                 source = root.joinpath(*name.split('/'))
                 cursor = source
@@ -63,7 +66,7 @@ def run(spec):
         if version(raw) != before:
             raise ValueError('Archive changed during verification')
     return dict(success=True, verified=True, fileCount=len(entries), entries=entries,
-                sha256=archive_hash, verification='independent_current_source_members_crc_sha256')
+                sha256=archive_hash, verification='independent_current_source_members_crc_sha256', secretScan=secret_scan)
 
 
 if __name__ == '__main__':

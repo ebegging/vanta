@@ -132,12 +132,13 @@
     if(type==='self-improve'&&!window.confirm('Create an isolated candidate copy of Vanta for AI changes? Production files will remain untouched until you explicitly approve a validated patch.'))return;
     state.submitting=true;updateTeamModelLabel();
     try{
+      const requirements=JSON.parse($('#team-requirements')?.value.trim()||'[]');
       const globalPerf=window.VantaHardware?.getSettings?.()||{};
       const capabilities=window.VantaCapabilities?.getSettings?.()||{};
       const requestedProfile=ids.profile.value;
       const automatic=globalPerf.performance_mode==='auto',useOverrides=automatic||globalPerf.profile===requestedProfile;
-      const result=await api('/api/teams','POST',{objective,type,...(type==='self-improve'?{}:{project,projectType:ids.projectType.value}),model,cloudMode,web:ids.web.checked,run:ids.run.checked,vision:!ids.vision.disabled&&ids.vision.checked,performance_mode:globalPerf.performance_mode||'manual',profile:automatic?globalPerf.profile:requestedProfile,keep_alive:useOverrides?globalPerf.keep_alive:undefined,options:{...(useOverrides?{num_ctx:globalPerf.num_ctx,num_thread:globalPerf.num_thread,num_gpu:globalPerf.num_gpu}:{}),think:capabilities.think!==false}});
-      state.selected=result.task.id;ids.objective.value='';
+      const result=await api('/api/teams','POST',{objective,type,requirements,...(type==='self-improve'?{}:{project,projectType:ids.projectType.value}),model,cloudMode,web:ids.web.checked,run:ids.run.checked,vision:!ids.vision.disabled&&ids.vision.checked,performance_mode:globalPerf.performance_mode||'manual',profile:automatic?globalPerf.profile:requestedProfile,keep_alive:useOverrides?globalPerf.keep_alive:undefined,options:{...(useOverrides?{num_ctx:globalPerf.num_ctx,num_thread:globalPerf.num_thread,num_gpu:globalPerf.num_gpu}:{}),think:capabilities.think!==false}});
+      state.selected=result.task.id;ids.objective.value='';if($('#team-requirements'))$('#team-requirements').value='';
       await refresh(true);show(strataModel(model)&&!['sol','astra'].includes(cloudMode)?'Team task queued. Six roles work in order; local Strata processes one model request at a time.':'Team task queued. Six roles work in order; up to four different projects run concurrently.');
     }catch(e){show(e.message);}finally{state.submitting=false;updateTeamModelLabel();}
   });
@@ -243,6 +244,7 @@
       if(task.completionAudit?.historical)v.append(el('p','',task.completionAudit.reviewRequired?'Historical verification needs review. Only saved evidence was examined; application workflows were not rerun.':'Historical checks were reviewed from saved evidence; application behavior remains unverified.'));
       if(task.validation.evidence){
         const audit=task.validation.evidence,group=el('div','team-validation-group');
+        for(const requirement of audit.requirements||[])group.append(el('p','',`${requirement.description}: ${requirement.status}. Evidence: ${requirement.receiptIds.join(', ')||'none'}`));
         group.append(el('strong','','Evidence for current source revision '+audit.sourceRevision.slice(0,12)));
         for(const item of audit.categories){
           group.append(el('p','',`${item.label}: ${item.status}${item.required?' · required':''}. ${item.message}`));
@@ -384,6 +386,17 @@
   ids.type.dispatchEvent(new Event('change'));
 })();
 
+// Repeatable local model evaluations; fixture outcomes are independently checked.
+(() => {
+ const start=document.querySelector('#evaluation-start'),output=document.querySelector('#evaluation-results');if(!start||!output)return;
+ const node=(tag,text)=>{const item=document.createElement(tag);item.textContent=text;return item;};
+ async function request(url,body){const response=await fetch(url,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const value=await response.json();if(!response.ok)throw Error(value.error||'Evaluation request failed.');return value;}
+ async function refresh(){const {runs}=await request('/api/workflow-evaluations');output.replaceChildren();start.disabled=runs.some(run=>run.status==='running');for(const run of runs.slice(0,6)){const group=node('details','');group.append(node('summary',`${run.model} · ${run.status} · ${run.passed??0}/${run.total??run.cases.length} passed`));group.append(node('p',run.scope));for(const item of run.cases)group.append(node('p',`${item.id}: ${item.status} · ${Math.round((item.durationMs||0)/1000)}s · ${item.toolCalls||0} actions · ${item.failedActions||0} failed · independent result ${item.independentVerified===true?'verified':'not verified'}${item.error?' · '+item.error:''}`));if(run.error)group.append(node('p',run.error));if(run.status==='running'){const stop=node('button','Stop evaluation');stop.type='button';stop.className='team-action';stop.onclick=()=>request(`/api/workflow-evaluations/${run.id}/stop`,{}).then(refresh).catch(show);group.append(stop);}output.append(group);}}
+ function show(error){output.append(node('p',error.message));start.disabled=false;}
+ start.addEventListener('click',async()=>{start.disabled=true;try{await request('/api/workflow-evaluations',{model:document.querySelector('#composer-model')?.value});await refresh();}catch(error){show(error);}});
+ document.querySelector('#evaluation-refresh')?.addEventListener('click',()=>refresh().catch(show));
+ setInterval(()=>{if(!document.hidden&&!document.querySelector('#teams-view')?.hidden)refresh().catch(show);},5000);
+})();
 // Optional local llama.cpp backend configuration (runs on explicit user action).
 (() => {
   'use strict';

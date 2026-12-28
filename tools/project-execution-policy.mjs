@@ -1,6 +1,7 @@
 import path from 'node:path';
 import {lstat,readdir,readFile,realpath} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
 
 const hash=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
 const ignored=new Set(['node_modules','.git','.vanta-runtime','.venv','venv','__pycache__','.pytest_cache','dist','build','coverage','backups']);
@@ -44,29 +45,39 @@ export function commandPlan(state,script,args=[]){
  return {allowed:true,operationIdentity,route:route||null};
 }
 export function pythonEligibility(state,objective=''){
- const primary=state.projectType==='python';
+ const primary=state.projectType==='python'||state.projectType==='originals'&&state.pythonPrimary===true;
  const source=state.files.some(file=>/\.pyw?$/i.test(file.path)&&!file.path.startsWith('scripts/package'));
  const requirement=/\b(?:python (?:backend|service|application|program|source|tests?)|(?:test|run|debug|fix|inspect|build|package|compile)\s+(?:the\s+)?python|pyinstaller|nuitka|cx[_ -]?freeze)\b/i.test(objective)||state.pythonFiles.some(file=>objective.includes(file));
  return {allowed:primary||source&&requirement,primary,source,requirement};
 }
+export function pythonCommandRoutes(state){return ['check','test','build',...(state.files.some(file=>file.path==='main.py')?['run','start','dev']:[])].map(script=>({name:'site_task',arguments:{project:state.project,script}}));}
+export function pythonCommandPlan(state,script,args=[]){
+ const routes=pythonCommandRoutes(state),testIntent=['test','pytest','unittest'].includes(script)||script==='node'&&args.some(arg=>/unittest|pytest|--test/.test(arg));
+ const operationIdentity={projectId:state.projectId,key:'site_task:'+JSON.stringify({project:state.project,script:testIntent?'test':script,...(!testIntent&&args.length?{args}: {})})};
+ const supported=routes.some(route=>route.arguments.script===script)||script==='install'||script==='node'&&state.files.some(file=>/\.[cm]?js$/i.test(file.path));
+ if(supported&&(!args.length||['run','start','dev','node'].includes(script)))return {allowed:true,operationIdentity};
+ return {allowed:false,operationIdentity,response:{success:false,recoverable:true,status:'needs_context',code:'PROJECT_COMMAND_SCHEMA',executed:false,launched:false,project:state.project,script,args,operationIdentity,supportedRoutes:routes,nextTool:testIntent?{name:'site_task',arguments:{project:state.project,script:'test'}}:{name:'site_inspect',arguments:{project:state.project}},message:'Python tests use site_task script="test" with no args; Vanta selects the installed test framework and records real test counts. check/build also use fixed commands. run/start/dev require an existing main.py and take application arguments only. No command was executed.'}};
+}
 export function createProjectExecutionPolicy({projectFolder,inspectType,privateName=()=>false}={}){
  const cache=new Map();
- async function snapshot(project){
-  const folder=await realpath(await projectFolder(project)),type=await inspectType(project),files=[],pythonFiles=[];
+ async function snapshot(project,{originalPath,kind}={}){
+  const original=originalPath?await realpath(originalPath):null;
+  const folder=original?(kind==='file'?path.dirname(original):original):await realpath(await projectFolder(project)),type=original?{projectType:'originals',evidence:['Explicit selected original'],manifestPresent:false}:await inspectType(project),files=[],pythonFiles=[];
   async function walk(relative=''){
    for(const entry of (await readdir(path.join(folder,relative),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){
     const name=relative?relative+'/'+entry.name:entry.name;
-    if(entry.isSymbolicLink()||ignored.has(entry.name)||privateName(entry.name)||/\.(?:zip|apk|7z|gz|log|tmp|bak)$/i.test(entry.name)||entry.name.startsWith('.vanta-package-'))continue;
+    if(original&&kind==='file'&&path.join(folder,name)!==original)continue;
+    if(entry.isSymbolicLink()||(!(original&&kind==='file')&&(ignored.has(entry.name)||privateName(entry.name)||/\.(?:zip|apk|7z|gz|log|tmp|bak)$/i.test(entry.name)||entry.name.startsWith('.vanta-package-'))))continue;
     if(entry.isDirectory()){await walk(name);continue;}if(!entry.isFile())continue;
     const full=path.join(folder,name),before=await lstat(full,{bigint:true}),identity=[before.dev,before.ino,before.size,before.mtimeNs,before.ctimeNs].join(':');
-    let item=cache.get(full);if(!item||item.identity!==identity){const bytes=await readFile(full),after=await lstat(full,{bigint:true});if([after.dev,after.ino,after.size,after.mtimeNs,after.ctimeNs].join(':')!==identity)throw Error('Project source changed during revision capture: '+name);item={identity,sha256:createHash('sha256').update(bytes).digest('hex')};cache.set(full,item);}
+    let item=cache.get(full);if(!item||item.identity!==identity){const digest=createHash('sha256');for await(const bytes of createReadStream(full))digest.update(bytes);const after=await lstat(full,{bigint:true});if([after.dev,after.ino,after.size,after.mtimeNs,after.ctimeNs].join(':')!==identity)throw Error('Project source changed during revision capture: '+name);item={identity,sha256:digest.digest('hex')};cache.set(full,item);}
     files.push({path:name,sha256:item.sha256});if(/\.pyw?$/i.test(name))pythonFiles.push(name);
    }
   }
-  await walk();let pkg={};try{pkg=JSON.parse(await readFile(path.join(folder,'package.json'),'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
+  await walk();let pkg={};if(!original)try{pkg=JSON.parse(await readFile(path.join(folder,'package.json'),'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
   const scripts=pkg.scripts&&typeof pkg.scripts==='object'&&!Array.isArray(pkg.scripts)?Object.fromEntries(Object.entries(pkg.scripts).filter(([,v])=>typeof v==='string')):{};
   const {scripts:unusedScripts,...runtimePackage}=pkg;
-  const projectId=hash(process.platform==='win32'?folder.toLowerCase():folder);
+  const identityPath=original||folder,projectId=hash(process.platform==='win32'?identityPath.toLowerCase():identityPath);
   const operationFiles=files.map(file=>file.path==='package.json'?{...file,sha256:hash(runtimePackage)}:file);
   return {schema:1,project,projectId,projectType:type.projectType,typeEvidence:type.evidence,manifestPresent:type.manifestPresent,revision:hash(files),operationRevision:hash(operationFiles),files,pythonFiles,scripts};
  }

@@ -392,4 +392,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # A same-size edit within one timestamp tick can otherwise reuse stale pyc.
+    # Read current source without deleting any project's bytecode caches.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="vanta-test-bytecode-") as bytecode:
+        sys.pycache_prefix = bytecode
+        sys.dont_write_bytecode = True
+        raise SystemExit(main())

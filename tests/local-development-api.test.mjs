@@ -106,11 +106,11 @@ test('write permission does not bypass Run off for an Android build',async t=>{
  const result=await f.message(session,[item.id],'Build the selected Android source project.',{run:false});assert.equal(result.message.actions.find(action=>action.tool==='local_file_android').success,false);assert.deepEqual(await readdir(f.originals),[]);
 });
 
-test('six-role editing routes data imports to coding roles while keeping inspections available to other roles',async t=>{
+test('six-role editing shares authorized data and build tools while recording actual imports',async t=>{
  const f=await fixture(t),csv='id,label\n1,first\n';await writeFile(path.join(f.originals,'export.csv'),csv);const [item]=await f.select([f.originals]);
  f.setPlan(({body,role,results})=>{
   if(role==='Orchestrator')return [];
-  const edits=['Coding agent','Improvement agent'].includes(role);assert.deepEqual(actions(body,'local_file_data_import'),edits?['inspect','import']:['inspect']);const android=actions(body,'local_file_android');assert.equal(android.includes('build'),edits);assert.equal(android.includes('release'),edits);assert.equal(android.includes('test'),edits||role==='Testing agent');
+  assert.deepEqual(actions(body,'local_file_data_import'),['inspect','import']);assert.deepEqual(actions(body,'local_file_android'),['inspect','build','test','release']);
   if(role==='Coding agent'&&!results.length)return [tool('local_file_data_import',{id:item.id,file:'export.csv',action:'import',output:'normalized.json',expectedSha256:null})];
   if(role==='Coding agent')assert.equal(results[0].value.success,true);return [];
  });
@@ -128,8 +128,16 @@ test('team final validation detects an imported output changed after its success
  const result=await f.team([item.id],'Import the selected JSON into normalized.json and review the saved file.');assert.equal(changed,true);assert.equal(result.task.actions.find(action=>action.tool==='local_file_data_import').success,true,'The actual earlier save remains a successful historical receipt.');assert.equal(result.task.validation.passed,false,'A changed output cannot pass final verification.');assert.ok(result.task.validation.failures.some(failure=>failure.includes('contents changed')&&failure.includes('normalized.json')),JSON.stringify(result.task.validation));assert.equal(await readFile(output,'utf8'),'{"changedOutsideTheTool":true}','Validation must preserve the external edit.');assert.equal(await readFile(path.join(f.originals,'export.json'),'utf8'),'[{"id":"original"}]');
 });
 
-test('explicit test-only team work exposes Android test only to the tester and never enables imports or builds',async t=>{
+test('explicit test-only team work shares test tools without imports or builds and cannot pass unrun tests',async t=>{
  const f=await fixture(t);await writeFile(path.join(f.originals,'README.txt'),'Fixture source not changed.');const [item]=await f.select([f.originals]);
- f.setPlan(({body,role})=>{if(role==='Orchestrator')return [];assert.deepEqual(actions(body,'local_file_data_import'),['inspect']);assert.deepEqual(actions(body,'local_file_android'),role==='Testing agent'?['inspect','test']:['inspect']);return [];});
- const result=await f.team([item.id],'Run the tests for this program without changing its source.',{run:true});assert.equal(result.task.readOnly,true);assert.equal(result.task.executionRequested,true);assert.equal(result.task.status,'completed',result.task.error||JSON.stringify(result.task.validation));assert.equal(result.task.actions.length,0);assert.deepEqual(await readdir(f.originals),['README.txt']);
+ f.setPlan(({body,role})=>{if(role==='Orchestrator')return [];assert.deepEqual(actions(body,'local_file_data_import'),['inspect']);assert.deepEqual(actions(body,'local_file_android'),['inspect','test']);return [];});
+ const result=await f.team([item.id],'Run the tests for this program without changing its source.',{run:true});assert.equal(result.task.readOnly,true);assert.equal(result.task.executionRequested,true);assert.equal(result.task.status,'needs_fixes',result.task.error||JSON.stringify(result.task.validation));assert.equal(result.task.validation.evidence.categories.find(item=>item.category==='pure_function_tests').status,'unverified');assert.equal(result.task.actions.length,0);assert.deepEqual(await readdir(f.originals),['README.txt']);
+});
+
+test('original-file edits and behavior checks share current-revision receipts and exact requirements',async t=>{
+ const f=await fixture(t);await writeFile(path.join(f.originals,'saved.json'),'{"value":1}');const [item]=await f.select([f.originals]);
+ f.setPlan(({role,results})=>{if(role!=='Coding agent')return [];if(!results.length)return [tool('local_file_open',{id:item.id,file:'saved.json'})];if(results.length===1)return [tool('local_file_write',{id:item.id,file:'saved.json',content:'{"value":7}',expectedSha256:results[0].value.sha256})];return [];});
+ const objective='Update the saved value to seven and verify the result.',contract={schema:1,kind:'files',selectionId:item.id,steps:[{action:'file',file:'saved.json',json:true,field:['value'],equals:7}]};
+ const {task}=await f.team([item.id],objective,{run:true,requirements:[{id:'save',description:'Saved value equals seven',quote:'saved value to seven',contract}]});
+ assert.equal(task.status,'completed',JSON.stringify(task.validation));assert.equal(task.projectAuditVersion,2);assert.equal(task.validation.evidence.requirements[0].status,'verified');assert.equal(task.evidenceReceipts.find(receipt=>receipt.tool==='local_behavior_test').projectId,task.projectIdentity.projectId);assert.equal(task.actions.find(action=>action.tool==='local_file_write').executionEvidence.stable,false);assert.equal(await readFile(path.join(f.originals,'saved.json'),'utf8'),'{"value":7}');
 });

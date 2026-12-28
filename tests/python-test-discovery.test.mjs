@@ -180,6 +180,14 @@ test('Run permission blocks Python test imports before any test code executes',a
   const result=await f.run('permission-test',{run:false});assert.match(result.value.error,/Run permission|Enable Run|^This tool is not enabled for the current permissions\.$/);assert.equal(result.action.success,false);assert.equal(result.value.testReport,undefined,'A denied command must not claim test execution');assert.equal(await lstat(path.join(folder,'imported.txt')).catch(()=>null),null);
 });
 
+test('test execution reads repaired Python source even when same-timestamp bytecode is stale',async t=>{
+ const f=await fixture(t);if(!f)return;
+ const folder=await f.project('stale-bytecode',{'main.py':'pass\n','subject.py':'value=1\n','test_current.py':'import unittest\nimport subject\nclass Current(unittest.TestCase):\n def test_current(self):\n  self.assertEqual(subject.value,2)\n'});
+ const code='import os,pathlib,py_compile,sys\np=pathlib.Path(sys.argv[1]);s=p.stat();py_compile.compile(str(p),doraise=True);p.write_text("value=2\\n");os.utime(p,ns=(s.st_atime_ns,s.st_mtime_ns))';
+ const seed=spawnSync(python,['-I','-c',code,path.join(folder,'subject.py')],{windowsHide:true,encoding:'utf8'});assert.equal(seed.status,0,seed.stderr);
+ passed(await f.run('stale-bytecode'),'unittest',1);
+});
+
 test('stopping test execution kills the owned Python process and never emits a passing result',async t=>{
   const f=await fixture(t);if(!f)return;
   const folder=await f.project('cancel-test',{'main.py':'pass\n','test_slow.py':'import unittest,time,os\nfrom pathlib import Path\nclass Slow(unittest.TestCase):\n def test_slow(self):\n  Path("test-pid.txt").write_text(str(os.getpid()))\n  time.sleep(30)\n  Path("late.txt").write_text("must not finish")\n'});
