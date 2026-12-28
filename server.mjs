@@ -3879,7 +3879,8 @@ async function receiptOperation(task,name,args,operation){
  if(task?.projectAuditVersion!==2)return await operation();
  const before=await refreshProjectIdentity(task);let result,failure;
  try{result=await operation();}catch(error){failure=error;result={...(error.commandResult||{}),success:false,error:error.message,code:error.code};}
- retainProjectReceipt(task,before,await taskSourceSnapshot(task),name,result,{operationIdentity:{key:name+':'+JSON.stringify(args),projectId:before.projectId},script:args.script});
+ const identity=JSON.stringify(args,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)?Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])):item);
+ retainProjectReceipt(task,before,await taskSourceSnapshot(task),name,result,{operationIdentity:{key:name+':'+identity,projectId:before.projectId},script:args.script});
  if(failure){failure.commandResult=result;throw failure;}return result;
 }
 const REQUIREMENTS_TOOL={type:'function',function:{name:'task_requirements',description:'Record specific acceptance requirements with an exact quote from the user objective. Add only; existing requirements cannot be weakened. Application behavior requires a schema 1 executable contract (browser, api, files or electron). Each requirement is linked to current-revision execution evidence. No model statement counts as proof.',parameters:{type:'object',required:['requirements'],properties:{requirements:{type:'array',items:{type:'object',properties:{id:{type:'string'},description:{type:'string'},quote:{type:'string'},category:{type:'string'},contract:{type:'object'}},required:['id','description','quote']}}}}}};
@@ -4961,7 +4962,14 @@ async function pythonTarget(args={},options={}){
 }
 function pythonFolderOverlap(a,b){const x=path.resolve(a).toLowerCase(),y=path.resolve(b).toLowerCase();return x===y||x.startsWith(y+path.sep)||y.startsWith(x+path.sep);}
 async function executePythonPipeline(name,args,context={}){
- return await receiptOperation(context.task,name,args,()=>executePythonPipelineRaw(name,args,context));
+ let argumentCorrection=null;
+ const assigned=context.task?.type!=='local-edit'?context.task?.project:null;
+ if(assigned&&!args.selectionId&&typeof args.project==='string'&&args.project!==assigned&&args.project.trim().toLowerCase().replaceAll('_','-')===assigned){
+  argumentCorrection={reason:'assigned_project_separator',originalProject:args.project,project:assigned,message:'Used the exact assigned project after normalizing its case and underscore separators. No other project was selected.'};args={...args,project:assigned};
+ }
+ const result=await receiptOperation(context.task,name,args,()=>executePythonPipelineRaw(name,args,context));
+ if(argumentCorrection)result.argumentCorrection=argumentCorrection;
+ return result;
 }
 async function executePythonPipelineRaw(name,args,context={}){
  const denied=await rejectPythonRoute(name,args,context);if(denied)return denied;
@@ -7008,7 +7016,7 @@ async function agentRole(task, role, stageNotes) {
       if(RESEARCH_TOOL_NAMES.has(name))result=researchOutcome(name,result);
       if(!parallelReads.has(call))activityToolResult(context,activityEvent,args,result);
       step.calls=toolCalls;
-      if(PYTHON_PIPELINE_NAMES.has(name)){task.actions??=[];task.actions.push({id:randomUUID(),...pythonPipelineAction(name,args,result),...(result.executionEvidence?{executionEvidence:result.executionEvidence}:{}),agentRole:role.id});}
+      if(PYTHON_PIPELINE_NAMES.has(name)){task.actions??=[];task.actions.push({id:randomUUID(),...pythonPipelineAction(name,args,result),...(result.executionEvidence?{executionEvidence:result.executionEvidence}:{}),...(result.argumentCorrection?{argumentCorrection:result.argumentCorrection}:{}),agentRole:role.id});}
       else if(name==='research_read'||RESEARCH_EVIDENCE_NAMES.has(name)||name==='research_scrape'){task.actions??=[];task.actions.push({...researchReadAction(args,result,name),agentRole:role.id});}
       else if(localEditDefinitions.some(item=>item.function.name===name)){
         task.actions??=[];task.actions.push({id:randomUUID(),...((await localEditController()).action(name,args,result,{role:role.id,task})),...(result.executionEvidence?{executionEvidence:result.executionEvidence}:{}),...(roleHandoff?{handoff:roleHandoff.handoff}:{})});

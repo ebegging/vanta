@@ -106,6 +106,23 @@ function assertRecovered(result,originalError=PARSE_ERROR){
   assert.ok(updates.every(r=>r.attempt===1&&r.maxAttempts===1));
 }
 
+test('native tools resolve only separator variants of the assigned project and receipts ignore JSON property order',async t=>{
+ const f=await fixture(t,({role,roleAttempt,project,finish})=>{
+  if(role==='Researcher'&&roleAttempt===1)return finish('',[
+   {function:{name:'python_environment',arguments:{action:'status',project:project.replaceAll('-','_').toUpperCase()}}},
+   {function:{name:'python_environment',arguments:{project,action:'status'}}},
+   {function:{name:'python_environment',arguments:{action:'status',project:'unrelated-project'}}}
+  ]);
+  finish('Inspected the assigned environment only. No build or behavior verification was performed.');
+ });
+ const folder=path.join(f.root,'projects/native-target');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'print("fixture")\n');
+ const response=await f.api('/api/teams','POST',{type:'project',projectType:'python',project:'native-target',objective:'Inspect this Python project environment without modifying it.',model:MODEL,cloudMode:'local',run:false,web:false,vision:false,computer:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['running','queued'].includes(task.status);},'Bound target inspection did not finish');
+ const actions=task.actions.filter(a=>a.tool==='python_environment');assert.equal(actions.length,3);assert.equal(actions[0].success,true);assert.equal(actions[0].project,'native-target');assert.equal(actions[0].argumentCorrection.originalProject,'NATIVE_TARGET');
+ assert.equal(actions[0].executionEvidence.operationIdentity.key,actions[1].executionEvidence.operationIdentity.key);assert.equal(actions[1].success,true);assert.equal(actions[2].success,false);
+ assert.equal(await stat(path.join(f.root,'projects/unrelated-project')).then(()=>true,()=>false),false);assert.notEqual(task.status,'completed');
+});
+
 test('declared absent runtime data returns explicit path metadata while missing required files remain errors',async t=>{
  let observed;
  const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
