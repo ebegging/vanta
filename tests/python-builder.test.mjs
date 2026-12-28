@@ -10,6 +10,53 @@ import {executionReceipt,auditProjectEvidence} from '../tools/project-completion
 
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const parent=path.join(process.env.VANTA_TEST_TEMP||os.tmpdir(),'vanta-python-builder-tests');
+test('artifact inspection exposes actual registered paths and historical checks without executing or granting new acceptance',async t=>{
+ const f=await fixture(t,{packaging:{name:'Registered App',smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
+ const built=await f.service.execute('python_project',{action:'build'},f.context),calls=f.calls.length;
+ const result=await f.service.execute('python_project',{action:'inspect',artifactOnly:true},{...f.context,runEnabled:false}),r=result.artifactInspection.registeredBuild;
+ assert.equal(result.success,true);assert.equal(result.executed,false);assert.equal(result.functionalityVerified,false);assert.equal(f.calls.length,calls);
+ assert.equal(r.buildId,built.buildId);assert.equal(r.executable,built.executable);assert.equal(r.sha256,built.build.executableSha256);assert.equal(r.integrityVerified,true);assert.equal(r.sourceCurrent,true);
+ assert.equal(r.previousVerification.origin,'saved_build_receipt');assert.equal(r.previousVerification.checks,1);assert.equal(r.previousVerification.exitCode,0);
+ assert.equal(JSON.parse(await fs.readFile(r.receiptPath,'utf8')).executable,r.executable);
+ const state={project:'fixture',projectId:'fixture-id',projectType:'python',revision:'rev',operationRevision:'rev'};
+ const evidence=executionReceipt(state,state,'python_project',result);assert.equal(evidence.executed,false);assert.deepEqual(evidence.evidence,[]);
+ const inspected=await f.service.execute('python_project',{action:'inspect'},{...f.context,runEnabled:false});
+ assert.equal(inspected.plan.entryPoint,'main.py');assert.equal(inspected.artifactInspection.registeredBuild.executable,r.executable);
+});
+test('artifact inspection distinguishes no build from an unknown explicit build and cannot traverse',async t=>{
+ const f=await fixture(t);
+ const empty=await f.service.execute('python_project',{action:'inspect',artifactOnly:true},{...f.context,runEnabled:false});
+ assert.equal(empty.success,true);assert.equal(empty.status,'not_built');assert.equal(empty.registeredBuild,null);
+ const absent=await f.service.execute('python_project',{action:'inspect',artifactOnly:true,buildId:'00000000-0000-0000-0000-000000000000'},f.context);
+ assert.equal(absent.success,false);assert.equal(absent.registeredBuild,null);assert.equal(absent.status,'needs_build');assert.equal(f.calls.length,0);
+ await assert.rejects(f.service.execute('python_project',{action:'inspect',artifactOnly:true,buildId:'../other/artifact.json'},f.context),/registered build ID/);
+});
+test('artifact inspection reports stale source and retains the historical verification without rerunning it',async t=>{
+ const f=await fixture(t,{packaging:{name:'Stale App',smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
+ const built=await f.service.execute('python_project',{action:'build'},f.context),calls=f.calls.length;
+ await fs.appendFile(path.join(f.folder,'main.py'),'\nprint("source changed")');
+ const result=await f.service.execute('python_project',{action:'inspect',artifactOnly:true,buildId:built.buildId},f.context);
+ assert.equal(result.success,false);assert.equal(result.status,'needs_build');assert.equal(result.functionalityVerified,false);assert.equal(result.registeredBuild.integrityVerified,true);assert.equal(result.registeredBuild.sourceCurrent,false);assert.equal(result.registeredBuild.previousVerification.success,true);assert.equal(f.calls.length,calls);
+});
+test('artifact inspection rejects executable or dependent-library changes instead of returning trusted paths',async t=>{
+ for(const kind of ['exe','library']){
+  const f=await fixture(t,{packaging:{name:'Integrity App',smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
+  const built=await f.service.execute('python_project',{action:'build'},f.context),calls=f.calls.length;
+  await fs.appendFile(kind==='exe'?built.executable:built.build.bundleFiles.find(x=>x.file.endsWith('.dll')).path,'changed');
+  const result=await f.service.execute('python_project',{action:'inspect',artifactOnly:true},f.context);
+  assert.equal(result.success,false);assert.equal(result.registeredBuild,null);assert.match(result.error,/changed after the build/);assert.equal(f.calls.length,calls);
+ }
+});
+test('artifact inspection reads the current receipt and rejects a different project or build identity',async t=>{
+ const f=await fixture(t,{packaging:{name:'Identity App',smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
+ const built=await f.service.execute('python_project',{action:'build'},f.context);
+ const inspected=await f.service.execute('python_project',{action:'inspect',artifactOnly:true},f.context),file=inspected.registeredBuild.receiptPath,original=JSON.parse(await fs.readFile(file,'utf8')),calls=f.calls.length;
+ for(const receipt of [{...original,projectRoot:path.dirname(f.folder)},{...original,buildId:'00000000-0000-0000-0000-000000000000'},{...original,success:false}]){
+  await fs.writeFile(file,JSON.stringify(receipt));
+  const result=await f.service.execute('python_project',{action:'inspect',artifactOnly:true,buildId:built.buildId},f.context);
+  assert.equal(result.success,false);assert.equal(result.registeredBuild,null);assert.equal(f.calls.length,calls);
+ }
+});
 test('declared unbundled documentation does not invalidate an executable but runtime edits still do',async t=>{
  const f=await fixture(t,{packaging:{name:'Documentation App',documentationFiles:['README.md'],smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
  await fs.writeFile(path.join(f.folder,'README.md'),'Build instructions');
