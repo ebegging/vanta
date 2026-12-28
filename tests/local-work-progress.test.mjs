@@ -26,6 +26,13 @@ test('typed text change invalidates archive evidence and other originals remain 
 });
 import {createLocalWorkProgress,compactLocalWorkMessages,isLocalInspectionTool,isLocalMutationTool,researchInspectionHandoff} from '../tools/local-work-progress.mjs';
 
+test('new receipt IDs cannot disguise repeated unchanged inspection, but source changes reset it',()=>{
+ const tracker=createLocalWorkProgress();
+ const attempt=(id,revision='same',content='same source')=>({tool:'local_file_open',args:{id:'selection',file:'main.js'},result:{success:true,selectionId:'selection',file:'main.js',read:true,content,executionEvidence:{id,at:new Date().toISOString(),sourceRevision:revision,afterRevision:revision,stable:true,executed:false,success:true,evidence:[]}}});
+ assert.equal(tracker.observe(attempt('1')).state,'continue');assert.equal(tracker.observe(attempt('2')).state,'continue');assert.equal(tracker.observe(attempt('3')).state,'recover');tracker.recoveryApplied();assert.equal(tracker.observe(attempt('4')).state,'stalled');
+ const fresh=tracker.observe(attempt('5','changed','changed source'));assert.equal(fresh.state,'continue');assert.equal(fresh.reset,true);
+});
+
 const accessDenied=(tool='local_file_open',extra={})=>({tool,args:{id:'local-fixture',file:'src/.env',...extra},result:{success:false,status:'needs_input',code:'LOCAL_CREDENTIAL_SELECTION_REQUIRED',selectionId:'local-fixture',selectionVersion:'1:2',file:'src/.env',original:true,retryable:false,requiredAction:'select_exact_original',read:false,content:null,written:false,patched:false}});
 test('nonretryable selection denial replans once then stops across tools and unrelated progress',()=>{
  const tracker=createLocalWorkProgress();const first=tracker.observe(accessDenied());

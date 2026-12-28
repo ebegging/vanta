@@ -248,7 +248,15 @@ export function createPythonBuilder({home,pythonCommand,onEvent,runImpl,buildRoo
    if(args.artifactOnly===true)return {...artifactInspection,artifactInspection};
    return {...await automaticPlan(ctx,cfg,args),artifactInspection};
   }
-  if(args.action==='verify'){let receipt;try{receipt=await receiptFor(ctx,args.buildId);}catch(error){return setup(error.message,{projectRoot:ctx.folder});}const current=await sourceFingerprint(ctx.folder,{signal:ctx.signal,excludeRoot:ctx.stateRoot,assetPaths:(await assets(ctx,cfg)).map(item=>item.source)});if(!receipt.sourceFingerprint||receipt.sourceFingerprint.sha256!==current.sha256)return {success:false,recoverable:true,status:'needs_build',message:'The original source changed or lacks a recorded complete fingerprint. Build the current source before verifying its executable.',projectRoot:ctx.folder,buildId:receipt.buildId,functionalityVerified:false};const result=await smoke(ctx,cfg,{buildId:receipt.buildId});return {...result,build:receipt,buildId:receipt.buildId,artifacts:receipt.artifacts,artifactVerified:true,projectRoot:ctx.folder,smoke:result,verification:result};}
+  if(args.action==='verify'){
+   let receipt;try{receipt=await receiptFor(ctx,args.buildId);}catch(error){return setup(error.message,{projectRoot:ctx.folder});}
+   const current=await sourceFingerprint(ctx.folder,{signal:ctx.signal,excludeRoot:ctx.stateRoot,assetPaths:(await assets(ctx,cfg)).map(item=>item.source)});
+   if(!receipt.sourceFingerprint||receipt.sourceFingerprint.sha256!==current.sha256)return {success:false,recoverable:true,status:'needs_build',message:'The original source changed or lacks a recorded complete fingerprint. Build the current source before verifying its executable.',projectRoot:ctx.folder,buildId:receipt.buildId,functionalityVerified:false};
+   const result=await smoke(ctx,cfg,{buildId:receipt.buildId});
+   const build={buildId:receipt.buildId,success:receipt.success,backend:receipt.backend,mode:receipt.mode,entryPoint:receipt.entryPoint,executable:receipt.executable,executableSha256:receipt.executableSha256,bundleFileCount:receipt.bundleFiles?.length||0,sourceSha256:receipt.sourceFingerprint.sha256,receiptPath:path.join(ctx.stateRoot,'builds',receipt.buildId,'artifact.json')};
+   // Current verification appears once. Complete historical build logs remain in the registered receipt.
+   return {...result,build,buildId:receipt.buildId,artifacts:receipt.artifacts,artifactVerified:true,projectRoot:ctx.folder};
+  }
   if(args.action!=='build')throw fail('Choose inspect, build or verify.');
   const selected=await automaticPlan(ctx,cfg,args);if(!selected.success)return selected;const plan=selected.plan,steps=[{stage:'inspect-source',success:true,checked:selected.inspection.checked,resultRef:'syntaxCheck'}],fingerprint=plan.sourceFingerprint,planKey=sha(stable(Object.fromEntries(['backend','mode','goal','entryPoint','entryModule','entryFunction','name','pythonVersion','compiler','requirements','gui'].map(key=>[key,plan[key]]))));
   notify(ctx,{phase:'planning',message:'Automatic build: '+plan.backend+' '+plan.mode+' using '+plan.entryPoint});

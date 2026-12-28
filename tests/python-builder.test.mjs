@@ -134,6 +134,16 @@ async function fixture(t,manifest={}){
  return {base,home,folder,buildRoot,cfg,calls,service,context,setMetadata:value=>{metadata=value;},setIntercept:value=>{intercept=value;},writeConfig:async value=>{await fs.writeFile(path.join(folder,'vanta.project.json'),JSON.stringify(value));}};
 }
 
+test('verify returns current smoke evidence once and keeps complete build history inspectable',async t=>{
+ const f=await fixture(t,{packaging:{smoke:{args:['--self-test','--report','{report}'],report:'file'}}}),built=await f.service.execute('python_project',{action:'build'},f.context);
+ const inspected=await f.service.execute('python_project',{action:'inspect',artifactOnly:true},f.context),receiptPath=inspected.registeredBuild.receiptPath;
+ const receipt=JSON.parse(await fs.readFile(receiptPath,'utf8'));receipt.output='Historical build log\n'.repeat(10000);await fs.writeFile(receiptPath,JSON.stringify(receipt));
+ const verified=await f.service.execute('python_project',{action:'verify',buildId:built.buildId},f.context);assert.equal(verified.success,true);assert.equal(verified.checks,1);assert.equal(verified.smoke,undefined);assert.equal(verified.verification,undefined);assert.equal(verified.build.output,undefined);assert.equal(verified.build.receiptPath,receiptPath);assert.ok(JSON.stringify(verified).length<10000);assert.equal(JSON.parse(await fs.readFile(receiptPath,'utf8')).output,receipt.output);
+ const state={project:'fixture',projectId:'id',projectType:'python',revision:'rev'},evidence=executionReceipt(state,state,'python_project',verified);assert.ok(evidence.executed);assert.ok(evidence.evidence.every(item=>item.passed));
+ f.setIntercept(call=>call.command===built.executable?{exitCode:1,stdout:'',stderr:'Actual application failure'}:null);
+ const failed=await f.service.execute('python_project',{action:'verify',buildId:built.buildId},f.context);assert.equal(failed.success,false);assert.equal(failed.functionalityVerified,false);assert.equal(failed.commandResult.exitCode,1);assert.ok(executionReceipt(state,state,'python_project',failed).evidence.every(item=>!item.passed));
+});
+
 test('build tools expose typed operations and environment status never installs or creates source copies',async t=>{
  const f=await fixture(t);assert.deepEqual(PYTHON_BUILD_TOOLS.map(item=>item.function.name),['python_project','python_environment','python_dependencies','python_build','python_smoke','python_benchmark']);const result=await f.service.execute('python_environment',{action:'status'},{folder:f.folder,runEnabled:false});assert.equal(result.success,true);assert.equal(f.calls.length,0);assert.deepEqual(await fs.readdir(f.folder),['assets','main.py','requirements.txt','vanta.project.json']);await assert.rejects(f.service.execute('python_environment',{action:'prepare'}, {...f.context,runEnabled:false}),/Run permission/);
 });

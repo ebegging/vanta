@@ -9,16 +9,17 @@ async function replaceJson(filename,text){
 }
 
 /** One writer per store. Awaited saves remain durable; overlapping saves share
- * the latest full snapshot. No timer, data pruning or background acknowledgement.
- * Only whitespace is removed from JSON. Originals remain intact if a write fails.
+ * the latest full snapshot. Deferred progress writes are explicitly non-durable
+ * until save/flush resolves. Originals remain intact if a write fails.
  */
-export function createJsonSnapshotStore({filename,snapshot,replace=replaceJson}){
-  let pending=[],running=false,lastError=null;
+export function createJsonSnapshotStore({filename,snapshot,replace=replaceJson,prepare,onDeferredError=()=>{}}){
+  let pending=[],running=false,lastError=null,timer=null;
   const flushWaiters=[];
   async function drain(){
     while(pending.length){
       const batch=pending;pending=[];
       try{
+        if(prepare)await prepare();
         // Freeze the batch's bytes before yielding, so later mutations belong
         // to a later save and cannot change an in-flight disk write.
         const text=JSON.stringify(snapshot());
@@ -35,13 +36,20 @@ export function createJsonSnapshotStore({filename,snapshot,replace=replaceJson})
     for(const waiter of flushWaiters.splice(0))lastError?waiter.reject(lastError):waiter.resolve();
   }
   function save(){
+    if(timer){clearTimeout(timer);timer=null;}
     const promise=new Promise((resolve,reject)=>pending.push({resolve,reject}));
     if(!running){running=true;queueMicrotask(drain);}
     return promise;
   }
+  function saveDeferred(delayMs=500){
+    if(timer)return;
+    if(!Number.isFinite(delayMs)||delayMs<0)throw new TypeError('Deferred save delay must be nonnegative.');
+    timer=setTimeout(()=>{timer=null;void save().catch(error=>{try{onDeferredError(error);}catch{}});},delayMs);
+  }
   function flush(){
+    if(timer){clearTimeout(timer);timer=null;return save();}
     if(!running)return lastError?Promise.reject(lastError):Promise.resolve();
     return new Promise((resolve,reject)=>flushWaiters.push({resolve,reject}));
   }
-  return Object.freeze({save,flush});
+  return Object.freeze({save,saveDeferred,flush});
 }

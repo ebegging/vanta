@@ -343,7 +343,7 @@ test('an unchanged failed proposal escalates to the six-role team without re-exe
   assert.equal((await f.api('/api/teams')).data.tasks.length, 1);
 });
 
-test('a read-only project review runs all roles without write or execution capabilities', async t => {
+test('an adaptive read-only project review runs inspection roles without write or execution capabilities', async t => {
   const f = await fixture(t), id = await f.create();
   const directory = path.join(f.root, 'projects', 'review-site');
   await mkdir(directory, { recursive: true });
@@ -356,7 +356,9 @@ test('a read-only project review runs all roles without write or execution capab
   assert.ok(result.saved.team, result.response.text);
   assert.equal(result.saved.team.status, 'completed', result.response.text);
   const roles = f.calls.map(call => call.role).filter((role, index, array) => role !== 'Direct' && role !== array[index - 1]);
-  assert.deepEqual(roles, ROLE_NAMES);
+  assert.deepEqual(roles, ['Orchestrator','Researcher','Review agent']);
+  const task=(await f.api(`/api/teams/${result.saved.team.id}`)).data.task;
+  assert.equal(task.steps.filter(step=>step.status==='skipped').length,3);
   const forbidden = ['site_write', 'site_patch', 'site_create', 'site_task', 'site_install', 'site_dev_start', 'file_write', 'python_run', 'browser_automate', 'desktop_click', 'desktop_type'];
   assert.ok(f.calls.every(call => !call.payload.tools?.some(tool => forbidden.includes(tool.function.name))), 'A review must not grant mutating or executable tools to any role');
   assert.equal(await readFile(path.join(directory, 'index.html'), 'utf8'), html);

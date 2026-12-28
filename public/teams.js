@@ -55,9 +55,14 @@
   function show(message){
     const toast=$('#toast');if(!toast)return;toast.hidden=false;toast.textContent=message;clearTimeout(show.timer);show.timer=setTimeout(()=>{toast.hidden=true;},4200);
   }
+  const pollCache=new Map();
   async function api(endpoint,method,body){
-    const r=await fetch(endpoint,{method:method||'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
-    const payload=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(new Error(payload.error||`Request failed ${r.status}`),{status:r.status});return payload;
+    const cached=(!method||method==='GET')&&endpoint==='/api/teams'?pollCache.get(endpoint):null;
+    const r=await fetch(endpoint,{method:method||'GET',headers:{'Content-Type':'application/json',...(cached?{'If-None-Match':cached.etag}:{})},body:body?JSON.stringify(body):undefined});
+    if(r.status===304&&cached)return cached.payload;
+    const payload=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(new Error(payload.error||`Request failed ${r.status}`),{status:r.status});
+    if(endpoint==='/api/teams'&&(!method||method==='GET')&&r.headers.get('etag'))pollCache.set(endpoint,{etag:r.headers.get('etag'),payload});
+    return payload;
   }
   function enter(){
     state.visible=true;document.body.classList.add('teams-mode');ids.view.hidden=false;ids.nav.classList.add('active');
@@ -137,13 +142,16 @@
       const capabilities=window.VantaCapabilities?.getSettings?.()||{};
       const requestedProfile=ids.profile.value;
       const automatic=globalPerf.performance_mode==='auto',useOverrides=automatic||globalPerf.profile===requestedProfile;
-      const result=await api('/api/teams','POST',{objective,type,requirements,...(type==='self-improve'?{}:{project,projectType:ids.projectType.value}),model,cloudMode,web:ids.web.checked,run:ids.run.checked,vision:!ids.vision.disabled&&ids.vision.checked,performance_mode:globalPerf.performance_mode||'manual',profile:automatic?globalPerf.profile:requestedProfile,keep_alive:useOverrides?globalPerf.keep_alive:undefined,options:{...(useOverrides?{num_ctx:globalPerf.num_ctx,num_thread:globalPerf.num_thread,num_gpu:globalPerf.num_gpu}:{}),think:capabilities.think!==false}});
+      const result=await api('/api/teams','POST',{objective,type,workflowMode:$('#team-workflow-mode')?.value||'adaptive',requirements,...(type==='self-improve'?{}:{project,projectType:ids.projectType.value}),model,cloudMode,web:ids.web.checked,run:ids.run.checked,vision:!ids.vision.disabled&&ids.vision.checked,performance_mode:globalPerf.performance_mode||'manual',profile:automatic?globalPerf.profile:requestedProfile,keep_alive:useOverrides?globalPerf.keep_alive:undefined,options:{...(useOverrides?{num_ctx:globalPerf.num_ctx,num_thread:globalPerf.num_thread,num_gpu:globalPerf.num_gpu}:{}),think:capabilities.think!==false}});
       state.selected=result.task.id;ids.objective.value='';if($('#team-requirements'))$('#team-requirements').value='';
       await refresh(true);show(strataModel(model)&&!['sol','astra'].includes(cloudMode)?'Team task queued. Six roles work in order; local Strata processes one model request at a time.':'Team task queued. Six roles work in order; up to four different projects run concurrently.');
     }catch(e){show(e.message);}finally{state.submitting=false;updateTeamModelLabel();}
   });
   function renderList(){
     updateTeamModelLabel();
+    const signature=JSON.stringify([state.selected,$('#composer-model')?.value,$('#cloud-route')?.value,state.tasks.map(task=>({id:task.id,objective:task.objective,status:task.status,control:task.control,type:task.type,readOnly:task.readOnly,project:task.project,projectType:task.projectType,update:task.update,date:shortDate(task.updatedAt)}))]);
+    if(renderList.signature===signature)return;
+    renderList.signature=signature;
     ids.list.replaceChildren();
     ids.badge.textContent=String(state.tasks.filter(t=>['queued','running','awaiting_approval'].includes(t.status)).length);
     const working=state.tasks.filter(t=>t.status==='running').length;
@@ -167,6 +175,7 @@
   }
   function renderDetail(task){
     const sameTask=task&&ids.detail.dataset.computerTask===task.id;
+    const openStages=sameTask?[...ids.detail.querySelectorAll('.team-stage')].map(node=>node.open):null;
     const computerOpen=sameTask&&ids.detail.querySelector('.computer-history')?.open===true;
     const activityHost=sameTask&&ids.detail.querySelector('.vanta-activity-host');
     ids.detail.replaceChildren();
@@ -176,7 +185,7 @@
     head.append(el('span','team-kicker',task.type==='self-improve'?'SELF-IMPROVEMENT PROPOSAL':task.type==='analysis'?'ANALYSIS / ARCHITECTURE':task.readOnly?'READ-ONLY REVIEW':'PROJECT WORKFLOW'),taskBadge(task));
     ids.detail.append(head,el('h3','team-detail-title',task.objective));
     const meta=el('div','team-detail-metadata');meta.append(line(task.type==='analysis'?'Scope':'Project',task.type==='analysis'?'Chat context · no project directory':task.project),line('Task type',task.type==='self-improve'?'Vanta source update':task.readOnly&&task.type!=='analysis'?'Read-only review · '+projectName(task):projectName(task)),line('Model',modelLabel(task.model)),line('Profile',strataModel(task.model)?'Local Strata · one model request at a time':cloudModel(task.model)?'Remote model · tools run on this PC':task.performance?.profile||task.profile||'RTX balanced · 4K'),line('Permissions',`Web ${task.web?'on':'off'} · Run ${task.run?'on':'off'} · Computer ${task.computer?'on':'off'} · Public sharing ${task.publish?'on':'off'}`));
-    if(task.type==='analysis'||task.readOnly)meta.append(line('Mode',task.type==='analysis'?'Advisory analysis; no project files or execution.':'Read-only review; no file edits or project scripts.'));
+    if(task.type==='analysis'||task.readOnly)meta.append(line('Mode',task.type==='analysis'?'Advisory analysis; no project files or execution.':task.executionRequested?'Read-only source; requested checks may execute.':'Read-only review; no file edits or project scripts.'));
     ids.detail.append(meta);
     if(window.VantaActivity&&(task.activity||task.actions?.length||['queued','running'].includes(task.status))){const host=activityHost||el('div','vanta-activity-host');ids.detail.append(host);updateTeamActivity(host,task);}
     const actions=el('div','team-actions');
@@ -215,6 +224,7 @@
       const [id,name,desc]=roles[idx];const step=(task.steps||[]).find(s=>s.id===id)||{};
       const item=el('details',`team-stage team-stage-${step.status||'pending'}`);
       if(step.status==='running'||(step.status==='completed'&&idx===5))item.open=true;
+      if(openStages&&step.status!=='running')item.open=openStages[idx]===true;
       const summary=el('summary','team-stage-heading');summary.append(el('span','team-stage-number',String(idx+1).padStart(2,'0')));
       const titles=el('span','team-stage-titles');titles.append(el('strong','',name),el('small','',desc));summary.append(titles,badge(step.status||'pending'));item.append(summary);
       const body=el('div','team-stage-content');if(step.output)body.append(el('pre','team-stage-report',step.output));
@@ -223,7 +233,7 @@
         const messages={retrying:'Recovering from model repetition · completed work retained',recovered:'Recovered from model repetition',exhausted:'Model repetition continued after recovery',stopped:'Recovery stopped',failed:'Recovery could not finish'};
         const note=el('p','message-stat',messages[step.recovery.status]||step.recovery.message||'Model repetition recovery');note.setAttribute('role','status');body.append(note);
       }
-      if(step.output && !['pending','running'].includes(step.status) && window.VantaFeedback)body.append(window.VantaFeedback.controls({source:'team',taskId:task.id,agentRole:id,response:step.output,feedback:step.feedback,feedbackOwner:step}));
+      if(step.output && !['pending','running','skipped'].includes(step.status) && window.VantaFeedback)body.append(window.VantaFeedback.controls({source:'team',taskId:task.id,agentRole:id,response:step.output,feedback:step.feedback,feedbackOwner:step}));
       if(step.calls)body.append(el('small','',`${step.calls} tool calls`));item.append(body);timeline.append(item);
     }
     ids.detail.append(el('h4','team-section-label','Six-agent workflow'),timeline);
@@ -307,14 +317,24 @@
       if(task.status==='awaiting_approval')proposal.append(el('p','team-important','Approval saves a backup and applies this patch. Packaged Vanta builds a verified executable; select Install update when it is ready. Source mode uses the saved changes on the next source launch. Your chats and projects stay in place.'));
       ids.detail.append(proposal);
     }
-    if(task.events?.length){
-      ids.detail.append(el('h4','team-section-label','Task activity'));
-      const log=el('div','team-activity');
-      for(const event of task.events.slice(-32).reverse()){
-        const p=el('p');p.append(el('time','',shortDate(event.at)),el('b','',event.role),el('span','',event.message));log.append(p);
-      }
-      ids.detail.append(log);
-    }
+    updateTaskLog(task);
+  }
+  function updateTaskLog(task){
+    if(!task.events?.length)return;
+    let log=ids.detail.querySelector('.team-activity');
+    if(!log){ids.detail.append(el('h4','team-section-label','Task activity'));log=el('div','team-activity');ids.detail.append(log);}
+    const events=task.events.slice(-32),signature=JSON.stringify(events);if(log.dataset.signature===signature)return;
+    log.dataset.signature=signature;log.replaceChildren();
+    for(const event of events.reverse()){const p=el('p');p.append(el('time','',shortDate(event.at)),el('b','',event.role),el('span','',event.message));log.append(p);}
+  }
+  function detailSignature(task){
+    if(!task)return '';
+    // The activity widget and event log have separate incremental updates.
+    // Everything else, including same-length stage output changes, remains in
+    // this comparison so controls and verification can never silently go stale.
+    const {activity,events,updatedAt,currentEvidenceHandoff,...view}=task;
+    view.steps=(task.steps||[]).map(({stats,modelWaiting,preferenceContext,planning,...step})=>({...step,...(planning?{planning:{...planning,stats:undefined}}:{})}));
+    return JSON.stringify(view);
   }
   async function act(task,action){
     if(state.actionPending||state.handoff?.taskId===task.id)return;
@@ -343,11 +363,11 @@
     const token=++state.token;
     const data=await api(`/api/teams/${encodeURIComponent(id)}`);
     if(token!==state.token || state.selected!==id)return;
-    const detailsChanged = state.detail?.id !== data.task.id || state.detail?.updatedAt !== data.task.updatedAt || state.detail?.approvalConflict!==data.task.approvalConflict || JSON.stringify(state.detail?.update)!==JSON.stringify(data.task.update) || JSON.stringify(state.detail?.activity)!==JSON.stringify(data.task.activity);
+    const detailsChanged = detailSignature(state.detail)!==detailSignature(data.task);
     state.detail=data.task;
-    if(detailsChanged) renderDetail(data.task);else updateTeamActivity(ids.detail.querySelector('.vanta-activity-host'),data.task);
+    if(detailsChanged) renderDetail(data.task);else {updateTeamActivity(ids.detail.querySelector('.vanta-activity-host'),data.task);updateTaskLog(data.task);}
     const key=data.task.type==='self-improve'?'vanta-self':data.task.project;
-    const memoryVersion=`${key}:${data.task.status}:${data.task.updatedAt}`;
+    const memoryVersion=`${key}:${data.task.id}:${data.task.status}`;
     if(ids.memory.dataset.version!==memoryVersion){
       ids.memory.dataset.key=key; ids.memory.dataset.version=memoryVersion;
       api(`/api/team-memory?project=${encodeURIComponent(key)}`).then(memory=>{
@@ -368,7 +388,7 @@
   });
   async function refresh(force=false){
     if(state.refreshing)return;
-    if(!state.visible&&!force)return;
+    if((!state.visible||document.hidden)&&!force)return;
     state.refreshing=true;
     try{
       const response=await api('/api/teams');state.tasks=response.tasks||[];
@@ -386,7 +406,8 @@
     }finally{state.refreshing=false;}
   }
   // Keep status fresh while the workspace is visible, without creating more model jobs.
-  setInterval(()=>{if(state.visible)refresh().catch(e=>show(e.message));},2700);
+  setInterval(()=>{if(state.visible&&!document.hidden)refresh().catch(e=>show(e.message));},2700);
+  document.addEventListener('visibilitychange',()=>{if(state.visible&&!document.hidden)refresh().catch(e=>show(e.message));});
   ids.type.dispatchEvent(new Event('change'));
 })();
 

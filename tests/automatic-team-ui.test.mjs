@@ -20,7 +20,7 @@ test('automatic team progress streams real role states, opens team details and s
   const session={id:sessionId,title:'Automatic team fixture',model:'qwen3:14b',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),messages:[]};
   const roleNames=[['orchestrator','Orchestrator'],['researcher','Researcher'],['coder','Coding agent'],['tester','Testing agent'],['reviewer','Review agent'],['improver','Improvement agent']];
   let team={id:'33333333-3333-4333-8333-333333333333',completionAuditVersion:1,automatic:true,reason:'Build, test and review the requested app.',status:'queued',currentRole:null,project:'fixture-app',projectType:'desktop',type:'project',objective:'Build a complex desktop app with tests.',model:session.model,web:false,run:false,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),steps:roleNames.map(([id,name])=>({id,name,status:'pending',output:'',calls:0})),validation:null,events:[]};
-  let stream=null;
+  let stream=null,teamListReads=0,teamMemoryReads=0;
   const send=event=>stream.write(JSON.stringify(event)+'\n');
   const server=http.createServer(async(req,res)=>{
     try{
@@ -31,9 +31,9 @@ test('automatic team progress streams real role states, opens team details and s
       if(req.url==='/api/speculative')return json({enabled:false,config:{}});
       if(req.url==='/api/sessions')return json({sessions:[{...session,messages:undefined}]});
       if(req.url===`/api/sessions/${sessionId}`)return json({session});
-      if(req.url==='/api/teams')return json({tasks:[team]});
+      if(req.url==='/api/teams'){teamListReads++;return json({tasks:[team]});}
       if(req.url===`/api/teams/${team.id}`)return json({task:team});
-      if(req.url?.startsWith('/api/team-memory'))return json({entries:[]});
+      if(req.url?.startsWith('/api/team-memory')){teamMemoryReads++;return json({entries:[]});}
       if(req.url===`/api/sessions/${sessionId}/messages`){
         let body='';for await(const chunk of req)body+=chunk;
         session.messages.push({id:'user-fixture',role:'user',content:JSON.parse(body).content});
@@ -73,6 +73,18 @@ test('automatic team progress streams real role states, opens team details and s
   await card().locator('.response-team-open').click();
   await page.waitForFunction(()=>document.body.classList.contains('teams-mode')&&document.querySelector('.team-detail-title')?.textContent==='Build a complex desktop app with tests.');
   assert.equal(await page.locator('#teams-detail .team-stage').count(),6);
+  await page.locator('#teams-detail .team-stage').first().evaluate(node=>{node.dataset.preserved='yes';node.open=true;});
+  const memoryReads=teamMemoryReads;
+  team={...team,updatedAt:new Date(Date.now()+1000).toISOString(),activity:{stats:{outputTokens:42}},events:[{at:new Date().toISOString(),role:'tester',message:'Model progress fixture'}]};
+  await page.locator('#team-refresh').click();await page.waitForFunction(()=>document.querySelector('.team-activity')?.textContent.includes('Model progress fixture'));
+  assert.equal(await page.locator('#teams-detail .team-stage').first().getAttribute('data-preserved'),'yes','Progress must not replace the expanded detail tree');assert.equal(teamMemoryReads,memoryReads,'Progress alone does not reload persistent memory');
+  team={...team,steps:team.steps.map((step,i)=>i===0?{...step,output:'Updated same-stage report'}:step),control:{state:'paused',message:'Paused fixture'}};
+  await page.locator('#team-refresh').click();await page.waitForFunction(()=>document.querySelector('#teams-detail')?.textContent.includes('Updated same-stage report'));
+  assert.ok(await page.locator('#teams-detail .team-stage').first().evaluate(node=>node.open));assert.equal(await page.locator('#teams-detail').getByRole('button',{name:'Resume task'}).count(),1);
+  await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});document.dispatchEvent(new Event('visibilitychange'));});
+  await delay(150);const hiddenReads=teamListReads;await delay(2850);assert.equal(teamListReads,hiddenReads,'Hidden team workspace must not poll');
+  await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,get:()=>false});document.dispatchEvent(new Event('visibilitychange'));});
+  const resumedDeadline=Date.now()+2000;while(teamListReads===hiddenReads&&Date.now()<resumedDeadline)await delay(20);assert.ok(teamListReads>hiddenReads,'Returning to the tab refreshes state');
   await page.locator('#teams-nav').click();
   team={...team,status:'completed',currentRole:null,validation:{passed:true,checks:['Offline syntax fixture'],failures:[],skipped:['Live integration untested']},steps:team.steps.map(step=>({...step,status:'completed',output:'Actual completed role report'})),result:'Completed based on recorded checks.'};
   const final={id:'answer-fixture',role:'assistant',model:session.model,content:'The local project is ready.\n```js\n// inspected output\n```',team,responseState:'completed',createdAt:new Date().toISOString()};

@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {mkdtemp,cp,mkdir,readFile,writeFile,appendFile,rm} from 'node:fs/promises';
+import {createPreferenceContextStore} from '../tools/preference-context-store.mjs';
 
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const sourceFiles=['server.mjs','package.json','tools','public'];
@@ -101,7 +102,9 @@ test('dashboard omits hidden contexts while restarted feedback restores exact to
   assert.equal(target.message.preferenceContext,undefined);
   const sent=f.captured.at(-1);assert.ok(sent.tools.length>0);
   const stored=JSON.parse(await readFile(path.join(f.dir,'data/sessions.json'),'utf8')).sessions.find(item=>item.id===target.sessionId).messages.at(-1);
-  assert.equal(stored.preferenceContext.request.tools.kind,'tool_schema_reference');
+  assert.equal(stored.preferenceContext.kind,'preference_context_reference');
+  const capturedContext=await createPreferenceContextStore(path.join(f.dir,'data/preference-contexts')).hydrate(stored.preferenceContext);
+  assert.equal(capturedContext.request.tools.kind,'tool_schema_reference');
   await f.restart();assert.equal((await f.feedback(target,'up')).status,201);
   assert.deepEqual((await f.rows())[0].context.request.tools,sent.tools);
 });

@@ -176,6 +176,7 @@ function pathRecoveryInstruction(failure){return 'LOCAL_WORK_REPLAN: The same se
 function inspectionSignature(tool,args,result,{exact=false}={}){
   const canonicalArgs=stable(argumentsOf(args));
   const evidence=!exact&&result&&typeof result==='object'&&!Array.isArray(result)?Object.fromEntries(Object.entries(result).filter(([key])=>!TIMING_FIELDS.has(key))):result;
+  if(!exact&&evidence?.executionEvidence){const {id,at,...receipt}=evidence.executionEvidence;evidence.executionEvidence=receipt;}
   const argsHash=sha(canonicalArgs),resultHash=sha(stable(evidence));
   return {key:sha(tool+'\n'+canonicalArgs),signature:sha(tool+'\n'+canonicalArgs+'\n'+resultHash),argsHash,resultHash};
 }

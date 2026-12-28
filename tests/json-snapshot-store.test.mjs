@@ -62,6 +62,7 @@ function startupFixture(tasks,{missing=false}={}){
  let saves=0;
  const context=vm.createContext({TEAM_FILE:'teams',TEAM_MEMORY_FILE:'memory',teamStore:{tasks:[]},agentMemory:{projects:{}},console,
   readFile:async file=>{if(missing&&file==='teams')throw Object.assign(Error('missing'),{code:'ENOENT'});return JSON.stringify(file==='teams'?{tasks}:{projects:{}});},
+  preferenceContexts:{prepare:async()=>false},teamPreferenceOwners:()=>[],runOutcome:()=>({title:'Interrupted',reason:'Process stopped'}),finishTeamControl:()=>{},
   saveTeams:async()=>{saves++;},auditHistoricalTeamCompletion:task=>{if(task.status==='completed'&&!task.completionAuditVersion)task.completionAuditVersion=1;}});
  vm.runInContext(server.slice(server.indexOf('async function loadTeamFiles()'),server.indexOf('function saveTeams()')),context);
  return {context,load:()=>context.loadTeamFiles(),saves:()=>saves};
@@ -78,4 +79,24 @@ test('startup persists interrupted work, rebuild failures and completion-audit m
 });
 test('startup initializes a missing team store',async()=>{
  const fixture=startupFixture([],{missing:true});await fixture.load();assert.equal(fixture.saves(),1);
+});
+
+test('progress saves coalesce and a terminal save persists immediately',async()=>{
+ const writes=[],state={status:'running',events:[]};const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>state,replace:async(_,text)=>writes.push(JSON.parse(text))});
+ for(let i=0;i<50;i++){state.events.push(i);writer.saveDeferred(1000);}
+ await tick();assert.equal(writes.length,0);state.status='cancelled';await writer.save();await writer.flush();assert.equal(writes.length,1);assert.equal(writes[0].status,'cancelled');assert.equal(writes[0].events.length,50);
+});
+test('flush drains deferred progress and reports persistence failure',async()=>{
+ const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>({value:1}),replace:async()=>{throw Error('storage failed');}});
+ writer.saveDeferred(1000);await assert.rejects(writer.flush(),/storage failed/);await assert.rejects(writer.flush(),/storage failed/);
+});
+test('preparation precedes durable snapshot and preserves later mutations',async()=>{
+ const gate=deferred(),state={value:1},writes=[];let prepared=0;
+ const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>state,prepare:async()=>{prepared++;await gate.promise;},replace:async(_,text)=>writes.push(JSON.parse(text))});
+ const first=writer.save();await tick();state.value=2;const next=writer.save();gate.resolve();await Promise.all([first,next,writer.flush()]);assert.equal(prepared,2);assert.equal(writes.at(-1).value,2);
+});
+test('continuous progress cannot postpone the first write indefinitely',async()=>{
+ const writes=[];let error;const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>({progress:true}),onDeferredError:e=>{error=e;},replace:async()=>{writes.push(1);throw Error('disk full');}});
+ writer.saveDeferred(10);for(let i=0;i<8;i++){await new Promise(r=>setTimeout(r,3));writer.saveDeferred(10);}
+ await new Promise(r=>setTimeout(r,20));assert.ok(writes.length>=1);assert.match(error.message,/disk full/);await assert.rejects(writer.flush(),/disk full/);
 });

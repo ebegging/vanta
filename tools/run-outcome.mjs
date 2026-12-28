@@ -21,7 +21,7 @@ export function explainRun(owner={}, {historical=false,redact=value=>value}={}){
  if(!terminal.has(state))return null;
  const safe=value=>clean(redact(clean(value))),steps=list(owner.steps),actions=list(owner.actions),activity=owner.activity||{};
  const completedRoles=steps.filter(s=>s.status==='completed').map(s=>roles[s.id]||safe(s.name||s.id));
- const remainingRoles=steps.filter(s=>s.status!=='completed').map(s=>({role:roles[s.id]||safe(s.name||s.id),status:s.status||'unrecorded'}));
+ const remainingRoles=steps.filter(s=>!['completed','skipped'].includes(s.status)).map(s=>({role:roles[s.id]||safe(s.name||s.id),status:s.status||'unrecorded'}));
  const lastRole=steps.findLast(s=>s.startedAt||['running','completed','failed','cancelled','interrupted'].includes(s.status));
  const lastEvent=list(activity.events).at(-1);
  const failed=actions.filter(a=>!['stopped','cancelled'].includes(a.status)&&(a.success===false||a.error||['failed','interrupted'].includes(a.status)));

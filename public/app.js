@@ -1776,7 +1776,8 @@ window.VantaSelfUpdate = (() => {
     const complete = roles.filter(([id])=>steps.some(step=>step.id===id&&step.status==='completed')).length;
     const meta = document.createElement('p'); meta.className = 'response-team-meta';
     const scope = team.type==='analysis' ? 'Analysis / architecture' : team.project ? String(team.project).slice(0,100) : '';
-    meta.textContent = `${complete} of 6 roles completed${scope ? ' · '+scope : ''}${team.readOnly&&team.type!=='analysis'?' · Read-only review':''}`;
+    const skipped=steps.filter(step=>step.status==='skipped').length;
+    meta.textContent = `${complete} of 6 roles completed${skipped?' · '+skipped+' stages not needed':''}${scope ? ' · '+scope : ''}${team.readOnly&&team.type!=='analysis'?' · Read-only review':''}`;
     panel.append(meta);
     if (team.reason) { const reason=document.createElement('p');reason.className='response-team-reason';reason.textContent=String(team.reason).slice(0,300);panel.append(reason); }
     if(['failed','interrupted','needs_fixes'].includes(status)&&typeof team.error==='string'&&team.error){const error=document.createElement('p');error.className='response-team-error';error.textContent=`Team error: ${team.error.slice(0,2000)}`;panel.append(error);}

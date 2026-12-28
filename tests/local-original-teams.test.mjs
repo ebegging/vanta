@@ -101,7 +101,8 @@ async function fixture(t,{folder=false,originalName='main.js',originalContent='e
     assert.ok(app.exitCode!==null||app.signalCode!==null,'Fixture server must exit before cleanup');
     await rm(fixtureCleanupTarget(fixtureRoot),{recursive:true,force:true,maxRetries:8,retryDelay:100});
   });
-  async function api(route,method='GET',body){const res=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await res.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:res.status,data,text};}
+  // These legacy regressions exercise the explicit full-role compatibility mode.
+  async function api(route,method='GET',body){if(method==='POST'&&body&&(route==='/api/teams'||route.endsWith('/messages')))body={workflowMode:'full',...body};const res=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await res.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:res.status,data,text};}
   const startupDeadline=Date.now()+(packaged?120000:10000);
   for(;;){
     if(app.exitCode!==null)throw Error(logs);
@@ -193,7 +194,7 @@ test('maximum default recovers unavailable metadata before a researcher exceeds 
   if(role==='Researcher'){assert.equal(JSON.parse(messages[0].content).content,content,'Full source evidence must survive metadata recovery');assert.equal(payload.options.num_ctx,262144);}
   return {calls:[],content:role+': inspected the recorded source without edits.'};
  }});
- const task=await createOriginalTask(f,{objective:'Inspect and review the selected original; do not modify it.',performance_mode:'auto',options:{think:false},readOnly:true});
+ const task=await createOriginalTask(f,{objective:'Inspect and review the selected original; do not modify it.',performance_mode:'auto',options:{think:false,num_ctx:'max'},readOnly:true});
  assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);assert.equal(task.performance.contextPreference,'max');assert.equal(task.performance.contextLimit,262144);assert.equal(task.steps.find(step=>step.id==='researcher').inferencePerformance.context,262144);
  assert.equal(task.actions.filter(action=>action.success===false).length,0);assert.equal(f.metadataCalls(),2);assert.equal(await readFile(f.original,'utf8'),content);
  assert.ok(!task.steps.some(step=>step.workProgress?.reason==='MODEL_CONTEXT_BUDGET'),'Metadata recovery must preserve the original full request without unnecessary compaction');
@@ -213,7 +214,7 @@ for(const team of [false,true])test((team?'planner team':'direct chat')+' discov
  let value;
  if(team)value=await createOriginalTask(f,{objective:'Review the actual selected project layout without changes.',readOnly:true});
  else{const id=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;value=(await chat(f,id,'Explain the selected folder layout.',{systemInstructions:'Use a single agent for this request.'})).message;}
- assert.deepEqual(f.mockErrors,[]);assert.equal(team?value.status:value.responseState,'completed');const failures=value.actions.filter(action=>action.success===false);assert.equal(failures.length,1);assert.equal(failures[0].code,'LOCAL_DIRECTORY_MISSING');assert.equal(failures[0].directoryCandidates[0].file,'MERGED_PROJECT/src');
+ assert.deepEqual(f.mockErrors,[]);assert.equal(team?value.status:value.responseState,team?'needs_fixes':'completed');if(team)assert.ok(value.pendingToolActions.some(action=>action.code==='LOCAL_DIRECTORY_MISSING'));const failures=value.actions.filter(action=>action.success===false);assert.equal(failures.length,1);assert.equal(failures[0].code,'LOCAL_DIRECTORY_MISSING');assert.equal(failures[0].directoryCandidates[0].file,'MERGED_PROJECT/src');
  assert.ok(value.actions.some(action=>action.success&&action.relativeFile==='MERGED_PROJECT/src'));assert.ok(!(await readdir(f.external)).includes('src'));assert.equal(await readFile(path.join(f.external,'MERGED_PROJECT/src/main.txt'),'utf8'),'Original evidence');
 });
 
@@ -277,6 +278,7 @@ for(const team of [false,true])test((team?'planner team':'direct chat')+' stops 
  assert.equal(await readFile(f.original,'utf8'),'private fixture contents');
 });
 
+// Legacy assertions must retain the current audit's unresolved inspection receipts.
 test('planner can hand off permitted work after a denied credential read without a retry or false success',async t=>{
  const f=await fixture(t,{folder:true,modelPlan:input=>{
   const {role,messages,selected,payload}=input;
@@ -285,7 +287,7 @@ test('planner can hand off permitted work after a denied credential read without
   return freshFixtureEdit(input)||{calls:[],content:'Independent source change reviewed; credential contents remain unknown.'};
  }});
  await writeFile(path.join(f.external,'.env'),'private fixture contents');
- const task=await createOriginalTask(f,{objective:handoffObjective});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error);
+ const task=await createOriginalTask(f,{objective:handoffObjective});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'needs_fixes',task.error);assert.ok(task.pendingToolActions.some(action=>action.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED'));
  assert.equal(task.actions.filter(action=>action.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED').length,1);assert.equal(f.seen.filter(item=>item.role==='Orchestrator').length,2);assert.ok(task.actions.some(action=>action.tool==='local_file_write'&&action.success));assert.match(await readFile(f.original,'utf8'),/reviewedImplementation/);assert.equal(await readFile(path.join(f.external,'.env'),'utf8'),'private fixture contents');
 });
 const rejectedReplacement='export const unreviewedProposalMustNeverBeReplayed = true;\n';
@@ -304,7 +306,7 @@ for(const team of [false,true])test((team?'planner team':'direct chat')+' follow
  }});
  await writeFile(path.join(f.external,'.env.example'),'MODE=example\n');
  let value;
- if(team){value=await createOriginalTask(f,{objective:handoffObjective});assert.equal(value.status,'completed',value.error);assert.ok(value.actions.some(action=>action.tool==='local_file_write'&&action.success));}
+ if(team){value=await createOriginalTask(f,{objective:handoffObjective});assert.equal(value.status,'needs_fixes',value.error);assert.ok(value.pendingToolActions.some(action=>action.code==='LOCAL_FILE_MISSING'));assert.ok(value.actions.some(action=>action.tool==='local_file_write'&&action.success));}
  else{const id=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;const result=await chat(f,id,'Explain the selected folder configuration.',{systemInstructions:'Use a single agent for this request.'});assert.equal(result.task,null);value=result.message;assert.equal(value.responseState,'completed');}
  assert.deepEqual(f.mockErrors,[]);assert.equal(f.seen.filter(item=>item.role===(team?'Orchestrator':'Direct')).length,3);assert.equal(value.actions.filter(action=>action.code==='LOCAL_FILE_MISSING').length,1);assert.equal(value.actions.filter(action=>action.code==='LOCAL_CREDENTIAL_SELECTION_REQUIRED').length,0);
  assert.ok(!(await readdir(f.external)).includes('.env'));assert.equal(await readFile(path.join(f.external,'.env.example'),'utf8'),'MODE=example\n');
@@ -413,7 +415,7 @@ test('six roles retain verified nested folder facts and recover root-path drift 
  await mkdir(path.join(f.external,'MERGED_PROJECT/src'),{recursive:true});await mkdir(path.join(f.external,'MERGED_PROJECT/scripts'));await writeFile(path.join(f.external,'MERGED_PROJECT/src/main.txt'),'Verified nested source.');
  const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:'Review the actual folder layout of the selected project using all six roles. Do not edit files or run code.'});
  assert.equal(created.status,201,created.text);const task=await f.task(created.data.task.id);
- assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',JSON.stringify({error:task.error,validation:task.validation,events:task.events}));assert.ok(task.steps.every(step=>step.status==='completed'));
+ assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'needs_fixes',JSON.stringify({error:task.error,validation:task.validation,events:task.events}));assert.equal(task.pendingToolActions.filter(action=>action.code==='LOCAL_DIRECTORY_MISSING').length,2);assert.ok(task.steps.every(step=>step.status==='completed'));
  assert.deepEqual([...ledgerRoles],['Coding agent','Testing agent','Review agent','Improvement agent']);
  const failed=task.actions.filter(action=>action.success===false);assert.equal(failed.length,2);assert.ok(failed.every(action=>action.code==='LOCAL_DIRECTORY_MISSING'));assert.deepEqual(failed.map(action=>action.relativeFile),['src','scripts']);
  assert.equal(task.actions.filter(action=>action.origin==='controller-recovery').length,2);

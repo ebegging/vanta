@@ -83,7 +83,8 @@ async function fixtureReadGate(file){
     assert.equal((await lstat(absolute)).isSymbolicLink(),false);
     await rm(absolute,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   });
-  async function api(route,method='GET',body){const r=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});let text='';if(captureActivity&&route.endsWith('/messages')){let pending='';const decoder=new TextDecoder();for await(const chunk of r.body){const part=decoder.decode(chunk,{stream:true});text+=part;pending+=part;const lines=pending.split('\n');pending=lines.pop();for(const line of lines)if(line.trim())wireEvents.push(JSON.parse(line));}}else text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
+  // These legacy regressions exercise the explicit full-role compatibility mode.
+  async function api(route,method='GET',body){if(method==='POST'&&body&&(route==='/api/teams'||route.endsWith('/messages')))body={workflowMode:'full',...body};const r=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});let text='';if(captureActivity&&route.endsWith('/messages')){let pending='';const decoder=new TextDecoder();for await(const chunk of r.body){const part=decoder.decode(chunk,{stream:true});text+=part;pending+=part;const lines=pending.split('\n');pending=lines.pop();for(const line of lines)if(line.trim())wireEvents.push(JSON.parse(line));}}else text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
   await until(async()=>{if(child.exitCode!==null)throw Error(logs);try{return (await api('/api/teams')).status===200;}catch{return false;}},'Fixture failed to start: '+logs);
   async function create(){const r=await api('/api/sessions','POST',{model:MODEL});assert.equal(r.status,201,r.text);return r.data.session.id;}
   async function message(id,options={}){
@@ -105,6 +106,29 @@ function assertRecovered(result,originalError=PARSE_ERROR){
   assert.deepEqual(updates.map(r=>r.status),['retrying','recovered']);
   assert.ok(updates.every(r=>r.attempt===1&&r.maxAttempts===1));
 }
+
+test('adaptive review uses three inspection roles, honest skipped stages and conditional team polling',async t=>{
+ const f=await fixture(t,({role,body,finish})=>{assert.ok(body.tools.some(tool=>tool.function.name==='site_read'));assert.ok(!body.tools.some(tool=>['site_write','python_run','site_task'].includes(tool.function.name)));finish(role+': inspected scope; no execution requested.');});
+ const folder=path.join(f.root,'projects/adaptive-review');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const response=await f.api('/api/teams','POST',{workflowMode:'adaptive',readOnly:true,type:'project',projectType:'python',project:'adaptive-review',objective:'Review this Python source without execution or edits.',model:MODEL,run:false,web:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Adaptive review did not finish');
+ assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.deepEqual(f.calls.map(c=>c.role),['Orchestrator','Researcher','Review agent']);assert.deepEqual(task.steps.filter(s=>s.status==='skipped').map(s=>s.id),['coder','tester','improver']);assert.ok(task.steps.filter(s=>s.status==='skipped').every(s=>s.calls===0&&s.skipReason));assert.equal(task.actions.length,0);assert.equal(task.runOutcome.remainingRoles.length,0);assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 1\n');
+ const first=await fetch(f.base+'/api/teams'),tag=first.headers.get('etag');await first.text();assert.ok(tag);const same=await fetch(f.base+'/api/teams',{headers:{'if-none-match':tag}});assert.equal(same.status,304);assert.equal(await same.text(),'');
+});
+
+test('adaptive implementation reuses current receipts and skips improvement only after explicit clean review',async t=>{
+ const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
+  if(['Orchestrator','Researcher','Review agent'].includes(role))assert.ok(!body.tools.some(t=>['site_write','site_task','python_run'].includes(t.function.name)));
+  if(role==='Coding agent'&&roleAttempt===1)return finish('',[{function:{name:'site_write',arguments:{project,file:'main.py',content:'value = 3\n'}}}]);
+  if(role==='Testing agent'&&roleAttempt===1)return finish('',[{function:{name:'site_task',arguments:{project,script:'test'}}}]);
+  if(role==='Review agent'&&roleAttempt===1){assert.ok(body.messages.some(m=>m.role==='user'&&m.content.includes('CURRENT RECEIPTS FROM EARLIER ROLES')));return finish('',[{function:{name:'team_review',arguments:{findings:[]}}}]);}
+  finish(role+': report only recorded source and test evidence.');
+ });
+ const folder=path.join(f.root,'projects/adaptive-fix');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 2\n');await writeFile(path.join(folder,'test_value.py'),'import unittest\nfrom main import value\nclass ValueTest(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(value, 3)\n');
+ const response=await f.api('/api/teams','POST',{workflowMode:'adaptive',type:'project',projectType:'python',project:'adaptive-fix',objective:'Correct value to 3 in main.py, run the existing unit tests, and review the source.',model:MODEL,run:true,web:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Adaptive implementation did not finish');
+ assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.deepEqual(task.review.findings,[]);assert.equal(task.steps.find(s=>s.id==='improver').status,'skipped');assert.ok(!f.calls.some(c=>c.role==='Improvement agent'));assert.ok(task.evidenceReceipts.some(r=>r.executed&&r.evidence.some(e=>e.category==='pure_function_tests'&&e.passed)));assert.equal(task.projectEvidence.requirementsMet,true);assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 3\n');
+});
 
 test('native tools resolve only separator variants of the assigned project and receipts ignore JSON property order',async t=>{
  const f=await fixture(t,({role,roleAttempt,project,finish})=>{

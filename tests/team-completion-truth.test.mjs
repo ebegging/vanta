@@ -67,8 +67,8 @@ console.log(JSON.stringify({id:request.id,ok:true,result}));}`);
     for(const [file,content] of Object.entries(files)){await mkdir(path.dirname(path.join(folder,file)),{recursive:true});await writeFile(path.join(folder,file),content);}
     return folder;
   }
-  async function task(name,objective,run=true){
-    const created=await api('/api/teams',{type:'project',project:name,objective,run,web:false,model:'qwen3:14b',cloudMode:'local'});
+  async function task(name,objective,run=true,workflowMode='adaptive'){
+    const created=await api('/api/teams',{type:'project',project:name,objective,run,workflowMode,web:false,model:'qwen3:14b',cloudMode:'local'});
     for(let index=0;index<2000;index++){const task=(await api('/api/teams/'+created.data.task.id)).data.task;if(!['running','queued'].includes(task.status))return task;await wait(50);}
     throw Error('Team never finished: '+logs);
   }
@@ -86,7 +86,7 @@ test('fresh isolated focus timer workflow verifies actual unit, browser and ZIP 
   if(role==='Review agent'&&results.length===1)return [call('site_package_verify',{project:name,file:'delivery.zip'})];
   return [];
  });
- const task=await f.task(name,'Verify the actual focus timer unit tests, browser behavior, and generate and verify a ZIP.');
+ const task=await f.task(name,'Verify the actual focus timer unit tests, browser behavior, and generate and verify a ZIP.',true,'full');
  assert.equal(task.status,'completed',JSON.stringify(task.validation));assert.equal(roles.size,6);assert.equal(task.projectIdentity.projectType,'website');assert.equal(task.validation.functionalityVerified,true);assert.equal(task.validation.evidence.categories.every(x=>x.status==='verified'),true);
  const wrong=task.actions.find(a=>a.executionEvidence?.code==='PROJECT_TOOL_INELIGIBLE'),schema=task.actions.find(a=>a.executionEvidence?.code==='PROJECT_COMMAND_SCHEMA');assert.ok(wrong);assert.ok(schema);assert.equal(wrong.success,false);assert.equal(wrong.recovery.classification,'irrelevant_route');assert.equal(schema.recovery.classification,'same_operation');assert.ok(schema.recovery.byActionId);assert.equal(task.pendingToolActions.length,0);assert.ok(task.steps.every(step=>!step.output.includes('Summarized the actual')));
  assert.equal(task.actions.find(a=>a.tool==='site_package').verified,false);assert.match(task.result,/Application behavior: verified/);assert.match(task.result,/not a production-readiness/);
@@ -114,7 +114,7 @@ test('team retains missing-input diagnostics and cannot complete after help inst
 test('all six roles receive project archive and Node tools; a failed package remains an actual blocker',async t=>{
  const f=await fixture(t);await f.project('archive-team',{'main.js':'console.log("fixture");\n','already.zip':'existing artifact'},'application');const roles=new Set();
  f.setPlan((role,results,payload)=>{roles.add(role);for(const name of ['site_task','site_package','site_archive_list'])assert.ok(payload.tools.some(item=>item.function.name===name),role+' missing '+name);return role==='Coding agent'&&!results.length?[call('site_package',{project:'archive-team',file:'already.zip'})]:[];});
- const task=await f.task('archive-team','Inspect the existing project and package its source as a local ZIP.');assert.equal(roles.size,6);assert.equal(task.status,'needs_fixes');assert.ok(task.pendingToolActions.some(action=>action.tool==='site_package'));assert.equal(await readFile(path.join(f.root,'projects/archive-team/already.zip'),'utf8'),'existing artifact');
+ const task=await f.task('archive-team','Inspect the existing project and package its source as a local ZIP.',true,'full');assert.equal(roles.size,6);assert.equal(task.status,'needs_fixes');assert.ok(task.pendingToolActions.some(action=>action.tool==='site_package'));assert.equal(await readFile(path.join(f.root,'projects/archive-team/already.zip'),'utf8'),'existing artifact');
 });
 
 test('a real successful same-command run with supplied input resolves the historical team blocker',pythonOptions,async t=>{

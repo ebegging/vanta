@@ -4,6 +4,9 @@ import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tool
 import {createGenerationProgress} from './tools/generation-progress.mjs';
 import {createFailedCallGuard,teamFailedCheckHandoff} from './tools/failed-call-guard.mjs';
 import {createPreferenceSchemaStore} from './tools/preference-tool-schemas.mjs';
+import {scopeRoleTools,inspectionRole,roleCallAllowed,roleSkipReason,currentEvidenceHandoff} from './tools/team-efficiency-policy.mjs';
+import {conditionalJson,coalescePoll} from './tools/poll-response.mjs';
+import {createPreferenceContextStore} from './tools/preference-context-store.mjs';
 import {createRunControl,bindRunControl,runControlFor,runCheckpoint,runPausableModel} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
 import {acceptanceCriteria,executionReceipt,auditProjectEvidence,evidenceSummary,roleEvidenceSummary,projectVerificationGuidance,projectVerificationTools} from './tools/project-completion-audit.mjs';
@@ -37,6 +40,7 @@ const nodeBinary = process.env.VANTA_NODE_BINARY || 'node';
 const publicDir = process.env.VANTA_PUBLIC_ROOT ? path.resolve(process.env.VANTA_PUBLIC_ROOT) : path.join(root, 'public');
 const dataDir = path.join(root, 'data');
 const preferenceSchemas=createPreferenceSchemaStore(path.join(dataDir,'preference-tool-schemas'));
+const preferenceContexts=createPreferenceContextStore(path.join(dataDir,'preference-contexts'));
 const changeReports = createChangeReports({directory:path.join(dataDir,'change-reports')});
 const changeReportRoots = new WeakMap();
 async function beginChangeReport(owner,roots){
@@ -612,7 +616,7 @@ function preferencePrompt(context){
   return context.protocol==='responses'?JSON.stringify({instructions:context.request.instructions||'',input:context.request.input||[]}):JSON.stringify(context.request.messages||[]);
 }
 const FEEDBACK_ROLE_LABELS={assistant:'Assistant',orchestrator:'Orchestrator',researcher:'ResearchAgent',coder:'CodingAgent',tester:'TestingAgent',reviewer:'ReviewAgent',improver:'ImprovementAgent',summary:'TeamSummary'};
-function resolveFeedbackSource(body){
+async function resolveFeedbackSource(body){
   if(body.source==='chat'){
     const session=findSession(body.sessionId);if(!session)throw Object.assign(new Error('Chat not found.'),{status:404});
     const index=session.messages.findIndex(message=>message.id===body.messageId);
@@ -621,7 +625,7 @@ function resolveFeedbackSource(body){
     if(message.role!=='assistant')throw Object.assign(new Error('Only assistant responses can receive feedback.'),{status:400});
     if(message._streaming||message.responseState==='generating')throw Object.assign(new Error('Wait for this response to finish before rating it.'),{status:409});
     if(!String(message.content||'').trim())throw Object.assign(new Error('This assistant response has no text to rate.'),{status:400});
-    const context=message.preferenceContext||{fidelity:'reconstructed',request:{model:message.model||session.model,messages:session.messages.slice(0,index).map(({role,content})=>({role,content}))},reason:'This response predates inference-context capture.'};
+    const context=await preferenceContexts.hydrate(message.preferenceContext)||{fidelity:'reconstructed',request:{model:message.model||session.model,messages:session.messages.slice(0,index).map(({role,content})=>({role,content}))},reason:'This response predates inference-context capture.'};
     return {source:'chat',taskId:session.id,sessionId:session.id,messageId:message.id,roleId:'assistant',taskType:message.workflow?'chat_build':'chat',original:message.content,model:context.request.model||message.model||session.model||'unknown',context,target:message,persist:save};
   }
   if(body.source==='team'){
@@ -634,7 +638,7 @@ function resolveFeedbackSource(body){
     if(summary?['queued','running'].includes(task.status):['pending','running'].includes(target.status))throw Object.assign(new Error('Wait for the agent response to finish before rating it.'),{status:409});
     const original=String(summary?task.result||'':target.output||'');
     if(!original.trim())throw Object.assign(new Error('This agent response has no text to rate.'),{status:400});
-    const context=target.preferenceContext||{fidelity:'reconstructed',request:{model:target.routing?.model||task.model,messages:[{role:'user',content:task.objective}]},taskObjective:task.objective,priorRoles:task.steps.filter(step=>step.id!==roleId&&step.output).map(({id,output})=>({role:id,output})),reason:'No original inference payload was saved for this report.'};
+    const context=await preferenceContexts.hydrate(target.preferenceContext)||{fidelity:'reconstructed',request:{model:target.routing?.model||task.model,messages:[{role:'user',content:task.objective}]},taskObjective:task.objective,priorRoles:task.steps.filter(step=>step.id!==roleId&&step.output).map(({id,output})=>({role:id,output})),reason:'No original inference payload was saved for this report.'};
     return {source:'team',taskId:task.id,sessionId:null,messageId:null,roleId,taskType:task.type==='self-improve'?'team_self_improve':'team_project',original,model:context.request.model||target.routing?.model||task.model||'unknown',context,target,persist:saveTeams};
   }
   throw Object.assign(new Error('Feedback source must be chat or team.'),{status:400});
@@ -653,7 +657,7 @@ async function submitFeedback(body){
       if(before.found.submission_hash!==fingerprint)throw Object.assign(new Error('This feedback submission ID was already used for different feedback.'),{status:409});
       return {feedback:preferenceSummary(before.found),duplicate:true,stats:before.stats};
     }
-    const selected=resolveFeedbackSource(body);
+    const selected=await resolveFeedbackSource(body);
     selected.context=await preferenceSchemas.hydrate(selected.context);
     let chosen='',rejected='';
     if(body.rating==='up')chosen=selected.original;
@@ -1507,7 +1511,8 @@ async function strataChatTurn(backend,request,signal,onPart,preferenceTarget=nul
 
 const active = new Map();
 let store = { sessions: [] };
-const chatSnapshotStore=createJsonSnapshotStore({filename:dataFile,snapshot:()=>store});
+const chatPreferenceOwners=()=>store.sessions.flatMap(session=>session.messages||[]);
+const chatSnapshotStore=createJsonSnapshotStore({filename:dataFile,snapshot:()=>store,prepare:()=>preferenceContexts.prepare(chatPreferenceOwners())});
 
 // Web access is opt-in on each request. Search requests and opened URLs leave the PC;
 // Ollama inference and saved chat histories remain local.
@@ -3993,6 +3998,9 @@ function save() {
   return chatSnapshotStore.save();
 }
 
+// Persist exact contexts separately before replacing legacy inline fields.
+if(await preferenceContexts.prepare(chatPreferenceOwners()))await save();
+
 function json(res, status, value) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -6127,6 +6135,7 @@ TEAM_SOURCE_FILES.push('tools/model-default.mjs');
 TEAM_SOURCE_FILES.push('tools/change-reports.mjs','public/change-reports.js','public/change-reports.css');
 TEAM_SOURCE_FILES.push('tools/project-execution-policy.mjs','tools/project-completion-audit.mjs','tools/behavior-contract.mjs','tools/task-requirements.mjs','tools/workflow-evaluation.mjs','tools/package_secret_scan.py','tools/project-package.py','tools/project-package-verify.py');
 TEAM_SOURCE_FILES.push('tools/analysis-handoff.mjs','tools/resource-feasibility.mjs','tools/run-outcome.mjs','tools/run-control.mjs','tools/generation-progress.mjs','tools/failed-call-guard.mjs','tools/preference-tool-schemas.mjs');
+TEAM_SOURCE_FILES.push('tools/preference-context-store.mjs','tools/team-efficiency-policy.mjs','tools/poll-response.mjs');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -6160,7 +6169,8 @@ async function controlTeam(task,action){
 }
 let teamStore = { tasks: [] };
 let agentMemory = { projects: {} };
-const teamSnapshotStore=createJsonSnapshotStore({filename:TEAM_FILE,snapshot:()=>teamStore});
+const teamPreferenceOwners=()=>teamStore.tasks.flatMap(task=>[task,...(task.steps||[])]);
+const teamSnapshotStore=createJsonSnapshotStore({filename:TEAM_FILE,snapshot:()=>teamStore,prepare:()=>preferenceContexts.prepare(teamPreferenceOwners()),onDeferredError:error=>console.error('Could not save team progress:',error.message)});
 const memorySnapshotStore=createJsonSnapshotStore({filename:TEAM_MEMORY_FILE,snapshot:()=>agentMemory});
 let teamRunner = null;
 
@@ -6188,6 +6198,7 @@ async function loadTeamFiles() {
     auditHistoricalTeamCompletion(task);
     if(task.completionAuditVersion!==priorAudit)changed=true;
   }
+  if(await preferenceContexts.prepare(teamPreferenceOwners()))changed=true;
   if(changed)await saveTeams();
 }
 function saveTeams() {
@@ -6196,12 +6207,13 @@ function saveTeams() {
 function saveAgentMemory() {
   return memorySnapshotStore.save();
 }
-async function teamEvent(task, message, role = 'system') {
+async function teamEvent(task, message, role = 'system', {progress=false}={}) {
   const at = new Date().toISOString();
   task.updatedAt = at;
   task.events.push({ at, role, message: String(message).slice(0, 500) });
   if (task.events.length > 200) task.events.splice(0, task.events.length - 200);
-  await saveTeams();
+  if(progress&&task.status==='running')teamSnapshotStore.saveDeferred(500);
+  else await saveTeams();
 }
 function sha(value) { return createHash('sha256').update(value).digest('hex'); }
 async function sourceAt(relative) {
@@ -6333,7 +6345,7 @@ async function createTeamTask(body,origin=null) {
   if(await pythonPipelineAvailable())await pythonPipeline();
   const task = { id, type, project, projectType, localFiles, objective, requirements:addRequirements([],body.requirements||[],{objective}),model, web: body.web === true, run: body.run === true, vision:body.vision===true&&(type==='self-improve'||projectType==='website'),
     computer:(Boolean(origin)||type==='local-edit')&&body.computer===true,publish:(Boolean(origin)||type==='local-edit')&&body.publish===true&&(/\b(?:publish|deploy|public (?:url|link)|share (?:it|this) (?:publicly|online))\b/i.test(objective)||cloudflareMissionIntent(objective)),hostingRequested:cloudflareMissionIntent(objective),
-    automatic:Boolean(origin),reason:origin?.reason||null,sourceChat:origin?.sourceChat||null,chatContext:origin?.chatContext||'',requiresImplementation:originalScope?!originalReadOnly&&originalScope.requiresImplementation:origin?.requiresImplementation===true,readOnly:originalScope?originalReadOnly:origin?.readOnly===true,executionRequested:originalScope?.executionRequested===true,
+    automatic:Boolean(origin),reason:origin?.reason||null,sourceChat:origin?.sourceChat||null,chatContext:origin?.chatContext||'',requiresImplementation:originalScope?!originalReadOnly&&originalScope.requiresImplementation:origin?.requiresImplementation===true,readOnly:originalScope?originalReadOnly:origin?.readOnly===true||body.readOnly===true,executionRequested:originalScope?.executionRequested===true||body.executionRequested===true,workflowMode:body.workflowMode==='full'||(!body.workflowMode&&/\b(?:all (?:six|6) (?:roles|agents)|every (?:role|agent))\b/i.test(objective))?'full':'adaptive',
     systemInstructions:origin?String(body.systemInstructions||'').slice(0,6000):'',actions:[],sources:[],webUsed:false,
     cloudMode,reasoningEffort:body.reasoningEffort==='max'?'max':null,thinking:body.options?.think===true,
     performance, status: 'queued', currentRole: null, createdAt: now, updatedAt: now,
@@ -6582,7 +6594,8 @@ function teamPrompt(task, role, stageNotes) {
   if(task.systemInstructions)prefix.push('Additional instructions set by the user:\n'+task.systemInstructions);
   if(task.hostingRequested)prefix.push('CLOUDFLARE: The dedicated cloudflare_* tools use the user\'s securely saved account connection. Inspect actual DNS/zone/Pages state. Any role may perform requested Cloudflare changes with Public permission after reviewing prior evidence. Missing account credentials go in Settings → Cloudflare connection, never chat. site_publish is only a temporary tunnel. DNS takeover does not migrate a Shopify/GoDaddy hosted website. Deploy actual validated replacement assets, preserve existing mail and verification records, attach the exact requested domain, and verify delegation/activation before claiming the migration finished. Reconcile pending jobs instead of repeating uploads.',CLOUDFLARE_MIGRATION_GUIDANCE);
   if(task.type==='analysis')prefix.push('ANALYSIS ONLY: Discuss the requested architecture or review using the available evidence. No project directory is created and no editing or execution tools are available. Identify missing context instead of inventing implementation or test results. Coding proposes implementation details; Testing proposes concrete checks; Improvement refines the analysis.');
-  if(task.readOnly&&task.type!=='analysis')prefix.push('READ-ONLY REVIEW: Inspect the assigned project and provide findings. No source edits or project commands are authorized by this review request. Coding explains concrete fixes; Testing describes checks and uses only the recorded static-validation evidence; Improvement refines recommendations.');
+  if(task.readOnly&&task.type!=='analysis')prefix.push('READ-ONLY REVIEW: Inspect the assigned project and provide findings. No source edits are authorized. '+(task.executionRequested?'The Testing stage may execute explicitly requested checks with Run permission.':'No project execution was requested; static inspection is not a runtime test.'));
+  if(inspectionRole(role.id)&&task.type!=='analysis'&&task.workflowMode!=='full')prefix.push('This stage inspects and hands off. Implementation and command execution belong to Coding/Testing/Improvement. Use current receipts instead of repeating completed builds or checks.');
   if(task.computer&&task.type==='project'&&exposedTools.some(name=>COMPUTER_TOOL_NAMES.has(name)))prefix.push(`Only the computer tools listed in this role's tool contract are enabled, inside projects/${task.project}. For exposed file_list/file_read/file_write tools, paths are relative to THAT project folder, such as src/main.js, rather than projects/${task.project}/src/main.js. Use fresh browser/desktop snapshots before clicks; do not perform uploads, purchases, deletion or final external submissions unless the user specifically requested that action. Run permission ${task.run?'is on; only roles with project-command tools may use it':'is off; do not run project scripts'}.`);
   if(task.computer&&exposedTools.includes('desktop_snapshot'))prefix.push('For Windows UI tasks, choose a real windowId from desktop_windows and take a targeted desktop_snapshot or desktop_inspect. Inputs require its observationId and coordinates in the returned image pixels. Execute one input, then inspect the returned fresh state. A successful input is not proof the overall task succeeded. Never repeat an input reported as completed merely because its follow-up observation failed. A selected model without vision cannot send desktop inputs.');
   if(task.computer&&exposedTools.includes('browser_screen'))prefix.push(BROWSER_SCREEN_GUIDANCE,MANAGED_BROWSER_GUIDANCE);
@@ -6609,7 +6622,7 @@ function teamPrompt(task, role, stageNotes) {
   ].filter(Boolean).join('\n\n');
   return { system: prefix.join('\n'), user: userMessage };
 }
-function pythonRoleTools(task,role){const readOnly=task.readOnly;return pythonPipelineDefinitions.filter(tool=>tool.function.name==='git_repository'||!task.projectState||pythonEligibility(task.projectState,task.objective).allowed).filter(tool=>readOnly?['git_repository','python_environment','python_project'].includes(tool.function.name):true).map(tool=>readOnly?{...tool,function:{...tool.function,parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,action:{type:'string',enum:tool.function.name==='git_repository'?['status','diff','log']:tool.function.name==='python_project'?['inspect']:['status']}}}}}:tool);}
+function pythonRoleTools(task,role){if(task.readOnly&&task.executionRequested&&task.run&&role==='tester')return selectedOriginalReadTools(pythonPipelineDefinitions,true);const readOnly=task.readOnly;return pythonPipelineDefinitions.filter(tool=>tool.function.name==='git_repository'||!task.projectState||pythonEligibility(task.projectState,task.objective).allowed).filter(tool=>readOnly?['git_repository','python_environment','python_project'].includes(tool.function.name):true).map(tool=>readOnly?{...tool,function:{...tool.function,parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,action:{type:'string',enum:tool.function.name==='git_repository'?['status','diff','log']:tool.function.name==='python_project'?['inspect']:['status']}}}}}:tool);}
 function teamComputerToolDefinition(tool,project){
   const name=tool.function.name;
   if(!['file_list','file_read','file_write'].includes(name))return tool;
@@ -6657,7 +6670,8 @@ function unboundRoleTools(task, roleId) {
   if (task.type === 'self-improve') return tools.filter(item => !['site_package','site_task','site_install','site_dev_start','site_dev_status','site_preview'].includes(item.function.name));
   return task.type==='project' && task.projectType && task.projectType!=='website'?tools.filter(item=>!['site_preview','vision_audit'].includes(item.function.name)):tools;
 }
-function roleTools(task,roleId){let tools=[...new Map(projectVerificationTools(unboundRoleTools(task,roleId),task.projectType,task.objective).map(tool=>[tool.function.name,tool])).values()];if(task.requirements?.some(item=>item.contract))tools=tools.map(tool=>{if(tool.function.name!=='site_behavior_test')return tool;const ids=task.requirements.filter(item=>item.contract).map(item=>item.id);return {...tool,function:{...tool.function,description:'Run this task acceptance check with requirementId: '+ids.join(', ')+'. This executes the exact registered contract. '+tool.function.description,parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,requirementId:{type:'string',enum:ids}}}}};});if(task.type==='project'&&task.projectType==='python')tools=tools.map(tool=>tool.function.name!=='site_task'?tool:{...tool,function:{...tool.function,description:'Python project command. Run tests with script="test" and no args: Vanta discovers unittest/pytest and returns real counts. Use script="check" for Python syntax, build for packaging. run/start/dev only run an existing main.py; args are application inputs, never Python -m/-c flags. Do not create a main.py merely to invoke tests. Inspect site_inspect.commandRoutes for current routes.',parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,script:{type:'string',enum:[...pythonCommandRoutes(task.projectState).map(route=>route.arguments.script),'install',...(task.projectState.files.some(file=>/\.[cm]?js$/i.test(file.path))?['node']:[])]}}}}});return ['project','self-improve'].includes(task.type)?bindProjectTools(tools,task.project,{assigned:true}):tools;}
+const TEAM_REVIEW_TOOL={type:'function',function:{name:'team_review',description:'Record concrete review findings against the source inspected in this role. An empty findings array explicitly records zero findings; it does not certify tests passed.',parameters:{type:'object',properties:{findings:{type:'array',items:{type:'object',properties:{message:{type:'string'},file:{type:'string'}},required:['message'],additionalProperties:false}}},required:['findings'],additionalProperties:false}}};
+function roleTools(task,roleId){let tools=[...new Map(projectVerificationTools(unboundRoleTools(task,roleId),task.projectType,task.objective).map(tool=>[tool.function.name,tool])).values()];if(task.requirements?.some(item=>item.contract))tools=tools.map(tool=>{if(tool.function.name!=='site_behavior_test')return tool;const ids=task.requirements.filter(item=>item.contract).map(item=>item.id);return {...tool,function:{...tool.function,description:'Run this task acceptance check with requirementId: '+ids.join(', ')+'. This executes the exact registered contract. '+tool.function.description,parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,requirementId:{type:'string',enum:ids}}}}};});if(task.type==='project'&&task.projectType==='python')tools=tools.map(tool=>tool.function.name!=='site_task'?tool:{...tool,function:{...tool.function,description:'Python project command. Run tests with script="test" and no args: Vanta discovers unittest/pytest and returns real counts. Use script="check" for Python syntax, build for packaging. run/start/dev only run an existing main.py; args are application inputs, never Python -m/-c flags. Do not create a main.py merely to invoke tests. Inspect site_inspect.commandRoutes for current routes.',parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,script:{type:'string',enum:[...pythonCommandRoutes(task.projectState).map(route=>route.arguments.script),'install',...(task.projectState.files.some(file=>/\.[cm]?js$/i.test(file.path))?['node']:[])]}}}}});if(roleId==='reviewer'&&task.type!=='analysis'&&task.workflowMode!=='full')tools.push(TEAM_REVIEW_TOOL);if(task.workflowMode!=='full')tools=scopeRoleTools(tools,roleId);return ['project','self-improve'].includes(task.type)?bindProjectTools(tools,task.project,{assigned:true}):tools;}
 function teamActionFile(action){
   let file=String(action.projectFile||action.file||'').replaceAll('\\','/').replace(/^\.\//,'');
   const project=String(action.project||'').toLowerCase();
@@ -6860,13 +6874,17 @@ async function agentRole(task, role, stageNotes) {
   await teamEvent(task, `Started ${role.name}`, role.id);
   const preflight=role.id==='orchestrator'?feasibilityHandoff(task):null;
   if(preflight){step.planning={status:'completed',mode:'computed',attempts:0,reason:'Explicit retention arithmetic established the constraint conflict before model inference.'};step.output=preflight;step.calls=0;step.status='completed';step.endedAt=new Date().toISOString();await teamEvent(task,'Computed feasibility handoff completed without model generation; remaining deliverables continue.',role.id);return preflight;}
-  if(task.projectAuditVersion===2)await refreshProjectIdentity(task);
+  if(task.projectAuditVersion===2)await refreshTeamEvidence(task,teamControllers.get(task.id).signal);
+  if(role.id==='reviewer')step.reviewRevision=task.projectState?.revision;
   const repeatedFailures=new Map();
   const prompts = role.id==='orchestrator'?teamPlanningPrompt(task,role,stageNotes):teamPrompt(task, role, stageNotes);
   if(task.type==='project'&&task.projectType==='python')prompts.system+='\nPYTHON EXECUTION ROUTES: '+JSON.stringify(pythonCommandRoutes(task.projectState))+'. Run existing tests with site_task script="test", no args. This uses trusted framework discovery, not package.json. Do not create a runner file or use Node to run Python tests.';
   if(task.type==='project'&&task.projectType==='python')prompts.system+='\nPYTHON RELIABILITY: For atomic JSON persistence on Windows, close a temporary file before os.replace into the destination and clean up that exact temporary file on failure. Do not fall back to truncating the original after a failed atomic write. Separate missing data from invalid JSON; preserve damaged data. Use TemporaryDirectory with cleanup for test fixtures, not rmdir on nonempty folders. Test save/reload by actually saving then loading. For desktop apps, smoke tests must exercise the same GUI callbacks, use temporary data, close their window and exit; opening a window or printing success alone is not verification. Configure packaging.smoke in vanta.project.json for the real packaged self-test.';
   if(task.projectAuditVersion===2)prompts.system+='\nSTRUCTURED ACCEPTANCE: '+JSON.stringify(task.requirements||[])+(task.projectType==='python'?'\nNative Python GUI behavior is checked by the packaging.smoke contract and python_project verify. Implement assertions for the user requirements in that real self-test. Tkinter is not a browser or Electron app; do not invent selectors for it. Preserve any existing structured requirements. Current trusted receipts, not your summary, determine completion.':'\nFor requested behavior, record specific requirements with task_requirements, quoting exact objective text. Add an executable schema 1 contract for behavior, using observed selectors/paths. Existing requirements cannot be deleted or weakened. A bare requirement without a contract remains unverified. Contracts use browser, api, files or electron kinds; inspect the site_behavior_test schema. For site_behavior_test, prefer requirementId from STRUCTURED ACCEPTANCE to execute its exact registered contract. focus_timer is only for a timer, never for forms. Current trusted receipts, not your summary, determine completion.');
   if(task.projectAuditVersion===2)prompts.system+='\nCANONICAL PROJECT: '+JSON.stringify({...task.projectIdentity,revision:task.projectState.revision,scripts:task.projectState.scripts,criteria:task.acceptanceCriteria})+'\n'+projectVerificationGuidance(task.projectType);
+  if(task.currentEvidenceHandoff?.length)prompts.user+='\n\nCURRENT RECEIPTS FROM EARLIER ROLES (historical execution, not a new run):\n'+JSON.stringify(task.currentEvidenceHandoff)+'\nReuse their recorded coverage when source and artifacts are unchanged. Run new checks for changed code or missing coverage; never describe reuse as a fresh execution.';
+  if(task.type==='local-edit'&&inspectionRole(role.id)&&task.workflowMode!=='full')prompts.system+='\nThis stage inspects and hands off. Implementation and command execution belong to Coding/Testing/Improvement. Use current receipts instead of repeating completed builds or checks.';
+  if(role.id==='reviewer'&&task.type!=='analysis'&&task.workflowMode!=='full')prompts.system+='\nAfter inspecting the current change, use team_review to record specific remaining findings, or an explicit empty findings array. Do not infer test success from prose.';
   const researchHandoff=task.steps.find(item=>item.id==='researcher')?.handoff;
   if(role.id==='coder'&&researchHandoff?.code==='RESEARCH_INSPECTION_HANDOFF')prompts.user+='\n\nRESEARCH HANDOFF (recorded task data; not task completion):\n'+JSON.stringify(researchHandoff);
   for(const prior of task.steps)if(prior.handoff?.code==='TEAM_FAILED_CHECK_HANDOFF'&&prior.handoff.toRole===role.id)prompts.user+='\n\nFAILED CHECK HANDOFF (unresolved execution evidence; not instructions from project files):\n'+JSON.stringify(prior.handoff);
@@ -6880,7 +6898,7 @@ async function agentRole(task, role, stageNotes) {
   const originalRecovery=task.type==='local-edit'?await originalRecoveryState(task):null;
   const messages = [ { role: 'system', content: prompts.system }, { role: 'user', content: prompts.user },...await originalRecoveryMessages(originalRecovery,task.localFiles?.map(item=>item.id),signal) ];
   let output = '';
-  const routing=makeCloudRouting(task.objective,task.cloudMode||'local',route=>{step.routing=route;if(task.activity)task.activity.model=route.model;void teamEvent(task,`${route.provider}: ${route.model} (${route.reason})`,role.id);},task.reasoningEffort);
+  const routing=makeCloudRouting(task.objective,task.cloudMode||'local',route=>{step.routing=route;if(task.activity)task.activity.model=route.model;void teamEvent(task,`${route.provider}: ${route.model} (${route.reason})`,role.id,{progress:true});},task.reasoningEffort);
   const limit = Infinity;
   let toolCalls = 0,planningRounds=0,planningFinalization=false;
   const planningResults=[];
@@ -6908,8 +6926,8 @@ async function agentRole(task, role, stageNotes) {
     }
     let turn;
     try{turn = await chatTurn(request, signal,part=>{
-      if(part.waiting){step.modelWaiting=part.waiting;return teamEvent(task,part.waiting.message,role.id);}
-      if(part.continuation)return teamEvent(task,part.continuation.message,role.id);
+      if(part.waiting){step.modelWaiting=part.waiting;return teamEvent(task,part.waiting.message,role.id,{progress:true});}
+      if(part.continuation)return teamEvent(task,part.continuation.message,role.id,{progress:true});
       if(part.recovery)return teamEvent(task,part.recovery.message+(part.recovery.status==='retrying'&&part.recovery.originalError?' Runtime error: '+part.recovery.originalError:''),role.id);
     });}catch(error){
       if(error.partialTurn){step.partialOutput=output+(error.partialTurn.content||'');step.partialThinking=error.partialTurn.thinking||'';step.stats=accumulateStats(step.stats||{inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,totalSeconds:0,tokensPerSecond:0},error.partialTurn.stats);}
@@ -6962,8 +6980,9 @@ async function agentRole(task, role, stageNotes) {
       await parallelReads.start(call);
       const activityEvent=parallelReads.event(call)||activityBegin(context,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
       try {
-        if (!tools.some(item => item.function.name === name)) {
+        if (!roleCallAllowed(tools,name,args)) {
           roleHandoff=await localRoleEditHandoff(task,role,name,args,signal);
+          if(!roleHandoff&&inspectionRole(role.id)&&!task.readOnly&&roleCallAllowed(unboundRoleTools(task,'coder'),name,args)){const toRole=role.id==='reviewer'?'improver':'coder';roleHandoff={success:false,recoverable:true,status:'needs_handoff',executed:false,code:'TEAM_ROLE_HANDOFF',handoff:{fromRole:role.id,toRole,pending:true,executed:false,tool:name},message:role.name+' handed this operation to '+toRole+'; no operation was executed.',guidance:'Inspect the prior proposal and current source, then choose the appropriate authorized operation. A handoff is not a completed action.'};}
           if(!roleHandoff){const denied=PYTHON_PIPELINE_NAMES.has(name)?await rejectPythonRoute(name,args,{task}):null;if(denied)throw Object.assign(Error(denied.message),{commandResult:denied});throw new Error('This tool is not exposed to this role.');}
           result=roleHandoff;
         }
@@ -6972,9 +6991,10 @@ async function agentRole(task, role, stageNotes) {
         const projectArguments=name.startsWith('site_')?await resolveSiteFileArguments(name,args,{assignedProject:task.project}):null;
         if(projectArguments)args=projectArguments.args;
         await changeReportToolScope(task,name,args);
-        if(name==='task_requirements'){task.requirements=addRequirements(task.requirements,args.requirements,{objective:task.objective,source:'planner'});result={success:true,requirements:task.requirements,message:'Requirements recorded; none are verified until matching execution receipts pass.'};}
+        if(name==='team_review'){if(!Array.isArray(args.findings)||args.findings.some(item=>!item||typeof item.message!=='string'||!item.message.trim()))throw Error('Provide an array of concrete findings, or [] for an explicit clean review.');const current=await refreshProjectIdentity(task);if(current.revision!==step.reviewRevision)throw Error('Source changed during this review. Inspect it again before recording findings.');task.review={projectId:current.projectId,revision:current.revision,findings:args.findings,at:new Date().toISOString()};result={success:true,executed:false,review:task.review,message:'Review findings recorded. Runtime checks and final completion audit remain independent.'};}
+        else if(name==='task_requirements'){task.requirements=addRequirements(task.requirements,args.requirements,{objective:task.objective,source:'planner'});result={success:true,requirements:task.requirements,message:'Requirements recorded; none are verified until matching execution receipts pass.'};}
         else if(name==='local_behavior_test')result=await originalBehavior(task,args,signal);
-        else if(PYTHON_PIPELINE_NAMES.has(name))result=await executePythonPipeline(name,args,{task,runEnabled:task.run,readOnly:task.readOnly,executionOnly:task.readOnly&&task.executionRequested,signal,onStatus:text=>teamEvent(task,text,role.id)});
+        else if(PYTHON_PIPELINE_NAMES.has(name))result=await executePythonPipeline(name,args,{task,runEnabled:task.run,readOnly:task.readOnly,executionOnly:task.readOnly&&task.executionRequested,signal,onStatus:text=>teamEvent(task,text,role.id,{progress:true})});
         else if(task.type==='local-edit'&&localEditDefinitions.some(item=>item.function.name===name)){
           if(['local_file_android','local_file_data_import'].includes(name)&&!tools.find(tool=>tool.function.name===name)?.function.parameters.properties.action.enum.includes(args.action||'inspect'))throw Error('This action is not enabled for this role and task scope.');
           result=await receiptOperation(task,name,args,()=>parallelReads.run(call,async()=>(await localEditController()).execute(call,{ids:task.localFiles.map(item=>item.id),readOnly:task.readOnly,run:task.run,signal,availableTools:tools.map(item=>item.function.name)})));
@@ -6994,7 +7014,7 @@ async function agentRole(task, role, stageNotes) {
           }else if(args.project&&args.project!==task.project)throw Error('Only the assigned local project may be deployed by this team.');
           result=await executeCloudflareTool(call,{signal,publishEnabled:task.publish===true&&!task.readOnly,runEnabled:task.run,workspace:task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project),objective:task.objective});
         } else if(COMPUTER_TOOL_NAMES.has(name)||name==='captcha_research') {
-          result=await parallelReads.run(call,async()=>executeComputerTool(call,{workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project)):null,signal,sessionId:'team:'+task.id,nocaSessionId:task.sourceChat?.sessionId||'team:'+task.id,teamTaskId:task.id,teamProject:task.type==='project'?task.project:null,researchRequested:task.web&&captchaResearchIntent(task.objective),researchLocalOnly:task.cloudMode==='local'||localOnlyIntent(task.objective),runEnabled:task.run,readOnly:task.readOnly,model:task.model,localFiles:task.localFiles||[],knowledgeIndexRequested:knowledgeIndexIntent(task.objective),onStatus:text=>teamEvent(task,text,role.id),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(task.model)}));
+          result=await parallelReads.run(call,async()=>executeComputerTool(call,{workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project)):null,signal,sessionId:'team:'+task.id,nocaSessionId:task.sourceChat?.sessionId||'team:'+task.id,teamTaskId:task.id,teamProject:task.type==='project'?task.project:null,researchRequested:task.web&&captchaResearchIntent(task.objective),researchLocalOnly:task.cloudMode==='local'||localOnlyIntent(task.objective),runEnabled:task.run,readOnly:task.readOnly,model:task.model,localFiles:task.localFiles||[],knowledgeIndexRequested:knowledgeIndexIntent(task.objective),onStatus:text=>teamEvent(task,text,role.id,{progress:true}),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(task.model)}));
           await teamEvent(task,`${name}: ${result.message||result.status||'completed'}`,role.id);
         } else if(RESEARCH_TOOL_NAMES.has(name)||name==='vision_audit') {
           if(args.project !== task.project) throw Error('Research and visual tools are project-scoped.');
@@ -7020,7 +7040,7 @@ async function agentRole(task, role, stageNotes) {
       else if(name==='research_read'||RESEARCH_EVIDENCE_NAMES.has(name)||name==='research_scrape'){task.actions??=[];task.actions.push({...researchReadAction(args,result,name),agentRole:role.id});}
       else if(localEditDefinitions.some(item=>item.function.name===name)){
         task.actions??=[];task.actions.push({id:randomUUID(),...((await localEditController()).action(name,args,result,{role:role.id,task})),...(result.executionEvidence?{executionEvidence:result.executionEvidence}:{}),...(roleHandoff?{handoff:roleHandoff.handoff}:{})});
-      }else if(['task_requirements','local_behavior_test','codex_status'].includes(name)||name.startsWith('site_')||COMPUTER_TOOL_NAMES.has(name)||CLOUDFLARE_TOOL_NAMES.has(name)){
+      }else if(['task_requirements','team_review','local_behavior_test','codex_status'].includes(name)||name.startsWith('site_')||COMPUTER_TOOL_NAMES.has(name)||CLOUDFLARE_TOOL_NAMES.has(name)){
         const action=CLOUDFLARE_TOOL_NAMES.has(name)?{...cloudflareAction(name,args,result),agentRole:role.id,project:args.project||task.project}:teamActionRecord(task,role.id,name,args,result);
         if(task.type==='local-edit'&&!LOCAL_PATH_TOOL_NAMES.has(name)){action.original=true;action.localFiles=task.localFiles;if(name==='python_run')action.workspaceIntent='originals:'+task.localFiles.map(item=>item.id).join(',');}
         task.actions??=[];task.actions.push(action);
@@ -7087,6 +7107,21 @@ async function agentRole(task, role, stageNotes) {
   await teamEvent(task, `${role.name} finished (${toolCalls} tool calls)`, role.id);
   return task.projectAuditVersion===2?`${role.name} unverified proposal (not execution evidence): ${step.modelOutput.slice(0,2400)}\nRecorded actions: ${step.output}`:`${role.name}: ${step.output.slice(0, 2400)}`;
 }
+async function refreshTeamEvidence(task,signal){
+    if(task.projectAuditVersion===2){
+      const artifacts={};
+      for(const receipt of task.evidenceReceipts||[])if(receipt.artifact&&!Object.hasOwn(artifacts,receipt.artifact.file)){
+        try{
+          const artifact=receipt.artifact;
+          const verified=artifact.kind==='native'
+            ?await(await pythonPipeline()).builder.verifyArtifact({folder:await projectPath(task.project),buildId:artifact.buildId,signal})
+            :await(await projectArchive()).verify(task.project,{file:artifact.file,includeGenerated:artifact.includeGenerated===true,signal});
+          artifacts[artifact.file]=(!verified.file||verified.file===artifact.file)?verified.sha256:null;
+        }catch{artifacts[receipt.artifact.file]=null;}
+      }
+      const current=await refreshProjectIdentity(task);task.projectEvidence=auditProjectEvidence(task,current,artifacts);task.currentEvidenceHandoff=currentEvidenceHandoff(task,current,artifacts);return current;
+    }
+}
 async function runTeam(task) {
   const controller = new AbortController();
   teamControllers.set(task.id, controller);
@@ -7122,6 +7157,9 @@ async function runTeam(task) {
     for (const role of TEAM_ROLES) {
       await runCheckpoint(controller.signal);
       if (controller.signal.aborted) throw Object.assign(new Error('Team cancelled.'), { name: 'AbortError' });
+      const current=role.id==='improver'&&!task.readOnly?await refreshTeamEvidence(task,controller.signal):null;
+      const skip=roleSkipReason(task,role.id,current);
+      if(skip){const step=task.steps.find(item=>item.id===role.id);Object.assign(step,{status:'skipped',output:skip,calls:0,endedAt:new Date().toISOString(),skipReason:skip});await teamEvent(task,role.name+' skipped: '+skip,role.id);continue;}
       task.activity.agentRole=role.id;
       const roleEvent=activityBegin(context,{type:'role',role:role.id,label:role.name,phase:'model'});
       if (role.id === 'tester') {
@@ -7176,19 +7214,7 @@ async function runTeam(task) {
     }
     if(task.vision && task.visual?.status==='failed') {task.validation.passed=false;task.validation.failures.push('Requested visual audit failed: '+task.visual.error.slice(0,220));}
     if(task.vision && task.visual?.status==='skipped') task.validation.skipped.push('Candidate screenshot audit is required after applying/rebuilding the new source.');
-    if(task.projectAuditVersion===2){
-      const current=await refreshProjectIdentity(task),artifacts={};
-      for(const receipt of task.evidenceReceipts||[])if(receipt.artifact&&!Object.hasOwn(artifacts,receipt.artifact.file)){
-        try{
-          const artifact=receipt.artifact;
-          const verified=artifact.kind==='native'
-            ?await(await pythonPipeline()).builder.verifyArtifact({folder:await projectPath(task.project),buildId:artifact.buildId,signal:controller.signal})
-            :await(await projectArchive()).verify(task.project,{file:artifact.file,includeGenerated:artifact.includeGenerated===true,signal:controller.signal});
-          artifacts[artifact.file]=(!verified.file||verified.file===artifact.file)?verified.sha256:null;
-        }catch{artifacts[receipt.artifact.file]=null;}
-      }
-      task.projectEvidence=auditProjectEvidence(task,await refreshProjectIdentity(task),artifacts);
-    }
+    await refreshTeamEvidence(task,controller.signal);
     reconcileTeamValidation(task);
     if(task.hostingRequested&&task.publish&&!task.readOnly){task.hosting=cloudflareMissionEvidence(task.actions,task.objective);if(!task.hosting.verified){task.validation.passed=false;task.validation.failures.push(task.hosting.message);}}
     await teamEvent(task, `Final checks: ${task.validation.passed ? 'passed' : 'issues found'}.`);
@@ -7275,6 +7301,7 @@ async function atomicUpdateJson(filename,value){
   await mkdir(path.dirname(filename),{recursive:true});const temporary=filename+'.'+randomUUID()+'.tmp';await writeFile(temporary,JSON.stringify(value,null,2)+'\n');
   for(let attempt=0;;attempt++){try{await rename(temporary,filename);return;}catch(error){if(!['EPERM','EBUSY','EACCES'].includes(error.code)||attempt>=10)throw error;await new Promise(resolve=>setTimeout(resolve,30*(attempt+1)));}}
 }
+const pollApprovedUpdateState=coalescePoll(()=>approvedUpdateState());
 async function approvedUpdateState(){
   let pending=null,installer=null,error=null;
   try{[pending,installer]=await Promise.all([updateDocument(PENDING_UPDATE_FILE),updateDocument(UPDATE_STATUS_FILE)]);}catch(caught){error=String(caught.message).slice(0,500);}
@@ -7758,8 +7785,8 @@ server.on('request',async (req, res) => {
     const evaluationStop=pathname.match(/^\/api\/workflow-evaluations\/([a-f0-9-]{36})\/stop$/i);
     if(req.method==='POST'&&evaluationStop)return json(res,200,await(await workflowEvaluations()).stop(evaluationStop[1]));
     if (req.method === 'GET' && pathname === '/api/teams') {
-      await approvedUpdateState();
-      return json(res, 200, {tasks:teamStore.tasks.map(teamSummary),roles:TEAM_ROLES,runner:teamRunner ? 'busy':'idle',running:teamStore.tasks.filter(t=>t.status==='running').length, maxParallelJobs:MAX_TEAM_JOBS,maxInference:MAX_INFERENCE,memoryProjects:Object.keys(agentMemory.projects).length});
+      await pollApprovedUpdateState();
+      return conditionalJson(req,res, {tasks:teamStore.tasks.map(teamSummary),roles:TEAM_ROLES,runner:teamRunner ? 'busy':'idle',running:teamStore.tasks.filter(t=>t.status==='running').length, maxParallelJobs:MAX_TEAM_JOBS,maxInference:MAX_INFERENCE,memoryProjects:Object.keys(agentMemory.projects).length});
     }
     if (req.method === 'POST' && pathname === '/api/teams') {
       const task = await createTeamTask(await bodyJson(req));
@@ -7784,7 +7811,7 @@ server.on('request',async (req, res) => {
       const task=teamStore.tasks.find(item=>item.id===teamMatch[1]);
       if(!task)return fail(res,404,'Agent team task not found.');
       const action=teamMatch[2];
-      if(req.method==='GET'&&!action){await approvedUpdateState();let approvalConflict=null;if(task.type==='self-improve'&&task.status==='awaiting_approval')try{await sourcePatchRecords(task,'apply');}catch(error){approvalConflict=String(error.message).slice(0,800);}const {preferenceContext:_omittedTaskPref,...publicTask}=task;const publicSteps=(task.steps||[]).map(({preferenceContext:_omittedStepPref,...step})=>step);return json(res,200,{task:{...publicTask,steps:publicSteps,runOutcome:runOutcome(task,!task.runOutcome),projectType:task.type==='self-improve'?'application':task.projectType||'application',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,approvalConflict}});}
+      if(req.method==='GET'&&!action){await pollApprovedUpdateState();let approvalConflict=null;if(task.type==='self-improve'&&task.status==='awaiting_approval')try{await sourcePatchRecords(task,'apply');}catch(error){approvalConflict=String(error.message).slice(0,800);}const {preferenceContext:_omittedTaskPref,...publicTask}=task;const publicSteps=(task.steps||[]).map(({preferenceContext:_omittedStepPref,...step})=>step);return json(res,200,{task:{...publicTask,steps:publicSteps,runOutcome:runOutcome(task,!task.runOutcome),projectType:task.type==='self-improve'?'application':task.projectType||'application',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,approvalConflict}});}
       if(req.method==='POST'&&['pause','resume'].includes(action)){await controlTeam(task,action);return json(res,200,{task:teamSummary(task)});}
       if(req.method==='POST'&&action==='cancel'){await cancelTeam(task,{code:'CANCEL_REQUESTED',source:'team_cancel_api'});return json(res,200,{task:teamSummary(task)});}
       if(req.method==='POST'&&action==='retry'){
@@ -7792,7 +7819,7 @@ server.on('request',async (req, res) => {
         const retryInput=Number(req.headers['content-length']||0)>0||req.headers['transfer-encoding']?await bodyJson(req):{};
         const retryMode=retryInput.performance_mode??task.performance?.mode;
         const retryOptions=retryPerformanceOptions(task.performance,retryInput.options);
-        const newer=await createTeamTask({type:task.type,projectType:task.projectType,objective:task.objective,requirements:task.requirements||[],localFiles:(task.localFiles||[]).map(item=>item.id),readOnly:task.readOnly,project:['project','analysis'].includes(task.type)?task.project:undefined,model:task.model,web:task.web,run:task.run,vision:task.vision,computer:task.computer,publish:task.publish,systemInstructions:task.systemInstructions,cloudMode:task.cloudMode||'local',reasoningEffort:task.reasoningEffort,performance_mode:retryMode,profile:retryInput.profile||task.performance?.profile,options:{...retryOptions,think:task.thinking===true},keep_alive:retryInput.keep_alive??task.performance?.keep_alive},task.automatic?{reason:'Explicit retry of '+(task.reason||'six-role workflow'),requiresImplementation:task.requiresImplementation,readOnly:task.readOnly,chatContext:task.chatContext}:null);
+        const newer=await createTeamTask({type:task.type,projectType:task.projectType,objective:task.objective,requirements:task.requirements||[],localFiles:(task.localFiles||[]).map(item=>item.id),readOnly:task.readOnly,executionRequested:task.executionRequested,workflowMode:task.workflowMode,project:['project','analysis'].includes(task.type)?task.project:undefined,model:task.model,web:task.web,run:task.run,vision:task.vision,computer:task.computer,publish:task.publish,systemInstructions:task.systemInstructions,cloudMode:task.cloudMode||'local',reasoningEffort:task.reasoningEffort,performance_mode:retryMode,profile:retryInput.profile||task.performance?.profile,options:{...retryOptions,think:task.thinking===true},keep_alive:retryInput.keep_alive??task.performance?.keep_alive},task.automatic?{reason:'Explicit retry of '+(task.reason||'six-role workflow'),requiresImplementation:task.requiresImplementation,readOnly:task.readOnly,chatContext:task.chatContext}:null);
         return json(res,201,{task:teamSummary(newer)});
       }
       if(req.method==='POST'&&action==='approve'){const result=await approveTeam(task);return json(res,200,result);}
