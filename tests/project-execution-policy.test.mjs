@@ -16,6 +16,8 @@ test('explicit manifest wins and the canonical identity and revision detect actu
  await writeFile(path.join(dir,'vanta.project.json'),'{"version":1,"projectType":"python"}');assert.equal(policy.bind(await policy.snapshot('fixture'),a).code,'PROJECT_CONTEXT_CHANGED');
 });
 test('schema rejects direct equivalent invocation and names the supported script without execution',()=>{
+ assert.equal(acceptanceCriteria('Build a clear homepage in the test project.').find(x=>x.category==='pure_function_tests').required,false);
+ assert.equal(acceptanceCriteria('Run its tests.').find(x=>x.category==='pure_function_tests').required,true);
  const p=commandPlan(base,'node',['--test','timer.test.mjs']);assert.equal(p.allowed,false);assert.equal(p.response.executed,false);assert.deepEqual(p.response.nextTool.arguments,{project:'fixture',script:'test-timer'});assert.equal(p.operationIdentity.key,commandPlan(base,'test-timer').operationIdentity.key);assert.equal(commandPlan(base,'test-timer',['--test']).allowed,false);assert.equal(commandPlan(base,'nonexistent').allowed,false);
  assert.equal(pythonEligibility(base,'Build Python because the ZIP helper is Python').allowed,false);
 });
