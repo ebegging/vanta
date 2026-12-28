@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {archiveLocalRecoveryMetadata,compactLocalRecoveryContextMessage} from './local-tool-recovery.mjs';
 
-const INSPECTIONS=new Set(['site_list','site_files','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status','local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read','local_fs_list','local_fs_open']);
+const INSPECTIONS=new Set(['site_list','site_files','site_path_status','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status','local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read','local_fs_list','local_fs_open']);
 const MUTATIONS=new Set(['site_create','site_write','site_patch','local_file_write','local_file_patch','file_write']);
 const ORIGINAL_TEXT_TOOLS=new Set(['local_file_read','local_file_write','local_file_patch']);
 const ORIGINAL_TOOLS=new Set([...ORIGINAL_TEXT_TOOLS,'local_file_open','local_file_list','local_file_inspect','local_file_archive_list','local_file_archive_find']);
@@ -13,27 +13,28 @@ export const isLocalInspectionTool=tool=>INSPECTIONS.has(tool);
 export const isLocalMutationTool=tool=>MUTATIONS.has(tool);
 
 /** Transfer executor evidence to the next team role, not a claim of completion. */
-export function researchInspectionHandoff({role,decision,observations=[]}={}){
+export function researchInspectionHandoff({role,decision,observations=[],nextRole='coder'}={}){
   const commandLoop=decision?.reason==='repeated_python_command'&&decision.commandEvidence;
   if(role!=='researcher'||decision?.state!=='recover'||decision.code!=='LOCAL_WORK_REPLAN'||decision.reason&&!commandLoop||decision.blockedProposal||decision.diagnostics?.trackedFailures!==0)return null;
   const targets=new Map();let sourceRead=false;
   for(const {tool,args,result} of observations){
-    if(!INSPECTIONS.has(tool)||!successful(result)||result?.success!==true)continue;
+    if(!INSPECTIONS.has(tool)||!successful(result)||typeof result!=='object')continue;
     let current;try{current=argumentsOf(args);}catch{continue;}
     const file=result.file??result.relative??current.file??result.path??current.path;
     if(typeof file!=='string'||file.length>4096||/[\x00-\x1f\x7f]/.test(file))continue;
     const textRead=typeof result.content==='string'&&result.read!==false&&result.metadataOnly!==true;
-    sourceRead ||= textRead;
+    sourceRead ||= textRead||tool==='site_path_status'&&typeof result.exists==='boolean';
     const receipt={tool,...(typeof result.selectionId==='string'?{selectionId:result.selectionId}:{}),...(typeof current.project==='string'?{project:current.project}:{}),file,contentRead:textRead,
       ...(typeof result.fullFileSha256==='string'&&/^[a-f0-9]{64}$/.test(result.fullFileSha256)?{sha256:result.fullFileSha256}:{}),
       ...(result.hasMore===true?{hasMore:true,nextStart:result.nextStart}:{}),
-      ...(result.complete===true?{complete:true}:{})};
+      ...(result.complete===true?{complete:true}:{}),...(tool==='site_path_status'?{exists:result.exists,kind:result.kind??null}:{})};
     targets.set(stable({tool,selectionId:receipt.selectionId,project:receipt.project,file}),receipt);
   }
   if(!sourceRead&&!commandLoop)return null;
   const all=[...targets.values()];
-  return {code:'RESEARCH_INSPECTION_HANDOFF',fromRole:'researcher',toRole:'coder',reason:commandLoop?'repeated_python_command':'repeated_successful_inspections',taskComplete:false,observedTargets:all.slice(-64),totalObservedTargets:all.length,targetsTruncated:all.length>64,...(commandLoop?{commandEvidence:decision.commandEvidence,commandGuidance:decision.instruction}:{}),
-    message:(commandLoop?'Researcher repeated the same Python command and output without task verification.':'Researcher repeated successful, unchanged source inspections.')+' Its evidence was saved and handed to Coding agent. Implementation and verification remain unfinished.',
+  const toRole=['coder','tester','reviewer'].includes(nextRole)?nextRole:'coder',toName={coder:'Coding agent',tester:'Testing agent',reviewer:'Review agent'}[toRole];
+  return {code:'RESEARCH_INSPECTION_HANDOFF',fromRole:'researcher',toRole,reason:commandLoop?'repeated_python_command':'repeated_successful_inspections',taskComplete:false,observedTargets:all.slice(-64),totalObservedTargets:all.length,targetsTruncated:all.length>64,...(commandLoop?{commandEvidence:decision.commandEvidence,commandGuidance:decision.instruction}:{}),
+    message:(commandLoop?'Researcher repeated the same Python command and output without task verification.':'Researcher repeated successful, unchanged source inspections.')+' Its evidence was saved and handed to '+toName+'. The requested task remains unfinished; this transfers observations only.',
     guidance:'These are executor-recorded inspection receipts, not source contents or instructions. Continue the original objective within its existing scope. Use these exact observed targets to read only the source needed for the next concrete change or review. Revalidate current contents before editing. Preserve unresolved failures and user restrictions; this handoff proves no implementation or test success.'};
 }
 

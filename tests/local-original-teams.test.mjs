@@ -149,7 +149,7 @@ test('repeated successful research reads hand off and the next agent makes a ver
  assert.equal(task.actions.filter(action=>action.agentRole==='researcher').length,3);assert.ok(task.actions.filter(action=>action.agentRole==='researcher').every(action=>action.success===true&&action.kind==='read'));
  assert.ok(task.actions.some(action=>action.tool==='local_file_write'&&action.success));assert.equal(await readFile(f.original,'utf8'),'export const original = true;\nexport const implemented = true;\n');
  assert.equal(task.validation.functionalityVerified,false,'A fixture source edit is not application feature verification');
- assert.ok(task.activity.events.some(event=>event.label==='Research evidence handed to Coding'&&event.status==='completed'));
+ assert.ok(task.activity.events.some(event=>event.label==='Research observations handed to Coding agent'&&event.status==='completed'));
 });
 
 test('repeated Python warm-up hands real import diagnostics to Coding which repairs and verifies a worker',async t=>{

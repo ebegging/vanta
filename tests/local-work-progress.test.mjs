@@ -99,6 +99,14 @@ test('research handoff cannot conceal failed operations, archive-only evidence o
   for(const update of [{state:'stalled'},{code:'LOCAL_CREDENTIAL_SELECTION_REQUIRED'},{reason:'completed_format_inspection'},{diagnostics:{trackedFailures:1}},{blockedProposal:{executed:false}}])assert.equal(researchInspectionHandoff({role:'researcher',decision:{...decision,...update},observations}),null);
   for(const result of [{success:false,content:'failed'},{success:true,read:false,content:'metadata'},{success:true,metadataOnly:true,content:'metadata'},{success:true,content:null},{success:true,recoverable:true,content:'not ready'}])assert.equal(researchInspectionHandoff({role:'researcher',decision,observations:[{...read(),result}]}),null);
 });
+test('project inspections without a success flag and metadata-only facts can hand off to an active review stage',()=>{
+ const decision={state:'recover',code:'LOCAL_WORK_REPLAN',diagnostics:{trackedFailures:0}};
+ for(const observation of [{tool:'site_read',args:{project:'fixture',file:'main.py'},result:{content:'value = 1',file:'main.py'}},{tool:'site_path_status',args:{project:'fixture',file:'main.py'},result:{exists:true,kind:'file',file:'main.py'}}]){
+  const handoff=researchInspectionHandoff({role:'researcher',decision,observations:[observation],nextRole:'reviewer'});
+  assert.equal(handoff.toRole,'reviewer');assert.equal(handoff.taskComplete,false);assert.match(handoff.message,/Review agent/);assert.equal(handoff.observedTargets[0].contentRead,observation.tool==='site_read');
+  assert.equal(researchInspectionHandoff({role:'researcher',decision,observations:[{...observation,result:{...observation.result,error:'read failed'}}]}),null);
+ }
+});
 
 test('research handoff records partial reads and bounded exact targets without pretending all evidence is included',()=>{
   const observations=Array.from({length:70},(_,index)=>({tool:'local_file_open',args:{id:'local-fixture',file:'guessed.js'},result:{success:true,selectionId:'local-fixture',file:`src/file-${index}.js`,content:'part',hasMore:true,nextStart:51}}));

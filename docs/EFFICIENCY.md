@@ -8,6 +8,8 @@ Read-only reviews skip Coding and Improvement. Testing also skips when execution
 
 Earlier execution receipts are handed between roles with source revisions and verified artifact identity. Reuse is labeled as historical execution; it cannot create a new passing receipt. Changed source or artifacts invalidate reuse. Repeated inspections compare substantive evidence, excluding new receipt IDs and timestamps, so unchanged reads cannot disguise a loop.
 
+Successful project reads use the same outcome rules as original-file reads when handing research observations forward, including legacy results without an explicit success flag. Read-only handoffs target Review (or requested Testing), not skipped Coding. This transfers observations without declaring the task finished. Inspection-only prompts omit unrelated Python build/test instructions and keep earlier project memory subordinate to the current objective.
+
 `python_project` with `action: "verify"` returns the current smoke result once at the top level, plus compact build identity and a receipt path. Complete build logs stay in the registered receipt. `action: "inspect", artifactOnly: true` still returns the registered executable, hash, source freshness and historical verification without running the executable.
 
 Exact feedback context is stored under private `data/preference-contexts/` with integrity-checked content references in the chat/team stores. Legacy inline contexts migrate on startup. Feedback and dataset exports hydrate the original payload; missing or corrupt context causes an explicit error rather than reconstructed training data. Back up this directory together with the stores and `preference-tool-schemas/`.

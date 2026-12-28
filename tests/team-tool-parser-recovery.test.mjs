@@ -116,6 +116,18 @@ test('adaptive review uses three inspection roles, honest skipped stages and con
  const first=await fetch(f.base+'/api/teams'),tag=first.headers.get('etag');await first.text();assert.ok(tag);const same=await fetch(f.base+'/api/teams',{headers:{'if-none-match':tag}});assert.equal(same.status,304);assert.equal(await same.text(),'');
 });
 
+test('adaptive project research transfers repeated real observations to Review without invoking skipped Coding',async t=>{
+ const f=await fixture(t,({role,project,body,finish})=>{
+  if(role==='Researcher')return finish('',[{function:{name:'site_read',arguments:{project,file:'main.py'}}}]);
+  if(role==='Review agent'){assert.ok(body.messages.some(m=>String(m.content).includes('RESEARCH HANDOFF')));assert.ok(!body.messages.some(m=>String(m.content).includes('PYTHON RELIABILITY:')));}
+  finish('Observed source inspection only; no behavior tests requested or performed.');
+ });
+ const folder=path.join(f.root,'projects/research-handoff');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const response=await f.api('/api/teams','POST',{workflowMode:'adaptive',readOnly:true,type:'project',projectType:'python',project:'research-handoff',objective:'Read main.py and report its value. Do not edit or run it.',model:MODEL,run:false,web:false});
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Research handoff did not finish');
+ assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));const step=task.steps.find(s=>s.id==='researcher');assert.equal(step.handoff.toRole,'reviewer');assert.equal(step.handoff.taskComplete,false);assert.equal(step.calls,3);assert.equal(task.steps.find(s=>s.id==='coder').status,'skipped');assert.ok(task.actions.every(a=>a.tool==='site_read'&&a.success));assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 1\n');
+});
+
 test('adaptive implementation reuses current receipts and skips improvement only after explicit clean review',async t=>{
  const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
   if(['Orchestrator','Researcher','Review agent'].includes(role))assert.ok(!body.tools.some(t=>['site_write','site_task','python_run'].includes(t.function.name)));
