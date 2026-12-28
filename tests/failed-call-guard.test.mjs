@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createFailedCallGuard} from '../tools/failed-call-guard.mjs';
+import {createFailedCallGuard,teamFailedCheckHandoff} from '../tools/failed-call-guard.mjs';
 
 test('blocks identical failed non-read calls while preserving original failure details',()=>{
   const guard=createFailedCallGuard();
@@ -73,4 +73,23 @@ test('deep distinct arguments never collide and successful commands or changed e
   guard.observe('site_task',{script:'test'},{success:false,error:'Failed'});
   guard.observe('site_read',{file:'a.js'},{success:true,sha256:'second'});
   assert.equal(guard.check('site_task',{script:'test'}),null);
+});
+
+test('failed project checks hand executor evidence to a later repair role without claiming success',()=>{
+  const guard=createFailedCallGuard(),args={project:'demo',script:'test'};
+  guard.observe('site_task',args,{success:false,error:'AssertionError: saved state differs'});
+  const options={role:'researcher',type:'project',readOnly:false,project:'demo',tool:'site_task',args};
+  assert.equal(teamFailedCheckHandoff({...options,blockedRetry:guard.check('site_task',args)}),null);
+  const blockedRetry=guard.check('site_task',args);
+  for(const [role,toRole] of [['researcher','coder'],['tester','improver'],['reviewer','improver']]){
+    const handoff=teamFailedCheckHandoff({...options,role,blockedRetry});
+    assert.equal(handoff.toRole,toRole);assert.equal(handoff.taskComplete,false);assert.equal(handoff.pending,true);
+    assert.equal(handoff.originalFailure.error,'AssertionError: saved state differs');
+    assert.deepEqual(handoff.command.arguments,args);assert.match(handoff.guidance,/before rerunning/);
+  }
+  for(const update of [{role:'coder'},{role:'improver'},{role:'orchestrator'},{readOnly:true},{type:'analysis'},
+    {tool:'cloudflare_deploy'},{args:{...args,project:'other'}},{args:{...args,script:'start'}},{blockedRetry:{...blockedRetry,executed:true}}]){
+    assert.equal(teamFailedCheckHandoff({...options,blockedRetry,...update}),null);
+  }
+  assert.equal(guard.check('site_task',args).code,'REPEATED_FAILED_CALL','handoff does not clear or falsify the original failure');
 });

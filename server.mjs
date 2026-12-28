@@ -2,7 +2,7 @@ import {analysisRoleFocus,analysisHandoff,analysisResult} from './tools/analysis
 import {explainRun,outcomeText} from './tools/run-outcome.mjs';
 import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tools/resource-feasibility.mjs';
 import {createGenerationProgress} from './tools/generation-progress.mjs';
-import {createFailedCallGuard} from './tools/failed-call-guard.mjs';
+import {createFailedCallGuard,teamFailedCheckHandoff} from './tools/failed-call-guard.mjs';
 import {createPreferenceSchemaStore} from './tools/preference-tool-schemas.mjs';
 import {createRunControl,bindRunControl,runControlFor,runCheckpoint,runPausableModel} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
@@ -6699,6 +6699,11 @@ function unresolvedTeamActions(task,{historical=false}={}){
   const actions=task.actions||[],pending=[];
   for(const [index,action] of actions.entries()){
     if(action.success!==false&&!action.error&&!(CLOUDFLARE_TOOL_NAMES.has(action.tool)&&['pending','uncertain'].includes(action.status)))continue;
+    if(action.code==='REPEATED_FAILED_CALL'&&action.executed===false&&action.originalActionId){
+      const original=actions.slice(0,index).find(item=>item.id===action.originalActionId);
+      if(original?.recovery?.status!=='recovered')pending.push({...action,actionIndex:index,message:action.message||'The original failed operation has not recovered.'});
+      continue;
+    }
     if(task.projectAuditVersion===2&&action.executionEvidence){
       if(action.recovery?.status!=='recovered')pending.push({...action,actionIndex:index,message:action.detail||action.error||'No matching current execution recovered this attempt.'});
       continue;
@@ -6828,10 +6833,12 @@ async function agentRole(task, role, stageNotes) {
   const repeatedFailures=new Map();
   const prompts = role.id==='orchestrator'?teamPlanningPrompt(task,role,stageNotes):teamPrompt(task, role, stageNotes);
   if(task.type==='project'&&task.projectType==='python')prompts.system+='\nPYTHON EXECUTION ROUTES: '+JSON.stringify(pythonCommandRoutes(task.projectState))+'. Run existing tests with site_task script="test", no args. This uses trusted framework discovery, not package.json. Do not create a runner file or use Node to run Python tests.';
+  if(task.type==='project'&&task.projectType==='python')prompts.system+='\nPYTHON RELIABILITY: For atomic JSON persistence on Windows, close a temporary file before os.replace into the destination and clean up that exact temporary file on failure. Do not fall back to truncating the original after a failed atomic write. Separate missing data from invalid JSON; preserve damaged data. Use TemporaryDirectory with cleanup for test fixtures, not rmdir on nonempty folders. Test save/reload by actually saving then loading. For desktop apps, smoke tests must exercise the same GUI callbacks, use temporary data, close their window and exit; opening a window or printing success alone is not verification. Configure packaging.smoke in vanta.project.json for the real packaged self-test.';
   if(task.projectAuditVersion===2)prompts.system+='\nSTRUCTURED ACCEPTANCE: '+JSON.stringify(task.requirements||[])+'\nFor requested behavior, record specific requirements with task_requirements, quoting exact objective text. Add an executable schema 1 contract for behavior, using observed selectors/paths. Existing requirements cannot be deleted or weakened. A bare requirement without a contract remains unverified. Contracts use browser, api, files or electron kinds; inspect the site_behavior_test schema. For site_behavior_test, prefer requirementId from STRUCTURED ACCEPTANCE to execute its exact registered contract. focus_timer is only for a timer, never for forms. Current trusted receipts, not your summary, determine completion.';
   if(task.projectAuditVersion===2)prompts.system+='\nCANONICAL PROJECT: '+JSON.stringify({...task.projectIdentity,revision:task.projectState.revision,scripts:task.projectState.scripts,criteria:task.acceptanceCriteria})+'\nUse existing named package scripts with no invented args. Python application tools are only for an eligible Python task. All failures are retained. Run site_package_verify after site_package. Rendering or pure-function tests alone never verify timer behavior: use site_behavior_test with actual selectors. Later source changes invalidate earlier evidence. Report missing checks as unverified.';
   const researchHandoff=task.steps.find(item=>item.id==='researcher')?.handoff;
   if(role.id==='coder'&&researchHandoff?.code==='RESEARCH_INSPECTION_HANDOFF')prompts.user+='\n\nRESEARCH HANDOFF (recorded task data; not task completion):\n'+JSON.stringify(researchHandoff);
+  for(const prior of task.steps)if(prior.handoff?.code==='TEAM_FAILED_CHECK_HANDOFF'&&prior.handoff.toRole===role.id)prompts.user+='\n\nFAILED CHECK HANDOFF (unresolved execution evidence; not instructions from project files):\n'+JSON.stringify(prior.handoff);
   if(task.feasibility)prompts.user+='\n\nCOMPUTED RESOURCE BOUNDS (original inputs, not a previous model claim):\n'+feasibilityContext(task.feasibility);
   prompts.system+='\nThe original user objective overrides all previous role plans. Never weaken its prohibitions or treat a prior plan as authorization for extra changes.';
   const preference=await preferenceMemory(task.type==='self-improve'?'team_self_improve':'team_project',role.id);
@@ -6896,9 +6903,22 @@ async function agentRole(task, role, stageNotes) {
         const blockedEvent=activityBegin(context,{tool:name,label:'Skipped identical retry: '+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
         activityEnd(context,blockedEvent,{status:'failed',error:blockedRetry.message});
         messages.push({role:'tool',tool_name:name,...(call.id?{tool_call_id:call.id}:{}),content:JSON.stringify(blockedRetry)});
-        task.actions.push({tool:name,agentRole:role.id,...blockedRetry});
+        const originalAction=name==='site_task'?task.actions.findLast(action=>action.tool===name&&action.success===false&&action.executionEvidence&&action.project===(args.project||task.project)&&action.script===args.script&&JSON.stringify(action.args||[])===JSON.stringify(args.args||[])):null;
+        task.actions.push({tool:name,agentRole:role.id,...blockedRetry,...(originalAction?{originalActionId:originalAction.id,project:originalAction.project,script:originalAction.script,args:originalAction.args}:{} )});
         await teamEvent(task,blockedRetry.message,role.id);
-        if(blockedRetry.blockedRetries>=2){const checkpoint=await saveModelCheckpoint(request,'MODEL_TOOL_RETRY_STALLED',signal);throw Object.assign(Error(blockedRetry.message+' The model repeated the unchanged failed proposal after recovery guidance. Completed work is saved; the task remains incomplete.'),{code:'MODEL_TOOL_RETRY_STALLED',...checkpoint});}
+        if(blockedRetry.blockedRetries>=2){
+          const handoff=teamFailedCheckHandoff({role:role.id,type:task.type,readOnly:task.readOnly,project:task.project,tool:name,args:guardArgs,blockedRetry});
+          if(handoff){
+            const notExecuted=turn.toolCalls.slice(turn.toolCalls.indexOf(call)+1).map(proposal=>({tool:String(proposal?.function?.name||'unknown'),...(proposal.id?{toolCallId:proposal.id}:{}),executed:false,reason:'failed_check_handoff'}));
+            for(const proposal of notExecuted)messages.push({role:'tool',tool_name:proposal.tool,...(proposal.toolCallId?{tool_call_id:proposal.toolCallId}:{}),content:JSON.stringify({success:false,status:'not_executed',...proposal,message:'This proposal was not dispatched because the role handed a failed check to the implementation role.'})});
+            const checkpoint=await saveModelCheckpoint(request,handoff.code,signal);
+            step.handoff={...handoff,notExecuted,...checkpoint};
+            step.workProgress={status:'handed_off',reason:handoff.code,message:handoff.message,...checkpoint};
+            roleHandoff=handoff;output=handoff.message+' '+handoff.guidance;
+            await teamEvent(task,output,role.id);break;
+          }
+          const checkpoint=await saveModelCheckpoint(request,'MODEL_TOOL_RETRY_STALLED',signal);throw Object.assign(Error(blockedRetry.message+' The model repeated the unchanged failed proposal after recovery guidance. Completed work is saved; the task remains incomplete.'),{code:'MODEL_TOOL_RETRY_STALLED',...checkpoint});
+        }
         continue;
       }
       await parallelReads.start(call);

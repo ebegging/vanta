@@ -106,6 +106,55 @@ function assertRecovered(result,originalError=PARSE_ERROR){
   assert.ok(updates.every(r=>r.attempt===1&&r.maxAttempts===1));
 }
 
+for(const repair of [true,false])test('a repeated failed research test hands off without replay and '+(repair?'verifies the actual repair':'retains the unresolved failure'),async t=>{
+  let handoffSeen=false;
+  const call=(name,args)=>({function:{name,arguments:args}});
+  const f=await fixture(t,({role,roleAttempt,body,project,finish})=>{
+    if(role==='Researcher'){
+      if(roleAttempt===1)return finish('',[
+        call('site_write',{project,file:'main.py',content:'value = 2\n'}),
+        call('site_write',{project,file:'test_repair.py',content:'import unittest\nfrom main import value\nclass TestValue(unittest.TestCase):\n    def test_required_value(self):\n        self.assertEqual(value, 3)\n'}),
+        call('site_task',{project,script:'test'})
+      ]);
+      return finish('',[call('site_task',{project,script:'test'}),...(roleAttempt>=3?[call('site_write',{project,file:'must-not-run.txt',content:'stale proposal'})]:[])]);
+    }
+    if(role==='Coding agent'){
+      if(roleAttempt===1){
+        handoffSeen=body.messages.some(m=>m.role==='user'&&m.content.includes('TEAM_FAILED_CHECK_HANDOFF')&&m.content.includes('site_task'));
+        return finish('',[call('site_read',{project,file:'main.py'})]);
+      }
+      if(roleAttempt===2&&repair)return finish('',[call('site_write',{project,file:'main.py',content:'value = 3\n'}),call('site_task',{project,script:'test'})]);
+    }
+    finish(role+': recorded findings handed to the next role.');
+  });
+  const response=await f.api('/api/teams','POST',{type:'project',projectType:'python',project:'repair-handoff',objective:'Repair the Python application check, run the real test and review the result.',model:MODEL,cloudMode:'local',run:true,web:false,vision:false,computer:false});
+  assert.equal(response.status,201,response.text);
+  let task;
+  await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['running','queued'].includes(task.status);},'Repair handoff did not terminate');
+  assert.notEqual(task.status,'failed',task.error);
+  assert.ok(task.steps.every(step=>step.status==='completed'),JSON.stringify(task.steps.map(s=>({id:s.id,status:s.status}))));
+  assert.ok(handoffSeen,'Coding must receive executor-recorded failing-check context');
+  const handoff=task.steps.find(s=>s.id==='researcher').handoff;
+  assert.equal(handoff.code,'TEAM_FAILED_CHECK_HANDOFF');assert.equal(handoff.taskComplete,false);
+  assert.deepEqual(handoff.notExecuted.map(p=>p.tool),['site_write']);
+  assert.equal(await stat(path.join(f.root,'projects/repair-handoff/must-not-run.txt')).then(()=>true,()=>false),false);
+  assert.equal(await readFile(path.join(f.root,'projects/repair-handoff/main.py'),'utf8'),repair?'value = 3\n':'value = 2\n');
+  assert.ok(task.actions.some(a=>a.tool==='site_task'&&a.agentRole==='researcher'&&a.success===false),'Original failed execution must remain');
+  const failed=task.actions.find(a=>a.tool==='site_task'&&a.agentRole==='researcher'&&a.executionEvidence);
+  if(repair){
+  assert.ok(task.actions.some(a=>a.tool==='site_task'&&a.agentRole==='coder'&&a.success===true),'Repaired check must actually run: '+JSON.stringify(task.actions.filter(a=>a.tool==='site_task')));
+  assert.equal(task.pendingToolActions.length,0,JSON.stringify(task.pendingToolActions));
+  assert.equal(failed.recovery.status,'recovered');
+  }else{
+    assert.equal(task.status,'needs_fixes');assert.equal(task.validation.passed,false);
+    assert.equal(failed.recovery.status,'open');
+    assert.ok(task.pendingToolActions.some(a=>a.id===failed.id));
+    assert.ok(task.pendingToolActions.some(a=>a.code==='REPEATED_FAILED_CALL'));
+  }
+  assert.ok(task.actions.filter(a=>a.code==='REPEATED_FAILED_CALL').every(a=>a.originalActionId===failed.id));
+  assert.equal(f.calls.filter(c=>c.role==='Researcher').length,3);assert.equal(f.cloudCalls.length,0);
+});
+
 test('a malformed Orchestrator tool turn recovers before all six real roles and the actual file edit',async t=>{
   const f=await fixture(t,({role,roleAttempt,body,project,fail,finish})=>{
     if(role==='Orchestrator'&&roleAttempt===1)return fail({thinking:'Abandoned malformed planner draft.'});
@@ -203,7 +252,8 @@ test('enabled execution, web, desktop and hosting capabilities are available to 
  assert.ok(result.saved.team?.id,result.response.text);
  const firstTurns=ROLES.map(role=>f.calls.find(call=>call.role===role));assert.ok(firstTurns.every(Boolean));const tools=firstTurns[0].body.tools,names=tools.map(tool=>tool.function.name);
  for(const call of firstTurns)assert.deepEqual(call.body.tools,tools);
- for(const name of ['site_write','site_task','site_install','search_web','read_web_page','research_scrape','python_run','browser_automate','desktop_snapshot','desktop_click','vision_audit','python_build'])assert.ok(names.includes(name),name);
+ for(const name of ['site_write','site_task','site_install','search_web','read_web_page','research_scrape','python_run','browser_automate','desktop_snapshot','desktop_click','vision_audit'])assert.ok(names.includes(name),name);
+ assert.equal(names.includes('python_build'),false,'Website tasks retain general Python execution but do not advertise Python application packaging');
  assert.ok(names.some(name=>name.startsWith('cloudflare_')));assert.equal(new Set(names).size,names.length);assert.equal(f.cloudCalls.length,0);
  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.actions.length,0,'Tool availability is not execution');assert.notEqual(task.status,'completed','A deployment without evidence remains incomplete');
 });

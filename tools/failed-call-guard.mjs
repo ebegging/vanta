@@ -50,6 +50,23 @@ function isGuardableFailure(tool,result){
   return true;
 }
 
+/** A failed project check can be diagnosed by a later implementation role.
+ * Preserve the failure and stop dispatching this role's stale proposals. This
+ * is a handoff, never a successful check or permission to replay the command.
+ */
+export function teamFailedCheckHandoff({role,type,readOnly,project,tool,args,blockedRetry}={}){
+  const toRole={researcher:'coder',tester:'improver',reviewer:'improver'}[role];
+  if(!toRole||type!=='project'||readOnly||!project||tool!=='site_task'||
+    !['test','check','lint','build'].includes(args?.script)||args.project&&args.project!==project||
+    blockedRetry?.code!=='REPEATED_FAILED_CALL'||blockedRetry.executed!==false||
+    blockedRetry.blockedRetries<2||blockedRetry.originalFailure?.tool!==tool)return null;
+  return {code:'TEAM_FAILED_CHECK_HANDOFF',fromRole:role,toRole,taskComplete:false,
+    pending:true,project,command:{tool,arguments:structuredClone(args)},
+    originalFailure:structuredClone(blockedRetry.originalFailure),
+    message:`${role} could not repair a failing project check. The failed check and saved work are handed to ${toRole}; implementation and verification remain unfinished.`,
+    guidance:'Inspect the current source and complete command diagnostics with site_command_logs. Correct the reported implementation or test-fixture defect before rerunning this check. Preserve meaningful assertions and all original acceptance requirements. No pending tool proposal is replayed, no failed result becomes successful, and a handoff alone cannot complete the task.'};
+}
+
 /**
  * Prevents identical failed non-read tool calls from re-executing when nothing
  * no state change has been observed. Original failures remain intact.
