@@ -6,9 +6,25 @@ import os from 'node:os';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {createPythonBuilder,PYTHON_BUILD_TOOLS} from '../tools/python-builder.mjs';
+import {executionReceipt,auditProjectEvidence} from '../tools/project-completion-audit.mjs';
 
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const parent=process.platform==='win32'?'E:/VantaBuildTools/python-builder-unit-tests':path.join(os.tmpdir(),'vanta-python-builder-tests');
+const parent=path.join(process.env.VANTA_TEST_TEMP||os.tmpdir(),'vanta-python-builder-tests');
+test('registered native completion evidence is rechecked without executing the app and rejects changed source or bundles',async t=>{
+ const f=await fixture(t,{packaging:{backend:'pyinstaller',name:'Fixture App',mode:'directory',smoke:{args:['--smoke-test','--report','{report}'],report:'file'}}});
+ const built=await f.service.execute('python_project',{action:'build'},f.context);
+ assert.equal(built.success,true);assert.equal(built.smoke.commandResult.exitCode,0);assert.equal(built.smoke.nativeArtifact.kind,'native');
+ const state={project:'fixture',projectId:'id',projectType:'python',revision:'rev',operationRevision:'rev'},receipt=executionReceipt(state,state,'python_project',built);
+ const task={actions:[],evidenceReceipts:[receipt],acceptanceCriteria:[{category:'application_behavior',required:true},{category:'package_verification',required:true,requiredKinds:['native']}]};
+ const calls=f.calls.length,verified=await f.service.verifyArtifact({folder:f.folder,buildId:built.buildId});assert.equal(f.calls.length,calls);
+ assert.equal(auditProjectEvidence(task,state,{[verified.file]:verified.sha256}).functionalityVerified,true);
+ const source=await fs.readFile(path.join(f.folder,'main.py'));await fs.appendFile(path.join(f.folder,'main.py'),'# changed\n');
+ await assert.rejects(f.service.verifyArtifact({folder:f.folder,buildId:built.buildId}),/current source/);await fs.writeFile(path.join(f.folder,'main.py'),source);
+ const dll=path.join(path.dirname(verified.file),'dependency.dll'),original=await fs.readFile(dll);await fs.writeFile(dll,'changed');
+ await assert.rejects(f.service.verifyArtifact({folder:f.folder,buildId:built.buildId}),/bundle changed/);await fs.writeFile(dll,original);
+ await fs.writeFile(verified.file,'changed executable');await assert.rejects(f.service.verifyArtifact({folder:f.folder,buildId:built.buildId}),/executable changed/);
+ assert.equal(f.calls.length,calls);
+});
 async function fixture(t,manifest={}){
  await fs.mkdir(parent,{recursive:true});const base=await fs.mkdtemp(path.join(parent,'case-')),home=path.join(base,'vanta'),folder=path.join(base,'original app'),buildRoot=path.join(base,'build-cache');await fs.mkdir(home);await fs.mkdir(folder);await fs.mkdir(path.join(folder,'assets'));await fs.writeFile(path.join(folder,'assets/message.txt'),'Original asset');await fs.writeFile(path.join(folder,'main.py'),'print("Original source")\n');await fs.writeFile(path.join(folder,'requirements.txt'),'');
  const cfg={version:'1.2.3',python:{version:'3.11'},packaging:{backend:'pyinstaller',name:'Fixture App',assets:['assets'],...manifest.packaging},...manifest};await fs.writeFile(path.join(folder,'vanta.project.json'),JSON.stringify(cfg));

@@ -106,6 +106,22 @@ function assertRecovered(result,originalError=PARSE_ERROR){
   assert.ok(updates.every(r=>r.attempt===1&&r.maxAttempts===1));
 }
 
+test('Python team schemas bind native tools to the assigned project and avoid unrelated ZIP routes',async t=>{
+ const f=await fixture(t,({finish})=>finish('Inspected the tool contract only. No app verification was executed.'));
+ const response=await f.api('/api/teams','POST',{type:'project',projectType:'python',project:'native-contract',objective:'Inspect the Python EXE workflow and its smoke-test requirements.',model:MODEL,cloudMode:'local',run:false,web:false,vision:false,computer:false});
+ assert.equal(response.status,201,response.text);let task;
+ await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['running','queued'].includes(task.status);},'Native contract task did not terminate');
+ for(const role of ROLES){
+  const call=f.calls.find(c=>c.role===role);assert.ok(call,role);
+  const tools=call.body.tools.map(t=>t.function),names=tools.map(t=>t.name);
+  assert.equal(names.includes('site_package_verify'),false);assert.equal(names.includes('site_package'),false);
+  for(const name of ['python_project','python_smoke'])assert.deepEqual(tools.find(t=>t.name===name).parameters.properties.project.enum,['native-contract']);
+  assert.ok(call.body.messages.some(m=>m.role==='system'&&m.content.includes('PYTHON ACCEPTANCE:')));
+ }
+ assert.notEqual(task.status,'completed','No execution receipts means native acceptance cannot be complete');
+ assert.equal(task.projectEvidence.functionalityVerified,false);
+});
+
 for(const repair of [true,false])test('a repeated failed research test hands off without replay and '+(repair?'verifies the actual repair':'retains the unresolved failure'),async t=>{
   let handoffSeen=false;
   const call=(name,args)=>({function:{name,arguments:args}});
