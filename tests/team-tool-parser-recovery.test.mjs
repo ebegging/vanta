@@ -162,6 +162,33 @@ test('Python team schemas bind native tools to the assigned project and avoid un
  assert.equal(task.projectEvidence.functionalityVerified,false);
 });
 
+test('path status inspects binary existence without text access, execution, creation or scope widening',async t=>{
+ let observed=[];
+ const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
+  if(role==='Researcher'&&roleAttempt===1)return finish('',[
+   ...['app.exe','missing.exe','bundle.zip','../outside.exe','private.key'].map(file=>({function:{name:'site_path_status',arguments:{project,file}}})),
+   {function:{name:'site_read',arguments:{project,file:'app.exe'}}}
+  ]);
+  if(role==='Researcher')observed=body.messages.filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
+  finish('Only exact path metadata was observed. No packaged application was verified.');
+ });
+ const folder=path.join(f.root,'projects/binary-status');await mkdir(folder,{recursive:true});
+ const bytes=Buffer.from([77,90,0,255,1,2]);await writeFile(path.join(folder,'app.exe'),bytes);await writeFile(path.join(folder,'bundle.zip'),Buffer.from([80,75,0,0]));
+ await writeFile(path.join(folder,'main.py'),'print("fixture")\n');
+ const response=await f.api('/api/teams','POST',{type:'project',projectType:'python',project:'binary-status',objective:'Inspect binary path metadata only without executing or changing files.',model:MODEL,cloudMode:'local',run:false,web:false,vision:false,computer:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['running','queued'].includes(task.status);},'Binary metadata inspection did not finish');
+ for(const file of ['app.exe','bundle.zip','missing.exe']){
+  const result=observed.find(r=>r.file===file&&r.read===false);assert.ok(result,file);assert.equal(result.success,true);assert.equal(result.exists,file!=='missing.exe');assert.equal(result.content,null);assert.equal(result.textRead,false);
+ }
+ const actions=task.actions.filter(a=>a.agentRole==='researcher');
+ assert.equal(actions.filter(a=>a.tool==='site_path_status'&&a.success===false).length,2);
+ assert.equal(actions.find(a=>a.tool==='site_read').success,false);
+ assert.deepEqual(await readFile(path.join(folder,'app.exe')),bytes);
+ assert.equal(await stat(path.join(folder,'missing.exe')).then(()=>true,()=>false),false);
+ assert.notEqual(task.status,'completed','Rejected scope/text operations remain visible');
+ assert.equal(task.projectEvidence.categories.find(c=>c.category==='application_behavior').status,'unverified');
+});
+
 for(const repair of [true,false])test('a repeated failed research test hands off without replay and '+(repair?'verifies the actual repair':'retains the unresolved failure'),async t=>{
   let handoffSeen=false;
   const call=(name,args)=>({function:{name,arguments:args}});
