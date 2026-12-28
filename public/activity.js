@@ -67,7 +67,7 @@ window.VantaActionDisplay=(()=>{
     const completed=tools.filter(event=>event.status==='completed'&&!event.error),pending=active?tools.filter(event=>pendingStatuses.has(event.status)):[];
     const files=[...outputs.values()];
     const current=[...timeline].reverse().find(event=>pendingStatuses.has(event.status))||timeline.at(-1);
-    return {id:text(input.id),active,phase,phaseLabel:phaseLabels[phase],model:text(input.model)||'Model not recorded',agentRole:roleName(input.agentRole||current?.role),startedAt,endedAt,timeline,outputs:files,counts:{tools:tools.length,completed:completed.length,failed:failed.length,needsContext:needsContext.length,pending:pending.length,files:files.filter(item=>item.kind!=='folder').length},current,waiting:input.waiting||null,generation:input.generation||null,control:input.control||null,stats:input.stats||null,recordedOnly:phase==='recorded',hasEvents:timeline.length>0};
+    return {id:text(input.id),active,phase,phaseLabel:phaseLabels[phase],model:text(input.model)||'Model not recorded',agentRole:roleName(input.agentRole||current?.role),startedAt,endedAt,timeline,outputs:files,counts:{tools:tools.length,completed:completed.length,failed:failed.length,needsContext:needsContext.length,pending:pending.length,files:files.filter(item=>item.kind!=='folder').length},current,waiting:input.waiting||null,generation:input.generation||null,outcome:input.outcome||null,control:input.control||null,stats:input.stats||null,recordedOnly:phase==='recorded',hasEvents:timeline.length>0};
   }
   function el(tag,cls,value){const node=document.createElement(tag);if(cls)node.className=cls;if(value!==undefined)node.textContent=text(value);return node;}
   function duration(ms){if(!finite(ms))return '—';if(ms<1000)return Math.round(ms)+'ms';const seconds=Math.floor(ms/1000);return seconds>=3600?Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m':seconds>=60?Math.floor(seconds/60)+'m '+seconds%60+'s':seconds+'s';}
@@ -85,8 +85,8 @@ window.VantaActionDisplay=(()=>{
     const metrics=el('div','activity-metrics'),countViews=[metric('Tool actions','tools'),metric('Completed','completed'),metric('Recorded failures','failed'),metric('Files saved','files')];countViews.forEach(item=>metrics.append(item.node));body.append(metrics);
     const recoverable=el('p','activity-attention');recoverable.hidden=true;body.append(recoverable);
     const timelineSection=el('section','activity-timeline-section'),timelineHeading=el('div','activity-section-title'),timelineTitle=el('h4',null,'Live timeline'),showAll=el('button','activity-show-all','Show all');showAll.type='button';timelineHeading.append(timelineTitle,showAll);const timeline=el('ol','activity-timeline'),empty=el('p','activity-empty','Waiting for the first recorded event.');timelineSection.append(timelineHeading,timeline,empty);body.append(timelineSection);
-    const outputSection=el('section','activity-outputs'),outputTitle=el('h4','activity-section-title','Saved outputs'),outputList=el('ul','activity-output-list');outputSection.append(outputTitle,outputList);body.append(outputSection);panel.append(body);host.append(panel);
-    const state={host,panel,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,generation,countViews,recoverable,timelineTitle,timeline,empty,showAll,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
+    const outputSection=el('section','activity-outputs'),outputTitle=el('h4','activity-section-title','Saved outputs'),outputList=el('ul','activity-output-list');outputSection.append(outputTitle,outputList);body.append(outputSection);panel.append(body);const outcome=el('section','activity-outcome');outcome.hidden=true;outcome.setAttribute('aria-label','Run explanation');host.append(outcome,panel);
+    const state={host,panel,outcome,outcomeKey:null,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,generation,countViews,recoverable,timelineTitle,timeline,empty,showAll,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
     showAll.addEventListener('click',()=>{state.all=!state.all;renderTimeline(state);});
     states.set(host,state);return state;
   }
@@ -107,6 +107,32 @@ window.VantaActionDisplay=(()=>{
     const keep=new Set(events.map(event=>event.id));for(const [id,row]of state.rows)if(!keep.has(id)){row.item.remove();state.rows.delete(id);}
     const nodes=displayed.map(event=>eventRow(state,event));for(const child of [...state.timeline.children])if(!nodes.includes(child))child.remove();nodes.forEach((node,index)=>{if(state.timeline.children[index]!==node)state.timeline.insertBefore(node,state.timeline.children[index]||null);});
     state.empty.hidden=events.length>0;state.showAll.hidden=events.length<=6;state.showAll.textContent=state.all?'Show recent':'Show all '+events.length;state.showAll.setAttribute('aria-expanded',String(state.all));state.timelineTitle.textContent=state.data.recordedOnly?'Recorded tool actions':'Execution timeline';
+  }
+  function renderOutcome(state){
+    const data=state.data,o=data.outcome;state.outcome.hidden=data.active||!o;
+    if(!o||data.active)return;
+    const key=JSON.stringify(o);if(state.outcomeKey===key)return;state.outcomeKey=key;
+    state.outcome.dataset.status=o.status;
+    const title=el('h3',null,o.title),reason=el('p','activity-outcome-reason',o.reason);
+    const details=el('details','activity-outcome-details'),summary=el('summary',null,'Completed work, verification and next steps');details.append(summary);
+    const group=(label,values)=>{if(!values.length)return;const section=el('section'),heading=el('h4',null,label),items=el('ul');for(const value of values)items.append(el('li',null,value));section.append(heading,items);details.append(section);};
+    const changes=o.changes||{},checks=o.checks||{};
+    group('Recorded work',[
+      (o.completedRoles?.length?'Completed roles: '+o.completedRoles.join(', '):'No completed agent roles recorded.'),
+      o.completedActions+' completed tool action(s); '+o.failedAttempts+' failed attempt(s) retained; '+o.unresolvedActions+' unresolved action(s).',
+      changes.files+' changed file(s). '+(changes.added===null?'Line changes were not measured.':'+'+changes.added+' / −'+changes.removed+' measured lines.'),
+      ...(changes.unmeasuredFiles?[changes.unmeasuredFiles+' file(s) have no line measurement.']:[]),
+      ...(changes.incomplete?['Change coverage is incomplete; inspect the Changes report and saved outputs.']:[]),
+      changes.scope||'',
+      'Checks: '+checks.recorded+' recorded, '+checks.failed+' failed, '+checks.skipped+' skipped.'
+    ].filter(Boolean));
+    group('Unfinished work and limitations',[...(o.issues||[]),...(o.gaps||[]),o.scope].filter(Boolean));
+    group('Next action',[o.nextAction]);
+    const recorded=['Reason: '+o.reasonCode,...(o.causeSource?['Source: '+o.causeSource]:[]),...(o.lastRole?['Last role: '+o.lastRole]:[]),...(o.lastOperation?['Last operation: '+o.lastOperation]:[]),...(finite(o.durationMs)?['Duration: '+duration(o.durationMs)]:[])];
+    group('Execution record',recorded);
+    if(o.derivedFromHistory)details.append(el('p','activity-outcome-history','Derived from saved receipts. Missing historical causes cannot be reconstructed.'));
+    const open=state.outcome.querySelector('details')?.open;details.open=open??o.status!=='completed';
+    state.outcome.replaceChildren(title,reason,details);
   }
   function renderGeneration(state){
     const data=state.data,g=data.generation,paused=data.control?.state==='paused',pausing=data.control?.state==='pause_requested';
@@ -136,7 +162,7 @@ window.VantaActionDisplay=(()=>{
     const pending=data.active&&data.current&&pendingStatuses.has(data.current.status)?data.current:null;
     const inactivePending=!data.active&&data.current&&pendingStatuses.has(data.current.status)?data.current:null;
     state.currentTitle.textContent=data.phase==='waiting'?'Waiting for model network data':pending?.label||data.phaseLabel;
-    state.currentText.textContent=inactivePending?'Last recorded activity: '+inactivePending.label+'. No terminal result was recorded for this operation.':data.phase==='waiting'?'No new network data has arrived. Computation progress is unverified; Stop remains available.':data.recordedOnly?'These are saved tool outcomes. Start times and live progress were not recorded.':data.phase==='failed'?'The run needs attention. Actual errors and incomplete actions remain below.':data.phase==='stopped'?'Stopped by request. Completed tool results remain recorded.':data.phase==='completed'?'The response ended. Recorded tool results do not establish that every feature works.':pending?.path||pending?.summary||'Showing actual model, tool and agent events as they arrive.';
+    state.currentText.textContent=!data.active&&data.outcome?data.outcome.reason:inactivePending?'Last recorded activity: '+inactivePending.label+'. No terminal result was recorded for this operation.':data.phase==='waiting'?'No new network data has arrived. Computation progress is unverified; Stop remains available.':data.recordedOnly?'These are saved tool outcomes. Start times and live progress were not recorded.':data.phase==='failed'?'The run needs attention. Actual errors and incomplete actions remain below.':data.phase==='stopped'?'The run stopped. Its initiating cause is not available in this activity record.':data.phase==='completed'?'The response ended. Recorded tool results do not establish that every feature works.':pending?.path||pending?.summary||'Showing actual model, tool and agent events as they arrive.';
     state.rail.hidden=data.recordedOnly;
     const stage=data.phase==='waiting'?'model':['stopped','failed'].includes(data.phase)?null:data.phase;
     for(const [key,item]of state.railItems){const seen=key==='queued'?data.startedAt!==null||data.timeline.some(event=>event.status==='queued'):key==='model'?data.timeline.some(event=>event.type==='model'):key==='tool'?data.counts.tools>0:key==='verifying'?data.timeline.some(event=>/^(?:site_check|vision_audit)$/.test(event.tool)||event.type==='phase'&&/check|verif|test/i.test(event.label)):['completed','stopped','failed'].includes(data.phase);item.dataset.state=key===stage?'current':seen?'observed':'unobserved';item.title=key===stage?'Current stage':seen?'Observed during this run':'No event recorded for this stage';if(key===stage)item.setAttribute('aria-current','step');else item.removeAttribute('aria-current');}
@@ -145,7 +171,7 @@ window.VantaActionDisplay=(()=>{
     state.recoverable.hidden=data.counts.needsContext===0;state.recoverable.textContent=data.counts.needsContext+' recorded action'+(data.counts.needsContext===1?' needs':'s need')+' context, setup or input. Details remain in the timeline.';
     renderTimeline(state);
     state.outputSection.hidden=data.outputs.length===0;state.outputList.replaceChildren();for(const output of data.outputs){const item=el('li','activity-output'),kind=el('span','activity-output-kind',output.kind==='folder'?'Folder':output.kind==='artifact'?'Artifact':output.original?'Original':'File'),path=el('span','activity-output-path',output.path);item.append(kind,path);state.outputList.append(item);}
-    tick(state);manageClock(state);return state.panel;
+    renderOutcome(state);tick(state);manageClock(state);return state.panel;
   }
   window.VantaActivity={update,derive};
   function researchReceiptView(actions){

@@ -1,3 +1,4 @@
+import {explainRun,outcomeText} from './tools/run-outcome.mjs';
 import {createGenerationProgress} from './tools/generation-progress.mjs';
 import {createRunControl,bindRunControl,runControlFor,runCheckpoint} from './tools/run-control.mjs';
 import {createProjectExecutionPolicy,commandPlan,pythonEligibility,pythonCommandRoutes,pythonCommandPlan} from './tools/project-execution-policy.mjs';
@@ -4100,6 +4101,13 @@ function activityToolResult(context,event,args,value={},error=null){
   activityEnd(context,event,{status:cancelled?'stopped':recordedStatus||(error?'failed':pending?'needs_context':value.success===false||value.passed===false?'failed':'completed'),path:activityToolPath(args,value),error:error?.message||value.error||(value.success===false&&!pending?(value.failures||[]).join('\n'):null),summary:value.pathCorrection?.kind==='nested_project_directory'?value.pathCorrection.message:pending?value.whatHappened||value.message||value.guidance||value.status:value.resultType?value.resultType==='directory_inventory'?'Folder inventory only; no file contents read.':value.resultType==='archive_inventory'?'Archive inventory only; no member contents decoded.':value.resultType==='file_metadata'?'File format metadata only; no text content read.':value.resultType==='missing'?'Path does not exist.':value.resultType==='text'?'Opened source text.':value.message||'Path inspection returned context.':value.inventoryOnly===true&&typeof value.entry==='string'?value.message:null});
   if(event&&recordedStatus){for(const key of ['retryAt','rateLimitSource','lastHttpStatus','waitMs','automaticRetryScheduled','networkRequested','completedSteps','screenshotCaptured','screenshotError'])if(value[key]!==undefined)event[key]=value[key];publishActivity(context);}
 }
+function runOutcome(owner,historical=false){return explainRun(owner,{historical,redact:redactCloudSecrets});}
+function finishRunOutcome(owner,control){
+  owner.stopCause=control?.snapshot().stopCause||owner.stopCause||null;
+  owner.runOutcome=runOutcome(owner);control?.finish(owner.runOutcome);
+  return owner.runOutcome;
+}
+function messageOutcome(message){return message.role==='assistant'?{...message,runOutcome:runOutcome(message,!message.runOutcome)}:message;}
 function activityFinish(context,status){
   const activity=context?.owner?.activity;if(!activity)return;
   const terminal=status==='stopped'||status==='cancelled'?'stopped':['failed','interrupted','needs_fixes'].includes(status)?'failed':'completed';
@@ -5503,11 +5511,11 @@ async function generate(req, res, session, regenerate) {
   const onResponseClose = () => {
     if (!res.writableEnded) {
       activeRequest.disconnectReason='The browser disconnected before the response finished.';
-      controller.abort();
+      activeRequest.control.recordStopCause({code:'CLIENT_DISCONNECTED',source:'chat_connection'});controller.abort();
     }
   };
   res.once('close', onResponseClose);
-  if (res.destroyed) controller.abort();
+  if (res.destroyed) {activeRequest.control.recordStopCause({code:'CLIENT_DISCONNECTED',source:'chat_connection'});controller.abort();}
 
   session.model = model;
   session.updatedAt = new Date().toISOString();
@@ -5526,6 +5534,7 @@ async function generate(req, res, session, regenerate) {
       assistant.responseState = responseState();
       ensureTerminalResponseContent();
       const reason = res.destroyed ? 'The client disconnected before model inference began.' : 'Generation was stopped before model inference began.';
+      activityFinish(activityContext,assistant.responseState);finishRunOutcome(assistant,activeRequest.control);
       if (regenerate) preserveFailedRegeneration(session, previousModel, removedAssistant, removedAssistantIndex, assistant, reason, true);
       else {
         session.model = previousModel;
@@ -5971,7 +5980,7 @@ async function generate(req, res, session, regenerate) {
       if(!assistant.hosting.verified){assistant.hosting.draftText=assistant.content;assistant.content=assistant.hosting.message;}
     }
     if(!controller.signal.aborted&&!streamError)try{await runCheckpoint(controller.signal);}catch(error){if(!controller.signal.aborted)throw error;}
-    activeRequest.control.finish();recordResponseDuration();assistant.responseState=responseState();ensureTerminalResponseContent();
+    recordResponseDuration();assistant.responseState=responseState();ensureTerminalResponseContent();
     if (regenerate && (!completed || streamError || assistant.responseState !== 'completed' || !assistant.content.trim())) {
       const reason = streamError || (controller.signal.aborted ? 'Generation was interrupted before a final answer.' : 'The model returned no final answer.');
       preserveFailedRegeneration(session, previousModel, removedAssistant, removedAssistantIndex, assistant, reason, assistant.responseState === 'stopped');
@@ -5982,9 +5991,10 @@ async function generate(req, res, session, regenerate) {
     }
     await finishChangeReport(assistant);
     activityFinish(activityContext,assistant.responseState==='completed'&&assistant.team?assistant.team.status:assistant.responseState);
+    finishRunOutcome(assistant,activeRequest.control);
     session.updatedAt = new Date().toISOString();
     try { await save(); }
-    catch (error) { streamError = `Could not save chat: ${error.message}`;assistant.error=streamError;assistant.errorCode='CHAT_SAVE_FAILED';assistant.responseState='interrupted'; }
+    catch (error) { streamError = `Could not save chat: ${error.message}`;assistant.error=streamError;assistant.errorCode='CHAT_SAVE_FAILED';assistant.responseState='interrupted';finishRunOutcome(assistant,activeRequest.control); }
     active.delete(session.id);
     processTeamQueue();
     if (streamError) streamEvent(res, { type: 'error', error: streamError });
@@ -6021,6 +6031,7 @@ TEAM_SOURCE_FILES.push('tools/local-provider.mjs','tools/local-integrations.mjs'
 TEAM_SOURCE_FILES.push('tools/model-default.mjs');
 TEAM_SOURCE_FILES.push('tools/change-reports.mjs','public/change-reports.js','public/change-reports.css');
 TEAM_SOURCE_FILES.push('tools/project-execution-policy.mjs','tools/project-completion-audit.mjs','tools/behavior-contract.mjs','tools/task-requirements.mjs','tools/workflow-evaluation.mjs','tools/package_secret_scan.py','tools/project-package.py','tools/project-package-verify.py');
+TEAM_SOURCE_FILES.push('tools/run-outcome.mjs','tools/run-control.mjs','tools/generation-progress.mjs');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -6041,8 +6052,8 @@ function teamRunControl(task, shared) {
 }
 function finishTeamControl(task){
   const record=teamRunControls.get(task.id);if(!record)return;
-  record.unsubscribe();record.control.finish();
-  task.control={state:'finished',message:'Run ended',changedAt:new Date().toISOString()};
+  record.unsubscribe();finishRunOutcome(task,record.control);
+  task.control=record.control.snapshot();
   teamRunControls.delete(task.id);
 }
 async function controlTeam(task,action){
@@ -6072,9 +6083,11 @@ async function loadTeamFiles() {
     if (task.status === 'running') {
       changed=true;
       task.status = 'interrupted';
+      task.stopCause={code:'SERVER_RESTART',source:'startup_recovery',at:new Date().toISOString()};
       task.updatedAt = new Date().toISOString();
       task.events ??= [];
       task.events.push({ at: task.updatedAt, role: 'system', message: 'Vanta restarted during this job. Create a retry; it will not silently resume file changes.' });
+      task.runOutcome=runOutcome(task);task.control={state:'finished',message:task.runOutcome.title,changedAt:task.updatedAt,stopCause:task.stopCause};
     }
     const priorAudit=task.completionAuditVersion;
     auditHistoricalTeamCompletion(task);
@@ -6117,7 +6130,7 @@ async function prepareImprovementWorkspace(task) {
 }
 function teamSummary(task) {
   return { id: task.id, objective: task.objective, type: task.type, localFiles:task.localFiles||[], projectType:task.type==='self-improve'?'application':task.projectType||'application', project: task.project, model: task.model, profile:task.performance?.profile || DEFAULT_PROFILE,
-    web: task.web, run: task.run, vision:task.vision, status: task.status, control:task.control||null, currentRole: task.currentRole || null,changeReport:task.changeReport||null,
+    web: task.web, run: task.run, vision:task.vision, status: task.status, control:task.control||null, stopCause:task.stopCause||null, runOutcome:runOutcome(task,!task.runOutcome), errorCode:task.errorCode||null, currentRole: task.currentRole || null,changeReport:task.changeReport||null,
     createdAt: task.createdAt, updatedAt: task.updatedAt, validation: task.validation?.passed ?? null,
     changedFiles: task.proposal?.changes?.length || 0,cloudMode:task.cloudMode||'local',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,automatic:task.automatic===true,reason:task.reason||null,sourceChat:task.sourceChat||null,readOnly:task.readOnly===true,computer:task.computer===true,publish:task.publish===true,
     completionAuditVersion:task.completionAuditVersion||null,completionAudit:task.completionAudit?Object.fromEntries(Object.entries(task.completionAudit).filter(([key])=>key!=='originalResult')):null,pendingToolActions:task.pendingToolActions||[],error:task.error||(['failed','interrupted'].includes(task.status)?task.steps.find(step=>step.status==='failed')?.output:null)||null };
@@ -6130,7 +6143,7 @@ function chatTeamResult(task){
   const validation=task.validation;
   const checks=validation?`Checks: ${validation.checks.length} recorded, ${validation.failures.length} failed, ${validation.skipped.length} skipped.`:'';
   const failures=validation?.failures?.length?'\n'+validation.failures.join('\n'):'';
-  return [title,task.type==='analysis'?'Analysis only; no project files were created.':task.type==='local-edit'?'Original files: '+task.localFiles.map(item=>item.path).join(', '):`Project: projects/${task.project}`,task.result||task.steps.filter(step=>step.output).map(step=>`${step.name}: ${step.output.slice(0,1000)}`).join('\n\n'),checks+failures].filter(Boolean).join('\n\n');
+  return [title,task.type==='analysis'?'Analysis only; no project files were created.':task.type==='local-edit'?'Original files: '+task.localFiles.map(item=>item.path).join(', '):`Project: projects/${task.project}`,(['cancelled','failed','interrupted'].includes(task.status)&&task.runOutcome?outcomeText(task.runOutcome):task.result)||task.steps.filter(step=>step.output).map(step=>`${step.name}: ${step.output.slice(0,1000)}`).join('\n\n'),checks+failures].filter(Boolean).join('\n\n');
 }
 async function runChatTeam(session,assistant,plan,body,signal,res,stats,originalRecovery=null){
   delete assistant.workflow; // The team owns execution and validation for this response.
@@ -6159,7 +6172,7 @@ async function runChatTeam(session,assistant,plan,body,signal,res,stats,original
   };
   sync();
   while(['queued','running'].includes(task.status)||teamJobs.has(task.id)){
-    if(signal.aborted&&!cancelRequested){cancelRequested=true;cancelAt=Date.now();await cancelTeam(task).catch(()=>{});}
+    if(signal.aborted&&!cancelRequested){cancelRequested=true;cancelAt=Date.now();await cancelTeam(task,runControlFor(signal)?.snapshot().stopCause||{code:'CANCEL_REQUESTED',source:'parent_chat'}).catch(()=>{});}
     if(cancelRequested&&Date.now()-cancelAt>10000)break;
     await new Promise(resolve=>setTimeout(resolve,150));sync();
   }
@@ -7056,9 +7069,9 @@ async function runTeam(task) {
     task.currentRole=null;
     await teamEvent(task, `${task.status}: ${String(error.message).slice(0,250)}`);
   } finally {
-    finishTeamControl(task);
     await finishChangeReport(task);
     activityFinish(context,task.status);
+    finishTeamControl(task);
     task.currentRole = null;
     closeInteractiveBrowser('team:'+task.id);
     teamControllers.delete(task.id);
@@ -7085,8 +7098,10 @@ function processTeamQueue() {
   teamRunner = teamJobs.size ? Promise.allSettled([...teamJobs.values()].map(record=>record.promise)) : null;
   return teamRunner || Promise.resolve();
 }
-async function cancelTeam(task) {
-  if (task.status === 'queued') { task.status = 'cancelled';finishTeamControl(task); activityFinish({owner:task},'stopped'); await teamEvent(task, 'Queued task cancelled.'); return; }
+async function cancelTeam(task,cause={code:'CANCEL_REQUESTED',source:'workflow_controller'}) {
+  if(!['queued','running'].includes(task.status))throw Object.assign(new Error('This task cannot be cancelled.'),{status:409});
+  task.stopCause=teamRunControl(task).recordStopCause(cause);
+  if (task.status === 'queued') { task.status = 'cancelled';activityFinish({owner:task},'stopped');finishTeamControl(task); await teamEvent(task, 'Queued task cancelled.'); return; }
   if (task.status !== 'running') throw Object.assign(new Error('This task cannot be cancelled.'), { status: 409 });
   task.cancelRequested=true;
   teamControllers.get(task.id)?.abort();
@@ -7613,9 +7628,9 @@ server.on('request',async (req, res) => {
       const task=teamStore.tasks.find(item=>item.id===teamMatch[1]);
       if(!task)return fail(res,404,'Agent team task not found.');
       const action=teamMatch[2];
-      if(req.method==='GET'&&!action){await approvedUpdateState();let approvalConflict=null;if(task.type==='self-improve'&&task.status==='awaiting_approval')try{await sourcePatchRecords(task,'apply');}catch(error){approvalConflict=String(error.message).slice(0,800);}return json(res,200,{task:{...task,projectType:task.type==='self-improve'?'application':task.projectType||'application',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,approvalConflict}});}
+      if(req.method==='GET'&&!action){await approvedUpdateState();let approvalConflict=null;if(task.type==='self-improve'&&task.status==='awaiting_approval')try{await sourcePatchRecords(task,'apply');}catch(error){approvalConflict=String(error.message).slice(0,800);}return json(res,200,{task:{...task,runOutcome:runOutcome(task,!task.runOutcome),projectType:task.type==='self-improve'?'application':task.projectType||'application',update:task.update?{...task.update,runningBuildId:instance.buildId}:null,approvalConflict}});}
       if(req.method==='POST'&&['pause','resume'].includes(action)){await controlTeam(task,action);return json(res,200,{task:teamSummary(task)});}
-      if(req.method==='POST'&&action==='cancel'){await cancelTeam(task);return json(res,200,{task:teamSummary(task)});}
+      if(req.method==='POST'&&action==='cancel'){await cancelTeam(task,{code:'CANCEL_REQUESTED',source:'team_cancel_api'});return json(res,200,{task:teamSummary(task)});}
       if(req.method==='POST'&&action==='retry'){
         if(['queued','running'].includes(task.status))return fail(res,409,'Current task is still active.');
         const retryInput=Number(req.headers['content-length']||0)>0||req.headers['transfer-encoding']?await bodyJson(req):{};
@@ -7652,7 +7667,7 @@ server.on('request',async (req, res) => {
       const session = findSession(match[1]);
       if (!session) return fail(res, 404, 'Chat not found.');
       const action = match[2];
-      if (req.method === 'GET' && !action) return json(res, 200, { session, control:active.get(session.id)?.control.snapshot()||null });
+      if (req.method === 'GET' && !action) return json(res, 200, { session:{...session,messages:session.messages.map(messageOutcome)}, control:active.get(session.id)?.control.snapshot()||null });
       if (req.method === 'PATCH' && !action) {
         const body = await bodyJson(req);
         if (typeof body.title !== 'string' || !body.title.trim()) return fail(res, 400, 'Enter a title.');
@@ -7662,7 +7677,7 @@ server.on('request',async (req, res) => {
         return json(res, 200, { session });
       }
       if (req.method === 'DELETE' && !action) {
-        active.get(session.id)?.controller.abort();
+        active.get(session.id)?.control.recordStopCause({code:'CHAT_DELETED',source:'chat_delete_api'});active.get(session.id)?.controller.abort();
         closeInteractiveBrowser(session.id);
         lastBrowserLocations.delete(session.id);
         store.sessions = store.sessions.filter(item => item.id !== session.id);
@@ -7680,7 +7695,7 @@ server.on('request',async (req, res) => {
         const request = active.get(session.id);
         if (request) {
           request.stopRequested = true;
-          request.controller.abort();
+          request.control.recordStopCause({code:'CANCEL_REQUESTED',source:'chat_cancel_api'});request.controller.abort();
           closeInteractiveBrowser(session.id,'The response was stopped. Its browser was closed; request a fresh snapshot before continuing.');
         }
         return json(res, 200, { stopped: Boolean(request) });

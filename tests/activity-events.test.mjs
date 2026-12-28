@@ -64,7 +64,7 @@ async function fixture(t,{plan,prepare}={}){
   const response=await fetch(url+'/api/sessions/'+id+'/messages',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'qwen3:14b',content:'Inspect this fixture with the selected tools.',agent:true,computer:false,run:false,web:false,publish:false,cloudMode:'local',systemInstructions:'Use a single agent for this request.',...overrides}),signal:AbortSignal.timeout(20000)});assert.equal(response.status,200,await (response.ok?Promise.resolve(''):response.text()));
   const reader=response.body.getReader(),decoder=new TextDecoder(),events=[];
   const complete=(async()=>{let buffer='';for(;;){const {done,value}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let at;while((at=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,at);buffer=buffer.slice(at+1);if(line.trim())events.push(JSON.parse(line));}}buffer+=decoder.decode();if(buffer.trim())events.push(JSON.parse(buffer));const final=events.findLast(event=>event.type==='done');assert.ok(final,JSON.stringify(events));return final;})();
-  return {events,complete};
+  return {events,complete,disconnect:()=>reader.cancel()};
  }
  return {home,api,session,start,submissions,logs:()=>logs};
 }
@@ -85,9 +85,38 @@ test('live generation counters arrive before completion, remain private, and fin
  const final=await stream.complete,g=final.message.activity.generation;
  assert.equal(g.status,'completed');assert.equal(g.answerCharacters,'Measured output. Done.'.length);assert.equal(g.reasoningCharacters,reasoningMarker.length);assert.ok(g.endedAt);assert.ok(g.outputChunks>=3);
  assert.deepEqual((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).activity.generation,g);
+ assert.equal(final.message.runOutcome.status,'completed');assert.equal(final.message.runOutcome.changes.added,null);assert.match(final.message.runOutcome.gaps.join('\n'),/No verification/);
  assert.equal(final.message.activity.events.filter(e=>e.type==='model').length,1,'Streaming updates do not create extra timeline operations');
 });
 const eventsFor=(activity,toolName)=>activity.events.filter(event=>event.type==='tool'&&event.tool===toolName);
+
+test('cancelled automatic teams explain the initiating request and pending roles in saved chat and task',async t=>{
+ const f=await fixture(t,{plan:async({res,role})=>{if(role==='researcher'){frame(res,{message:{role:'assistant',content:'',thinking:'fixture'},done:false});await new Promise(r=>res.once('close',r));}else finish(res,{content:'Fixture plan ready.'});}}),id=await f.session(),stream=await f.start(id,{content:'Implement a complete feature in project activity-fixture, with planning, testing and code review.',systemInstructions:''});
+ await until(()=>stream.events.some(e=>e.type==='team'&&e.team.currentRole==='researcher'),'Research role did not start');
+ await f.api('/api/sessions/'+id+'/cancel',{});const final=await stream.complete,report=final.message.runOutcome;
+ assert.equal(report.status,'cancelled');assert.equal(report.reasonCode,'CANCEL_REQUESTED');assert.equal(report.causeSource,'chat_cancel_api');assert.ok(report.remainingRoles.some(s=>s.role==='Coding'));assert.match(final.message.content,/cancellation request/);
+ const task=(await f.api('/api/teams/'+final.message.team.id)).data.task;assert.equal(task.runOutcome.reasonCode,'CANCEL_REQUESTED');assert.equal(task.control.message,'Cancellation requested');
+ assert.equal((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).runOutcome.reasonCode,'CANCEL_REQUESTED');
+});
+
+test('lost browser connection is recorded separately from an explicit cancellation',async t=>{
+ const f=await fixture(t,{plan:async({res})=>{frame(res,{message:{role:'assistant',content:'still active'},done:false});await new Promise(r=>res.once('close',r));}}),id=await f.session(),stream=await f.start(id,{agent:false});
+ const settled=stream.complete.then(()=>({unexpectedDone:true}),error=>({error}));
+ await until(()=>snapshots(stream.events).some(a=>a.events.some(e=>e.type==='model')),'No model started');await stream.disconnect();assert.ok((await settled).error);
+ let message;await until(async()=>{message=(await f.api('/api/sessions/'+id)).data.session.messages.at(-1);return message?.runOutcome?.reasonCode==='CLIENT_DISCONNECTED';},'Missing persisted disconnect reason');
+ assert.equal(message.runOutcome.causeSource,'chat_connection');assert.equal(message.runOutcome.status,'failed');assert.match(message.runOutcome.reason,/connection closed/);
+});
+
+test('backend failure records its diagnostic without claiming a user stop or successful verification',async t=>{
+ const f=await fixture(t,{plan:async({res})=>res.end(JSON.stringify({error:'Synthetic model transport failed.'})+'\n')}),id=await f.session(),stream=await f.start(id,{agent:false}),final=await stream.complete;
+ const report=final.message.runOutcome;assert.equal(report.status,'failed');assert.notEqual(report.reasonCode,'CANCEL_REQUESTED');assert.match(report.issues.join('\n'),/Synthetic model transport failed/);assert.equal(report.checks.recorded,0);
+});
+
+test('startup recovery records a restart explanation without resuming an interrupted team',async t=>{
+ const taskId='44444444-4444-4444-8444-444444444444',at=new Date().toISOString();
+ const f=await fixture(t,{prepare:async home=>{await mkdir(path.join(home,'data'),{recursive:true});await writeFile(path.join(home,'data/agent-teams.json'),JSON.stringify({tasks:[{id:taskId,type:'analysis',project:'activity-fixture',objective:'Analyze an isolated fixture.',model:'qwen3:14b',status:'running',currentRole:'researcher',createdAt:at,updatedAt:at,steps:[{id:'researcher',name:'Researcher',status:'running',startedAt:at}],events:[],actions:[]}]}));}});
+ const task=(await f.api('/api/teams/'+taskId)).data.task;assert.equal(task.status,'interrupted');assert.equal(task.runOutcome.reasonCode,'SERVER_RESTART');assert.equal(task.runOutcome.causeSource,'startup_recovery');assert.equal(f.submissions.length,0);
+});
 function assertActivity(activity){assert.ok(activity&&typeof activity==='object','An authoritative activity snapshot must be recorded');assert.equal(typeof activity.id,'string');assert.ok(Number.isFinite(Date.parse(activity.startedAt)));assert.ok(Array.isArray(activity.events));const ids=activity.events.map(event=>event.id);assert.equal(new Set(ids).size,ids.length,'Updates must reuse an event, not append duplicate started/completed rows');for(const event of activity.events){assert.equal(typeof event.id,'string');assert.ok(Number.isFinite(Date.parse(event.at)));assert.equal(typeof event.label,'string');assert.ok(['model','tool','role','phase'].includes(event.type),event.type);}}
 
 test('direct tools publish a pending event then one completed canonical file result and persist its history',async t=>{
@@ -139,4 +168,10 @@ test('automatic six-role activity records each real role and one actual write in
  const activityRoles=task.activity.events.filter(event=>event.type==='role');for(const role of roles){const matching=activityRoles.filter(event=>event.role===role);assert.equal(matching.length,1,'One activity event per actual role: '+role);assert.equal(matching[0].status,'completed');assert.ok(matching[0].durationMs>=0);}
  const writes=eventsFor(task.activity,'site_write');assert.equal(writes.length,1);assert.equal(writes[0].status,'completed');assert.match(writes[0].path.replaceAll('\\','/'),/projects\/activity-fixture\/team-result\.txt$/);assert.equal(await readFile(path.join(f.home,'projects/activity-fixture/team-result.txt'),'utf8'),'Actual six-role fixture change.');
  assert.deepEqual(final.message.team.activity,task.activity);assert.deepEqual((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).team.activity,task.activity);assert.ok(snapshots(stream.events).length>0,'Live chat must receive the team activity, not just its final saved snapshot');
+});
+
+test('a queued paused team can be cancelled with a specific cause before any model work',async t=>{
+ const taskId='55555555-5555-4555-8555-555555555555',at=new Date().toISOString();
+ const f=await fixture(t,{prepare:async home=>{await mkdir(path.join(home,'data'),{recursive:true});await writeFile(path.join(home,'data/agent-teams.json'),JSON.stringify({tasks:[{id:taskId,type:'analysis',project:'activity-fixture',objective:'Analyze an isolated queued fixture.',model:'qwen3:14b',status:'queued',control:{state:'paused'},createdAt:at,updatedAt:at,steps:[{id:'orchestrator',name:'Orchestrator',status:'pending'}],events:[],actions:[]}]}));}});
+ const result=await f.api('/api/teams/'+taskId+'/cancel',{});assert.equal(result.status,200);assert.equal(result.data.task.runOutcome.reasonCode,'CANCEL_REQUESTED');assert.equal(result.data.task.runOutcome.causeSource,'team_cancel_api');assert.equal(result.data.task.status,'cancelled');assert.equal(f.submissions.length,0);
 });

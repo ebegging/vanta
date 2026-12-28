@@ -9,7 +9,7 @@ export async function runCheckpoint(signal) {
   signal?.throwIfAborted();
 }
 export function createRunControl() {
-  let state = 'running', revision = 0;
+  let state = 'running', revision = 0, stopCause = null, outcome = null;
   const listeners = new Set(), waiters = new Set();
   const messages = {
     running: 'Running',
@@ -18,9 +18,9 @@ export function createRunControl() {
     finished: 'Run ended',
   };
   let changedAt = new Date().toISOString();
-  const snapshot = () => ({ state, message: messages[state], changedAt, revision });
-  const change = next => {
-    if (state === next) return;
+  const snapshot = () => ({ state, message: state==='finished'&&outcome?.title?outcome.title:messages[state], changedAt, revision, ...(stopCause?{stopCause}:{}), ...(outcome?{outcome}:{} ) });
+  const change = (next,force=false) => {
+    if (state === next&&!force) return;
     state = next; revision++; changedAt = new Date().toISOString();
     for (const listener of listeners) listener(snapshot());
   };
@@ -34,7 +34,8 @@ export function createRunControl() {
       return snapshot();
     },
     resume() { if (state !== 'finished') { change('running'); wake(); } return snapshot(); },
-    finish() { change('finished'); wake(); },
+    recordStopCause(cause) { if(!stopCause){stopCause={code:cause.code,source:cause.source||'unrecorded',at:new Date().toISOString()};change(state,true);}return stopCause; },
+    finish(result) { if(result)outcome={status:result.status,title:result.title,reasonCode:result.reasonCode};change('finished',Boolean(result)); wake(); },
     async checkpoint(signal) {
       signal?.throwIfAborted();
       while (state === 'pause_requested' || state === 'paused') {

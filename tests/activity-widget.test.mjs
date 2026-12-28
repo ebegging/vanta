@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {readFile,readdir,stat,mkdir} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import http from 'node:http';
+import {explainRun} from '../tools/run-outcome.mjs';
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source=await readFile(path.join(root,'public/activity.js'),'utf8'),context={window:{},Date,Intl,Map,Set,WeakMap,setInterval,clearInterval};
 vm.runInNewContext(source,context);const derive=context.window.VantaActivity.derive;
@@ -56,6 +57,16 @@ let runtime=process.env.VANTA_RUNTIME_ROOT;
 if(!runtime){const entry=(await readdir(path.join(root,'.vanta-runtime'),{withFileTypes:true}).catch(()=>[])).find(item=>item.isDirectory()&&item.name.startsWith('runtime-'));if(entry)runtime=path.join(root,'.vanta-runtime',entry.name);}
 const executable=process.env.VANTA_CHROMIUM_EXECUTABLE||(runtime&&path.join(runtime,'browser/chrome-win/headless_shell.exe'));
 const browserAvailable=Boolean(runtime&&executable&&(await stat(executable).catch(()=>null))?.isFile());
+test('termination explanation stays visible outside collapsed activity and renders evidence as text',{skip:browserAvailable?false:'Bundled Chromium required',timeout:20000},async t=>{
+ const require=createRequire(path.join(runtime,'package.json')),{chromium}=require('playwright');const browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());
+ const page=await browser.newPage({viewport:{width:390,height:1100}});await page.setContent('<main id="host"></main>');await page.addScriptTag({content:source});await page.addStyleTag({content:await readFile(path.join(root,'public/activity.css'),'utf8')});
+ const outcome=explainRun({status:'cancelled',error:'<img src=x onerror=window.injected=true>',steps:[{id:'orchestrator',status:'completed'},{id:'coder',status:'pending'}]},{historical:true}),input={active:false,phase:'stopped',outcome};
+ await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),value),input);
+ assert.equal(await page.locator('.activity-outcome').isVisible(),true);assert.equal(await page.locator('details.vanta-activity').evaluate(n=>n.open),false);assert.match(await page.locator('.activity-outcome').innerText(),/initiating cause was not recorded/);assert.match(await page.locator('.activity-outcome').innerText(),/Coding: pending/);assert.match(await page.locator('.activity-outcome').innerText(),/Missing historical causes cannot be reconstructed/);assert.equal(await page.locator('#host img').count(),0);assert.equal(await page.evaluate(()=>window.injected),undefined);
+ await page.locator('.activity-outcome summary').click();await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),value),input);assert.equal(await page.locator('.activity-outcome details').evaluate(n=>n.open),false);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ await page.evaluate(value=>window.VantaActivity.update(document.querySelector('#host'),{...value,active:true,control:{state:'paused'}}),input);assert.equal(await page.locator('.activity-outcome').isVisible(),false,'Pause is not an ended run');
+});
 test('generation panel distinguishes output, waiting, stale transport, pause and completed receipts',{skip:browserAvailable?false:'Bundled Chromium required',timeout:20000},async t=>{
  const require=createRequire(path.join(runtime,'package.json')),{chromium}=require('playwright');const browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());
  const page=await browser.newPage({viewport:{width:390,height:1000}});await page.setContent('<main id="host"></main>');await page.addScriptTag({content:source});await page.addStyleTag({content:await readFile(path.join(root,'public/activity.css'),'utf8')});
