@@ -69,7 +69,7 @@ window.VantaSelfUpdate = (() => {
   const NEW_LOCAL_FILES_KEY = 'new';
   const AUTOMATIC_PERFORMANCE_VERSION = 1;
   const CONTEXT_DEFAULTS_VERSION = 1;
-  const AUTOMATIC_PERFORMANCE = Object.freeze({profile:'rtx-4k',num_ctx:'max',num_thread:'auto',num_gpu:'auto',keep_alive:'1h'});
+  const AUTOMATIC_PERFORMANCE = Object.freeze({profile:'rtx-4k',num_ctx:'adaptive',num_thread:'auto',num_gpu:'auto',keep_alive:'1h'});
   const ATOMIC_DEEPSEEK_MODEL = 'hf.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF:IQ1_M';
   const PREFERRED_MODELS = ['vanta-open:14b', 'huihui_ai/qwen3.5-abliterated:9b', 'huihui_ai/qwen3-abliterated:14b', 'huihui_ai/Qwen3.8-abliterated:27b-q4_K_M', 'vanta-action:14b', 'qwen3:14b', 'qwen3.8:27b', 'gemma4:12b-it-q4_K_M', 'qwen3:8b', 'qwen3.5:4b', 'qwen2.5:72b', 'llama3.3:70b', ATOMIC_DEEPSEEK_MODEL, 'deepseek-v4.1-flash:1017-cloud'];
   const HARDWARE_PROFILES = {
@@ -178,10 +178,9 @@ window.VantaSelfUpdate = (() => {
     for(const [name,value] of Object.entries(saved.manualPerformanceByModel||{}).slice(0,100))if(validPerformanceModel(name)&&value&&typeof value==='object')manualByModel[name]=normalizeManualPerformance(value);
     if(validPerformanceModel(saved.model)&&!Object.hasOwn(manualByModel,saved.model))manualByModel[saved.model]=manual;
     const automatic=saved.automaticPerformanceVersion===AUTOMATIC_PERFORMANCE_VERSION?saved.automaticPerformance!==false:true;
-    // Migrate the former automatic default once; explicit context choices remain independent of CPU/GPU tuning.
+    // New settings adapt context; saved choices remain independent of CPU/GPU tuning.
     const savedContext=normalizeContext(saved.num_ctx,null);
-    const migrateContext=saved.contextDefaultsVersion!==CONTEXT_DEFAULTS_VERSION;
-    const automaticContext=migrateContext&&automatic&&(savedContext===null||savedContext==='auto')?'max':normalizeContext(saved.automaticContext,automatic?savedContext??'max':'max');
+    const automaticContext=normalizeContext(saved.automaticContext,savedContext??'adaptive');
     return {
         capabilityDefaultsVersion: CAPABILITY_DEFAULTS_VERSION,
         automaticPerformanceVersion:AUTOMATIC_PERFORMANCE_VERSION,automaticPerformance:automatic,manualPerformanceByModel:manualByModel,
@@ -208,7 +207,7 @@ window.VantaSelfUpdate = (() => {
   }
 
   function validPerformanceModel(name){return typeof name==='string'&&/^[A-Za-z0-9_.:/-]{1,200}$/.test(name)&&!['__proto__','constructor','prototype'].includes(name);}
-  function normalizeContext(value,fallback='max'){return ['max','auto'].includes(value)?value:[2048,4096,8192,16384,32768,65536,131072].includes(Number(value))?Number(value):fallback;}
+  function normalizeContext(value,fallback='adaptive'){return ['max','auto','adaptive'].includes(value)?value:[2048,4096,8192,16384,32768,65536,131072].includes(Number(value))?Number(value):fallback;}
   function normalizeManualPerformance(value={}){return {profile:HARDWARE_PROFILES[value.profile]?value.profile:'rtx-4k',num_ctx:normalizeContext(value.num_ctx),num_thread:['auto','1','2','4','8','12','16','24','32'].includes(String(value.num_thread))?(value.num_thread==='auto'?'auto':Number(value.num_thread)):'auto',num_gpu:['auto','0','16','32','48'].includes(String(value.num_gpu))?String(value.num_gpu):'auto',keep_alive:['30m','1h','4h','-1'].includes(value.keep_alive)?value.keep_alive:'1h'};}
   function rememberManualPerformance(model=state.selectedModel){if(validPerformanceModel(model))settings.manualPerformanceByModel[model]=normalizeManualPerformance(settings);}
   function automaticPerformanceSettings(){return {...AUTOMATIC_PERFORMANCE,num_ctx:normalizeContext(settings.automaticContext)};}
@@ -1344,7 +1343,7 @@ window.VantaSelfUpdate = (() => {
     const provider=['sol','astra'].includes(state.cloudMode)?'openai':automatic?.provider||(isOllamaCloudModel()?'ollama-cloud':isStrataModel()?'strata':isLocalApiModel()?(localApiLabel()==='Basalt'?'basalt':'lmstudio'):'ollama');
     const modelLimit=Number(automatic?.modelContextLimit),modelLimitKnown=automatic?.contextLimitKnown===true&&Number.isSafeInteger(modelLimit)&&modelLimit>0;
     if(settings.num_ctx==='max'&&els.contextValue)els.contextValue.textContent=provider==='ollama'&&modelLimitKnown?`Maximum · ${modelLimit.toLocaleString()} tokens`:'Maximum · model limit';
-    const contextHint=()=>settings.num_ctx==='max'
+    const contextHint=()=>settings.num_ctx==='adaptive'?'Adaptive context fits the request and grows to the model limit when needed; larger requests may require RAM offload.':settings.num_ctx==='max'
       ?(modelLimitKnown?`Maximum context requests this model's reported limit: ${modelLimit.toLocaleString()} tokens.`:'Maximum context selected; the model limit is not reported yet. Vanta uses a fallback context until the runtime reports that limit.')+' Larger context can use more RAM/VRAM and slow generation.'
       :settings.num_ctx==='auto'?'Auto context fits the actual request, including tools and images.':`Requested context: ${settings.num_ctx.toLocaleString()} tokens.`;
     if(settings.automaticPerformance){
@@ -2733,7 +2732,7 @@ window.VantaSelfUpdate = (() => {
     els.temperatureValue.textContent = Number(settings.temperature).toFixed(1);
     els.temperature.style.background = `linear-gradient(90deg,#a995ed ${settings.temperature / 2 * 100}%,#383942 ${settings.temperature / 2 * 100}%)`;
     els.context.value = String(settings.num_ctx);
-    els.contextValue.textContent = settings.num_ctx==='max'?'Maximum · model limit':settings.num_ctx==='auto'?'Auto · fit this task':`${settings.num_ctx.toLocaleString()} tokens`;
+    els.contextValue.textContent = settings.num_ctx==='adaptive'?'Adaptive · grow when needed':settings.num_ctx==='max'?'Maximum · model limit':settings.num_ctx==='auto'?'Auto · fit this task':`${settings.num_ctx.toLocaleString()} tokens`;
     els.hardwareProfile.value = settings.profile;
     els.cpuThreads.value = String(settings.num_thread);
     els.gpuLayers.value = settings.num_gpu;

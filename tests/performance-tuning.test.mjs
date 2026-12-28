@@ -83,10 +83,10 @@ async function fixture(t,{plan=()=>null,sleepMs=0}={}){
 }
 const tool=(name,args={})=>({function:{name,arguments:args}});
 
-test('Auto context keeps a short plain chat small and reports unconfigured tuning truthfully',async t=>{
+test('default adaptive context keeps a short plain chat small with output space and reports unconfigured tuning truthfully',async t=>{
  const f=await fixture(t);const status=await f.api('/api/status');assert.equal(status.status,200,status.text);
  const tuning=status.data.performance.tuning;assert.equal(tuning.available,false);assert.equal(tuning.hardwareMatched,false);assert.deepEqual(tuning.models,{});assert.deepEqual(tuning.context,{default:4096,agentMin:16384,max:131072});
- await f.chat();const sent=f.calls.at(-1);assert.equal(sent.options.num_ctx,4096);assert.equal(sent.model,MODEL);assert.equal('num_gpu' in sent.options,false);
+ await f.chat();const sent=f.calls.at(-1);assert.equal(sent.options.num_ctx,8192);assert.equal(sent.model,MODEL);assert.equal('num_gpu' in sent.options,false);
  assert.ok(Object.keys(sent).every(key=>!key.startsWith('_')),'Internal tuning metadata must not reach Ollama.');
 });
 

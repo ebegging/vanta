@@ -50,13 +50,23 @@ async function fixture(t,{saved={},tuning=measured,loaded=[]}={}){
  return {page,status,session,calls,chatBodies,errors,external,refresh,send};
 }
 
-test('new settings use maximum context and measured CPU defaults without changing model or thinking',options,async t=>{
+test('new settings use adaptive context and measured CPU defaults without changing model or thinking',options,async t=>{
  const f=await fixture(t),{page}=f;
- assert.equal(await page.locator('#context-size').inputValue(),'max');assert.equal(await page.locator('#context-value').textContent(),'Maximum · model limit');assert.equal(await page.locator('#context-size').isDisabled(),false);
+ assert.equal(await page.locator('#context-size').inputValue(),'adaptive');assert.equal(await page.locator('#context-value').textContent(),'Adaptive · grow when needed');assert.equal(await page.locator('#context-size').isDisabled(),false);
  assert.match(await page.locator('#cpu-threads option[value="auto"]').textContent(),/measured 12 threads/);
- assert.match(await page.locator('#performance-hint').textContent(),/Automatic settings follow.*Measured CPU setting: 12.*GPU placement is automatic.*Maximum context selected.*model limit is not reported/);assert.match(await page.locator('#performance-hint').textContent(),/Prompt batch setting: 256/);
+ assert.match(await page.locator('#performance-hint').textContent(),/Automatic settings follow.*Measured CPU setting: 12.*GPU placement is automatic.*Adaptive context.*/);assert.match(await page.locator('#performance-hint').textContent(),/Prompt batch setting: 256/);
  assert.equal(await page.locator('#thinking-mode').isChecked(),true);assert.equal(await page.locator('#composer-model').inputValue(),MODEL);
- const body=await f.send();assert.equal(body.options.num_ctx,'max');assert.equal(body.options.num_thread,'auto');assert.equal(body.options.num_gpu,'auto');assert.equal(body.options.think,true);assert.equal(body.model,MODEL);
+ const body=await f.send();assert.equal(body.options.num_ctx,'adaptive');assert.equal(body.options.num_thread,'auto');assert.equal(body.options.num_gpu,'auto');assert.equal(body.options.think,true);assert.equal(body.model,MODEL);
+ assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
+});
+
+test('saved maximum stays explicit and adaptive selection persists without changing model or thinking',options,async t=>{
+ const f=await fixture(t,{saved:{automaticPerformanceVersion:1,automaticPerformance:true,automaticContext:'max',contextDefaultsVersion:1,think:true}}),{page}=f;
+ assert.equal(await page.locator('#context-size').inputValue(),'max');
+ await (await revealControl(page,'#context-size')).selectOption('adaptive');
+ assert.equal((await f.send()).options.num_ctx,'adaptive');
+ await page.reload();await page.waitForFunction(()=>document.querySelector('#context-size')?.value==='adaptive');
+ assert.equal(await page.locator('#thinking-mode').isChecked(),true);assert.equal(await page.locator('#composer-model').inputValue(),MODEL);
  assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
 });
 

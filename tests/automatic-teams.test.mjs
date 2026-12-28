@@ -40,7 +40,7 @@ function eventsFrom(text) { return text.split('\n').filter(line => line.trim()).
 
 // Every model response and all project files belong to a throwaway loopback fixture.
 // This suite never contacts a real model, installs packages, or changes production data.
-async function fixture(t, { blockOrchestrator = false, failDirectProject = null, directInspectProjects = [], holdRole = null, holdAt = 1 } = {}) {
+async function fixture(t, { blockOrchestrator = false, failDirectProject = null, directInspectProjects = [], holdRole = null, holdAt = 1, roleOutputs = {} } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'vanta-auto-teams-'));
   for (const file of ['server.mjs', 'package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs']) await cp(path.join(sourceRoot, file), path.join(root, file));
   for (const folder of ['public', 'tools']) await cp(path.join(sourceRoot, folder), path.join(root, folder), { recursive: true });
@@ -96,7 +96,7 @@ async function fixture(t, { blockOrchestrator = false, failDirectProject = null,
       } else if (role === 'Direct' && !hadTool && user.includes('Change the title in index.html')) {
         toolCalls = [{ function: { name: 'site_patch', arguments: { project: 'small-edit', file: 'index.html', search: '<title>Before</title>', replacement: '<title>After</title>' } } }];
       }
-      res.write(JSON.stringify({ message: { role: 'assistant', content: toolCalls.length ? '' : role === 'Direct' ? 'Direct fixture answer.' : `${role}: completed the assigned work using actual fixture results.`, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, done: false }) + '\n');
+      res.write(JSON.stringify({ message: { role: 'assistant', content: toolCalls.length ? '' : role === 'Direct' ? 'Direct fixture answer.' : roleOutputs[role] ?? `${role}: completed the assigned work using actual fixture results.`, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, done: false }) + '\n');
       res.end(JSON.stringify({ done: true, prompt_eval_count: 30, eval_count: 12, eval_duration: 1000000, total_duration: 2000000 }) + '\n');
     } catch (error) { res.end(JSON.stringify({ error: error.message }) + '\n'); }
   });
@@ -138,6 +138,20 @@ async function fixture(t, { blockOrchestrator = false, failDirectProject = null,
     holdNextTags: () => { holdTags = true; }, discoveryBlocked: () => pendingTags.length > 0,
     releaseTags: () => { for (const response of pendingTags.splice(0)) response.end(tags()); } };
 }
+
+test('analysis passes full code to reviewers and returns the complete final answer without irrelevant tool instructions', async t => {
+  const proposal='BEGIN_PROPOSAL\n'+'value = "fixture"\n'.repeat(1000)+'END_PROPOSAL\nTests were not executed.';
+  const final=proposal+'\nFinal corrected deliverable.';
+  const f=await fixture(t,{roleOutputs:{'Coding agent':proposal,'Improvement agent':final}}),id=await f.create();
+  const result=await f.message(id,'Use all six agents to design the architecture for a Python queue. Provide complete proposed code and review it, without changing files.',{options:{num_ctx:65536,think:false}});
+  assert.equal(result.saved.team.type,'analysis');assert.equal(result.saved.team.status,'completed',result.response.text);
+  for(const role of ['Testing agent','Review agent','Improvement agent']){
+    const call=f.calls.find(item=>item.role===role);assert.ok(call,role);assert.ok(call.payload.messages.some(message=>message.content?.includes(proposal)),role+' must see every line');
+  }
+  assert.ok(result.saved.content.includes(final),'Final answer must include the entire corrected deliverable');
+  for(const call of f.calls){assert.ok(!call.payload.tools?.length);const system=call.payload.messages[0].content;assert.doesNotMatch(system,/PYTHON PIPELINE|Use file_list|pyinstaller --/);}
+  assert.deepEqual(f.calls.map(item=>item.role),ROLE_NAMES);
+});
 
 test('normal chat automatically runs all six real roles, saves edits and reuses the task on regeneration', async t => {
   const f = await fixture(t), id = await f.create();

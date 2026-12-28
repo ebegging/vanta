@@ -14,6 +14,12 @@ function fixture(){
 }
 const request=()=>({model:'fixture',_preferenceTarget:{},_performancePolicy:{provider:'ollama',contextMode:'max',contextPreference:'max',autoContext:true,autoContextLimit:32768,contextLimit:32768,modelContextLimit:null}});
 
+test('adaptive metadata refresh makes the model maximum available as a growth ceiling',async()=>{
+ const f=fixture(),r=request();r._performancePolicy.contextMode='adaptive';r._performancePolicy.contextPreference='adaptive';
+ const owner={model:'fixture',performance:{contextMode:'adaptive',contextLimit:32768}};f.owners.set(r,{owner});
+ assert.equal(await f.refreshMaximumContext(r),true);assert.equal(owner.performance.contextLimit,262144);assert.equal(r._performancePolicy.contextLimit,262144);assert.equal(r._performancePolicy.contextPreference,'adaptive');
+});
+
 test('unavailable maximum metadata is refreshed during the task and updates its original performance snapshot',async()=>{
  const f=fixture(),r=request(),owner={model:'fixture',performance:{contextMode:'max',contextLimit:32768}};f.owners.set(r,{owner});
  f.respond(async()=>({ok:false,status:503}));await f.refreshMaximumContext(r);
