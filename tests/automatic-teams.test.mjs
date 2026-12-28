@@ -286,6 +286,29 @@ test('explicit six-role architecture work uses analysis contexts without creatin
   assert.ok(f.calls.every(call => !call.payload.tools?.some(tool => ['site_write', 'site_patch', 'site_create', 'site_task', 'site_install', 'site_dev_start', 'file_write', 'python_run'].includes(tool.function.name))), 'Analysis continuations must retain read-only capabilities');
 });
 
+test('Python architecture analysis completes all roles and retry without a project inventory or execution routes', async t => {
+  const f = await fixture(t), id = await f.create();
+  const before = await readdir(path.join(f.root, 'projects')).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const result = await f.message(id, 'Use all six agents to analyze a Python asynchronous ingestion worker architecture and review its memory constraints. Explain the design without changing files.', {run:true});
+  assert.ok(result.saved.team, result.response.text);
+  const task = (await f.api(`/api/teams/${result.saved.team.id}`)).data.task;
+  assert.equal(task.type, 'analysis'); assert.equal(task.projectType, 'python'); assert.equal(task.run, true);
+  assert.equal(task.status, 'completed', task.error || JSON.stringify(task.events));
+  assert.equal(task.projectState, undefined); assert.equal(task.projectIdentity, undefined);
+  assert.ok(task.steps.every(step => step.status === 'completed'));
+  assert.deepEqual([...new Set(f.calls.map(call => call.role).filter(role => role !== 'Direct'))], ROLE_NAMES);
+  const retry = await f.api(`/api/teams/${task.id}/retry`, 'POST', {});
+  assert.equal(retry.status, 201, retry.text);
+  await until(async () => !['queued', 'running'].includes((await f.api(`/api/teams/${retry.data.task.id}`)).data.task.status), 'Python analysis retry did not finish');
+  const retried = (await f.api(`/api/teams/${retry.data.task.id}`)).data.task;
+  assert.equal(retried.type, 'analysis'); assert.equal(retried.projectType, 'python'); assert.equal(retried.status, 'completed', retried.error);
+  const continued = await f.message(id, 'Continue the Python architecture analysis and review the failure modes.', {run:true});
+  assert.equal(continued.saved.team.type, 'analysis'); assert.equal(continued.saved.team.status, 'completed', continued.response.text);
+  assert.ok(f.calls.every(call => !call.payload.tools?.some(tool => ['site_task','site_install','site_create','site_write','python_run','python_build'].includes(tool.function.name))));
+  assert.ok(f.calls.every(call => !call.payload.messages.some(message => message.role === 'system' && message.content.includes('PYTHON EXECUTION ROUTES:'))));
+  assert.deepEqual(await readdir(path.join(f.root, 'projects')).catch(error => { if (error.code === 'ENOENT') return []; throw error; }), before);
+});
+
 test('repeated actual tool failures escalate a small project edit to the six-role team in the same chat turn', async t => {
   const f = await fixture(t, { failDirectProject: 'retry-site' }), id = await f.create();
   await mkdir(path.join(f.root, 'projects', 'retry-site'), { recursive: true });
