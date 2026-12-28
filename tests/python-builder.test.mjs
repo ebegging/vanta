@@ -10,6 +10,32 @@ import {executionReceipt,auditProjectEvidence} from '../tools/project-completion
 
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const parent=path.join(process.env.VANTA_TEST_TEMP||os.tmpdir(),'vanta-python-builder-tests');
+test('declared unbundled documentation does not invalidate an executable but runtime edits still do',async t=>{
+ const f=await fixture(t,{packaging:{name:'Documentation App',documentationFiles:['README.md'],smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
+ await fs.writeFile(path.join(f.folder,'README.md'),'Build instructions');
+ const built=await f.service.execute('python_project',{action:'build'},f.context);assert.equal(built.success,true);
+ assert.deepEqual(built.build.sourceFingerprint.excludedDocumentation,['README.md']);
+ assert.equal(built.build.sourceFingerprint.files.some(item=>item.file==='README.md'),false);
+ await fs.appendFile(path.join(f.folder,'README.md'),'\nActual build receipt');
+ const verified=await f.service.execute('python_project',{action:'verify',buildId:built.buildId},f.context);assert.equal(verified.success,true);assert.equal(verified.functionalityVerified,true);
+ await f.service.verifyArtifact({folder:f.folder,buildId:built.buildId});
+ await fs.appendFile(path.join(f.folder,'main.py'),'\nprint("changed")');
+ const stale=await f.service.execute('python_project',{action:'verify',buildId:built.buildId},f.context);assert.equal(stale.status,'needs_build');assert.equal(stale.functionalityVerified,false);
+});
+test('bundled documentation remains an executable input even when declared documentation',async t=>{
+ const f=await fixture(t,{packaging:{name:'Bundled Docs',documentationFiles:['README.md'],assets:['README.md'],smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
+ await fs.writeFile(path.join(f.folder,'README.md'),'Runtime help');
+ const built=await f.service.execute('python_project',{action:'build'},f.context);assert.equal(built.success,true);assert.deepEqual(built.build.sourceFingerprint.excludedDocumentation,[]);
+ assert.ok(built.build.sourceFingerprint.files.some(item=>item.file==='README.md'));
+ await fs.appendFile(path.join(f.folder,'README.md'),' updated');
+ const stale=await f.service.execute('python_smoke',{buildId:built.buildId},f.context);assert.equal(stale.status,'needs_build');assert.equal(stale.functionalityVerified,false);
+});
+test('documentation declarations cannot exclude runtime code, traverse outside the project or silently ignore missing paths',async t=>{
+ for(const file of ['main.py','../README.md','missing.md']){
+  const f=await fixture(t,{packaging:{documentationFiles:[file]}});
+  await assert.rejects(f.service.execute('python_project',{action:'build'},f.context),/documentation paths|project-relative|unavailable|does not exist|ENOENT/i);
+ }
+});
 test('a bare smoke filename resolves only to the selected hash-checked registered build',async t=>{
  const f=await fixture(t,{packaging:{backend:'pyinstaller',name:'Fixture App',mode:'onefile',smoke:{args:['--smoke-test','--report','{report}'],report:'file'}}});
  const built=await f.service.execute('python_project',{action:'build'},f.context);
