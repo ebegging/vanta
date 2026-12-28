@@ -382,6 +382,24 @@ test('a tool-enabled Orchestrator executes real inspections before handing off t
   assert.match(await readFile(path.join(f.root,'projects','plain-planner','index.html'),'utf8'),/Verified capability-aware team edit/);assert.equal(f.cloudCalls.length,0);
 });
 
+for(const downstreamFailure of [false,true])test('rejected planner finalization transfers real evidence without executing proposals; downstream failure '+downstreamFailure,async t=>{
+ const f=await fixture(t,({role,body,project,finish})=>{
+  if(role==='Orchestrator')return finish('',[{function:{name:body.tools?.length?'site_files':'site_write',arguments:body.tools?.length?{project}:{project,file:'unexecuted.txt',content:'Must not execute'}}}]);
+  if(role==='Researcher'&&downstreamFailure&&!body.messages.some(m=>m.role==='tool'))return finish('',[{function:{name:'site_read',arguments:{project,file:'required-missing.txt'}}}]);
+  if(role==='Coding agent'&&!body.messages.some(m=>m.role==='tool'))return finish('',[{function:{name:'site_write',arguments:{project,file:'index.html',content:'<!doctype html><title>Evidence handoff</title><h1>Actual downstream edit</h1>'}}}]);
+  finish(role+': recorded fixture report.');
+ });
+ const result=await f.chat({content:'Build a complete website project named evidence-handoff with a homepage, testing and review.',systemInstructions:''});
+ const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task,step=task.steps[0];
+ assert.equal(task.status,downstreamFailure?'needs_fixes':'completed',result.response.text);
+ assert.equal(step.handoff.code,'PLANNING_EVIDENCE_HANDOFF');assert.equal(step.handoff.observationCount,3);assert.equal(step.handoff.proposalsExecuted,false);assert.equal(step.handoff.modelHandoffCompleted,false);
+ assert.equal(step.planning.modelStatus,'failed');assert.equal(step.planning.status,'recovered_handoff');assert.match(step.handoff.originalError,/MODEL_UNADVERTISED_TOOL_CALL/);assert.ok(step.planning.drafts.length);
+ assert.match(step.output,/planning model failed/);assert.ok(task.steps.slice(1).every(s=>s.status==='completed'));
+ assert.equal(task.actions.some(a=>a.file==='unexecuted.txt'),false);assert.equal(await stat(path.join(f.root,'projects/evidence-handoff/unexecuted.txt')).then(()=>true,()=>false),false);
+ assert.match(await readFile(path.join(f.root,'projects/evidence-handoff/index.html'),'utf8'),/Actual downstream edit/);assert.equal(f.cloudCalls.length,0);
+ if(downstreamFailure)assert.ok(task.actions.some(a=>a.file==='required-missing.txt'&&a.success===false));
+});
+
 test('a planner that keeps requesting inspections hands off after completed evidence and preserves later role tools',async t=>{
  const f=await fixture(t,({role,body,project,finish})=>{
   if(role==='Orchestrator'&&body.tools?.length)return finish('',[{function:{name:'site_files',arguments:{project}}}]);

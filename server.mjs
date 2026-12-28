@@ -6905,6 +6905,13 @@ async function agentRole(task, role, stageNotes) {
       if(part.recovery)return teamEvent(task,part.recovery.message+(part.recovery.status==='retrying'&&part.recovery.originalError?' Runtime error: '+part.recovery.originalError:''),role.id);
     });}catch(error){
       if(error.partialTurn){step.partialOutput=output+(error.partialTurn.content||'');step.partialThinking=error.partialTurn.thinking||'';step.stats=accumulateStats(step.stats||{inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,totalSeconds:0,tokensPerSecond:0},error.partialTurn.stats);}
+      const observations=(task.actions||[]).filter(action=>action.agentRole==='orchestrator'&&action.success===true&&!action.error&&!action.recoverable&&['site_files','site_read','site_inspect','site_path_status','site_search','site_grep','site_excerpt','local_file_list','local_file_read','local_file_inspect','local_file_open','file_list','file_read'].includes(action.tool));
+      if(role.id==='orchestrator'&&planningFinalization&&!signal.aborted&&error.code==='MODEL_PLAN_INCOMPLETE'&&step.planning?.lastIssue?.code==='MODEL_UNADVERTISED_TOOL_CALL'&&observations.length){
+        output='The planning model failed to produce a valid final handoff. Vanta is transferring the unchanged user objective and '+observations.length+' completed observation receipts to Researcher. The rejected tool proposals were not executed. Researcher must inspect the recorded evidence and remaining unknowns, then hand implementation to Coding. All required checks remain outstanding until their actual execution receipts pass.';
+        step.handoff={code:'PLANNING_EVIDENCE_HANDOFF',fromRole:'orchestrator',toRole:'researcher',mode:'recorded_evidence',modelHandoffCompleted:false,proposalsExecuted:false,originalError:error.message,observationCount:observations.length,observations:observations.map(action=>({id:action.id,tool:action.tool,project:action.project,file:action.file,success:true})),message:output};
+        Object.assign(step.planning,{status:'recovered_handoff',modelStatus:'failed',recovered:true,handoff:{...step.planning.handoff,status:'completed',mode:'recorded_evidence',modelHandoffCompleted:false}});
+        await teamEvent(task,output,role.id);break;
+      }
       throw error;
     }
     step.stats=accumulateStats(step.stats||{inputTokens:0,outputTokens:0,promptSeconds:0,generationSeconds:0,tokensPerSecond:0,totalSeconds:0},turn.stats);
@@ -7066,6 +7073,7 @@ async function agentRole(task, role, stageNotes) {
   }
   step.modelOutput=output.trim();
   step.output = task.projectAuditVersion===2?roleEvidenceSummary(task.actions||[],role.id):output.trim() || '(No written summary from the model.)';
+  if(step.handoff?.code==='PLANNING_EVIDENCE_HANDOFF')step.output=step.handoff.message+'\n'+step.output;
   step.calls = toolCalls;
   step.status = 'completed'; step.endedAt = new Date().toISOString();
   await teamEvent(task, `${role.name} finished (${toolCalls} tool calls)`, role.id);
