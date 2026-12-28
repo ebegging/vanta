@@ -4,7 +4,21 @@ import {auditRequirements} from './task-requirements.mjs';
 
 const labels={source_syntax:'Source and syntax',pure_function_tests:'Pure-function tests',browser_rendering:'Browser rendering and console',application_behavior:'Application behavior',package_verification:'Package verification'};
 const nativePackageRequested=text=>/\b(?:exe|executables?|pyinstaller|cx[_ -]?freeze|nuitka)\b/i.test(text)&&!/\b(?:no|without|do not|don't)\s+(?:(?:build|create|generate)\s+|an?\s+)?(?:exe|executables?)\b/i.test(text);
-export const sourceArchiveRequested=text=>/\bzip\b/i.test(text)&&!/\b(?:no|without|do not|don't)\s+(?:create\s+|generate\s+|a\s+)?zip\b/i.test(text);
+export function sourceArchiveRequested(text){
+ const input=String(text||'');
+ // Evaluate each mention independently: a removed/unrequested ZIP listing is
+ // not a deliverable, and an unrelated exclusion must not cancel a real one.
+ for(const match of input.matchAll(/\bzip\b/gi)){
+  const before=input.slice(0,match.index).split(/[.!?;\n]/).at(-1);
+  const after=input.slice(match.index+match[0].length).split(/[.!?;\n]/)[0];
+  const excludedBefore=/\b(?:no|not|without|unrequested|unneeded|unwanted|unnecessary|not[- ]requested)\s+(?:(?:a|an|the|source|additional|new)\s+)*$/i.test(before)
+   ||/\b(?:do not|don't|must not|never)\s+(?:build|create|generate|deliver|provide|include|produce|make|add)\s+(?:(?:a|an|the|source|additional|new)\s+)*$/i.test(before)
+   ||/\b(?:remove|omit|exclude)\s+(?:(?:a|an|the|source|unrequested|stale|old)\s+)*$/i.test(before);
+  const excludedAfter=/^\s+(?:(?:archive|deliverable|package)\s+)?(?:is\s+|was\s+)?(?:not\s+(?:required|requested|needed)|unrequested|unnecessary)\b/i.test(after);
+  if(!excludedBefore&&!excludedAfter)return true;
+ }
+ return false;
+}
 export function projectVerificationTools(tools,projectType,objective){
  return projectType==='python'&&!sourceArchiveRequested(objective)?tools.filter(tool=>!['site_package','site_package_verify'].includes(tool.function.name)):tools;
 }

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {acceptanceCriteria,executionReceipt,auditProjectEvidence,projectVerificationTools,projectVerificationGuidance} from '../tools/project-completion-audit.mjs';
+import {acceptanceCriteria,executionReceipt,auditProjectEvidence,projectVerificationTools,projectVerificationGuidance,sourceArchiveRequested} from '../tools/project-completion-audit.mjs';
 import {pythonCommandPlan} from '../tools/project-execution-policy.mjs';
 const state={project:'fixture',projectId:'id',projectType:'python',revision:'current',operationRevision:'current'};
 const nativeArtifact={schema:1,kind:'native',buildId:'11111111-1111-1111-1111-111111111111',file:'registered/dist/app.exe',sha256:'a'.repeat(64),sourceFingerprint:'b'.repeat(64)};
@@ -34,6 +34,41 @@ test('native completion requires executed current-source self-tests and independ
   assert.equal(auditProjectEvidence(t,state,{}).requirementsMet,false);
   assert.equal(auditProjectEvidence(t,state,{[nativeArtifact.file]:'changed'}).requirementsMet,false);
   assert.equal(auditProjectEvidence(t,{...state,revision:'changed'},hashes).requirementsMet,false);
+ }
+});
+
+test('unrequested ZIP cleanup does not invent an archive deliverable or weaken native acceptance',()=>{
+ const objectives=[
+  'Build one standalone EXE. Remove stale build IDs and the unrequested ZIP listing.',
+  'Build an EXE, not a source ZIP. No source ZIP is needed.',
+  'Build an EXE without a source ZIP.',
+  'Build an EXE. Do not create a ZIP.',
+  'Build an EXE. A source ZIP is not required.',
+  'Build an EXE. Omit the old ZIP listing.'
+ ];
+ for(const objective of objectives){
+  assert.equal(sourceArchiveRequested(objective),false,objective);
+  const criteria=acceptanceCriteria(objective,{projectType:'python'}).filter(c=>c.category==='package_verification');
+  assert.deepEqual(criteria[0].requiredKinds,['native'],objective);
+  const t={...task([]),acceptanceCriteria:criteria};
+  assert.equal(auditProjectEvidence(t,state,hashes).requirementsMet,false);
+  t.evidenceReceipts=[executionReceipt(state,state,'python_smoke',smoke())];
+  assert.equal(auditProjectEvidence(t,state,hashes).requirementsMet,true);
+ }
+ const tools=['python_project','site_package','site_package_verify'].map(name=>({function:{name}}));
+ assert.deepEqual(projectVerificationTools(tools,'python',objectives[0]).map(t=>t.function.name),['python_project']);
+});
+
+test('an excluded ZIP mention does not clear another requested archive deliverable',()=>{
+ for(const objective of [
+  'Remove the unrequested ZIP listing, then deliver an EXE and source ZIP.',
+  'Do not create a ZIP of logs. Build an EXE and a source ZIP.',
+  'Build an EXE and source ZIP. Omit the old ZIP listing.'
+ ]){
+  assert.equal(sourceArchiveRequested(objective),true,objective);
+  const criteria=acceptanceCriteria(objective,{projectType:'python'}).filter(c=>c.category==='package_verification');
+  assert.deepEqual(criteria[0].requiredKinds,['native','source_zip']);
+  assert.equal(auditProjectEvidence({...task([executionReceipt(state,state,'python_smoke',smoke())]),acceptanceCriteria:criteria},state,hashes).requirementsMet,false);
  }
 });
 

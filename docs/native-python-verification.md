@@ -2,6 +2,8 @@
 
 Python desktop tasks use `python_project` to build or verify a registered executable and `python_smoke` to run its configured application self-test. Agent tool schemas bind Python operations to the assigned project. Source ZIP tools are offered when ZIP delivery is requested; they do not verify EXEs.
 
+ZIP mentions explicitly excluded from delivery, including removal of an unrequested ZIP listing, do not add an archive acceptance requirement. Each mention is evaluated separately so a real source ZIP request elsewhere still requires its own verified receipt. This affects new task criteria; previous task records retain their original result.
+
 For assigned team projects, native tools normalize case and underscore separators only when the result equals that exact assigned project slug. The original name and correction remain in the tool record. Different names and selected-original IDs retain their existing scope checks. Operation identities use canonical JSON property order so an identical successful retry can match its failed attempt without clearing unrelated failures.
 
 `site_task` also accepts `smoke` and `verify:exe` for an existing Python application. Both execute the registered packaged self-test rather than an invented shell script. `python_smoke` accepts the exact registered executable's filename as well as its absolute path. It resolves that filename only within the selected build, checks the executable and bundle hashes, and records the actual path that ran.
