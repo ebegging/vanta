@@ -21,10 +21,17 @@ const eventsFrom=text=>text.trim().split('\n').filter(Boolean).map(JSON.parse);
 
 // These tests execute only throwaway project files and loopback model fixtures.
 // A generated tool call is not a completed action until the normal executor runs it.
-async function fixture(t,respond,{parallelGate=false,captureActivity=false}={}){
+async function fixture(t,respond,{parallelGate=false,captureActivity=false,sourceDrift=false}={}){
   const root=await mkdtemp(path.join(tmpdir(),'vanta-tool-parser-'));
   for(const file of ['server.mjs','package.json','tools/project-inspector.mjs','tools/command-journal.mjs','tools/electron-project-check.mjs'])await cp(path.join(sourceRoot,file),path.join(root,file));
   for(const dir of ['public','tools'])await cp(path.join(sourceRoot,dir),path.join(root,dir),{recursive:true});
+  if(sourceDrift){
+    const file=path.join(root,'server.mjs'),text=await readFile(file,'utf8'),needle="await teamEvent(task,role.name+' skipped: '+skip,role.id);continue;";
+    assert.equal(text.split(needle).length,2);
+    // An external edit after the first skipped role must invalidate the actual
+    // snapshot and restore Planning/Research before Coding receives the task.
+    await writeFile(file,text.replace(needle,"await teamEvent(task,role.name+' skipped: '+skip,role.id);if(role.id==='orchestrator'&&task.adaptiveRoute)await writeFile(path.join(projectsDir,task.project,'main.py'),'value = 4\\n');continue;"));
+  }
   if(parallelGate){
     const file=path.join(root,'server.mjs'),text=await readFile(file,'utf8'),needle='async function siteRead(project, file, options={}) {';
     assert.equal(text.split(needle).length,2);
@@ -113,6 +120,10 @@ test('adaptive review uses three inspection roles, honest skipped stages and con
  const response=await f.api('/api/teams','POST',{workflowMode:'adaptive',readOnly:true,type:'project',projectType:'python',project:'adaptive-review',objective:'Review this Python source without execution or edits.',model:MODEL,run:false,web:false});assert.equal(response.status,201,response.text);
  let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Adaptive review did not finish');
  assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.deepEqual(f.calls.map(c=>c.role),['Orchestrator','Researcher','Review agent']);assert.deepEqual(task.steps.filter(s=>s.status==='skipped').map(s=>s.id),['coder','tester','improver']);assert.ok(task.steps.filter(s=>s.status==='skipped').every(s=>s.calls===0&&s.skipReason));assert.equal(task.actions.length,0);assert.equal(task.runOutcome.remainingRoles.length,0);assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 1\n');
+ // Terminal status is published before final change-report/control persistence
+ // and queue cleanup. Those are real visible changes, so wait for stable idle
+ // rather than requiring a stale 304 during that transition.
+ await until(async()=>{const state=(await f.api('/api/teams')).data;return state.runner==='idle'&&state.tasks.find(item=>item.id===task.id)?.control?.state==='finished';},'Adaptive review finalization did not become idle');
  const first=await fetch(f.base+'/api/teams'),tag=first.headers.get('etag');await first.text();assert.ok(tag);const same=await fetch(f.base+'/api/teams',{headers:{'if-none-match':tag}});assert.equal(same.status,304);assert.equal(await same.text(),'');
 });
 
@@ -140,6 +151,88 @@ test('adaptive implementation reuses current receipts and skips improvement only
  const response=await f.api('/api/teams','POST',{workflowMode:'adaptive',type:'project',projectType:'python',project:'adaptive-fix',objective:'Correct value to 3 in main.py, run the existing unit tests, and review the source.',model:MODEL,run:true,web:false});assert.equal(response.status,201,response.text);
  let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Adaptive implementation did not finish');
  assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.deepEqual(task.review.findings,[]);assert.equal(task.steps.find(s=>s.id==='improver').status,'skipped');assert.ok(!f.calls.some(c=>c.role==='Improvement agent'));assert.ok(task.evidenceReceipts.some(r=>r.executed&&r.evidence.some(e=>e.category==='pure_function_tests'&&e.passed)));assert.equal(task.projectEvidence.requirementsMet,true);assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 3\n');
+});
+
+for(const {workflowMode,sourceDrift=false} of [{workflowMode:'adaptive'},{workflowMode:'full'},{workflowMode:'adaptive',sourceDrift:true}])test(workflowMode+' single-file edit preserves actual source, tests and review with honest routing'+(sourceDrift?' after source changes':''),async t=>{
+ const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
+  if(role==='Coding agent'&&roleAttempt===1){
+   if(workflowMode==='adaptive'&&!sourceDrift)assert.ok(body.messages.some(message=>String(message.content).includes('DETERMINISTIC SINGLE-FILE HANDOFF')));
+   return finish('',[{function:{name:'site_read',arguments:{project,file:'main.py'}}}]);
+  }
+  if(role==='Coding agent'&&roleAttempt===2){assert.ok(body.messages.some(message=>message.role==='tool'&&message.content.includes(sourceDrift?'value = 4':'value = 2')));return finish('',[{function:{name:'site_write',arguments:{project,file:'main.py',content:'value = 3\n'}}}]);}
+  if(role==='Testing agent'&&roleAttempt===1)return finish('',[{function:{name:'site_task',arguments:{project,script:'test'}}}]);
+  if(role==='Review agent'&&roleAttempt===1&&workflowMode==='adaptive')return finish('',[{function:{name:'team_review',arguments:{findings:[]}}}]);
+  finish(role+': report only the recorded changes and execution evidence.');
+ },{sourceDrift});
+ const project='single-file-'+workflowMode,folder=path.join(f.root,'projects',project);await mkdir(folder,{recursive:true});
+ await writeFile(path.join(folder,'main.py'),'value = 2\n');await writeFile(path.join(folder,'test_value.py'),'import unittest\nfrom main import value\nclass ValueTest(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(value, 3)\n');
+ const originalTest=await readFile(path.join(folder,'test_value.py'),'utf8');
+ const response=await f.api('/api/teams','POST',{workflowMode,type:'project',projectType:'python',project,objective:'Change the default value in main.py to 3, run the existing unit tests, and review the source.',model:MODEL,run:true,web:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Single-file workflow did not finish');
+ assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 3\n');assert.equal(await readFile(path.join(folder,'test_value.py'),'utf8'),originalTest);
+ assert.ok(task.evidenceReceipts.some(receipt=>receipt.executed&&receipt.success&&receipt.evidence.some(item=>item.category==='pure_function_tests'&&item.passed)));
+ assert.equal(task.projectEvidence.requirementsMet,true);assert.equal(task.validation.passed,true);assert.equal(f.cloudCalls.length,0);
+ const actualRoles=[...new Set(f.calls.map(call=>call.role))];
+ if(workflowMode==='adaptive'&&!sourceDrift){
+  assert.deepEqual(actualRoles,['Coding agent','Testing agent','Review agent']);assert.deepEqual(task.review.findings,[]);
+  for(const role of ['orchestrator','researcher']){const step=task.steps.find(item=>item.id===role);assert.equal(step.status,'skipped');assert.equal(step.calls,0);assert.match(step.skipReason,/stage was not run/);}
+  assert.equal(task.steps.find(item=>item.id==='improver').status,'skipped');
+ }else if(sourceDrift){assert.deepEqual(actualRoles,ROLES.slice(0,5));assert.equal(task.adaptiveRoute,null);for(const id of ['orchestrator','researcher'])assert.equal(task.steps.find(step=>step.id===id).status,'completed');assert.ok(task.events.some(event=>event.message.includes('Source changed before focused routing completed')));}
+ else{assert.deepEqual(actualRoles,ROLES);assert.ok(task.steps.every(step=>step.status!=='skipped'));}
+});
+
+test('team inspection reuse shares unchanged source across roles and invalidates edits and generated inventory changes',async t=>{
+ const observations=[];let folder;
+ const f=await fixture(t,async({role,roleAttempt,project,body,finish})=>{
+  const latest=name=>{const message=body.messages.findLast(item=>item.role==='tool'&&item.tool_name===name);return message?JSON.parse(message.content):null;};
+  const call=(name,args={})=>finish('',[{function:{name,arguments:{project,...args}}}]);
+  if(role==='Researcher'){
+   if(roleAttempt===1)return call('site_read',{file:'main.py'});
+   if(roleAttempt===2){observations.push(['research-read',latest('site_read')]);return call('site_inspect');}
+   observations.push(['research-inspect',latest('site_inspect')]);
+  }
+  if(role==='Coding agent'){
+   if(roleAttempt===1)return call('site_read',{file:'main.py'});
+   if(roleAttempt===2){observations.push(['coding-read',latest('site_read')]);return call('site_inspect');}
+   if(roleAttempt===3){observations.push(['coding-inspect',latest('site_inspect')]);await writeFile(path.join(folder,'node_modules/pkg/generated.js'),'export const generated = true;');return call('site_inspect');}
+   if(roleAttempt===4){observations.push(['changed-inventory',latest('site_inspect')]);return call('site_write',{file:'main.py',content:'value = 3\n'});}
+  }
+  if(role==='Testing agent'&&roleAttempt===1)return call('site_task',{script:'test'});
+  if(role==='Review agent'){
+   if(roleAttempt===1)return call('site_read',{file:'main.py'});
+   if(roleAttempt===2){observations.push(['review-read',latest('site_read')]);return call('site_inspect');}
+   observations.push(['review-inspect',latest('site_inspect')]);
+  }
+  finish(role+': report only current recorded observations and tests.');
+ });
+ folder=path.join(f.root,'projects/reuse-source');await mkdir(path.join(folder,'node_modules/pkg'),{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 2\n');await writeFile(path.join(folder,'test_value.py'),'import unittest\nfrom main import value\nclass ValueTest(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(value, 3)\n');
+ const response=await f.api('/api/teams','POST',{workflowMode:'full',type:'project',projectType:'python',project:'reuse-source',objective:'Inspect the source, change value to 3 in main.py, execute the existing tests and review the resulting project.',model:MODEL,run:true,web:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Inspection reuse workflow did not finish');
+ assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));const seen=Object.fromEntries(observations);
+ for(const key of ['coding-read','coding-inspect']){assert.equal(seen[key].inspectionReuse?.reused,true,JSON.stringify(seen[key]));assert.equal(seen[key].inspectionReuse.fromRole,'researcher');assert.equal(seen[key].executionEvidence,undefined);assert.equal(seen[key].executed,false);}
+ assert.equal(seen['coding-read'].content,'value = 2\n');assert.equal(seen['review-read'].content,'value = 3\n');
+ for(const key of ['research-read','research-inspect','changed-inventory','review-read','review-inspect'])assert.equal(seen[key].inspectionReuse,undefined,key);
+ assert.equal(seen['changed-inventory'].fileCounts.generated,1);assert.equal(seen['research-inspect'].fileCounts.generated,0);
+ assert.equal(task.actions.filter(action=>action.inspectionReuse?.reused).length,2);assert.ok(task.actions.filter(action=>action.inspectionReuse?.reused).every(action=>!action.executionEvidence));
+ assert.equal(task.evidenceReceipts.filter(receipt=>receipt.tool==='site_read').length,2);assert.equal(task.evidenceReceipts.filter(receipt=>receipt.tool==='site_inspect').length,3);assert.equal(f.cloudCalls.length,0);
+});
+
+test('selected original text reuse revalidates external edits and starts fresh for each task',async t=>{
+ let selectionId,folder,changed=false;const observed=[];
+ const f=await fixture(t,async({role,body,finish})=>{
+  const messages=body.messages.filter(item=>item.role==='tool'&&item.tool_name==='local_file_open');
+  const call=()=>finish('',[{function:{name:'local_file_open',arguments:{id:selectionId,file:'notes.txt'}}}]);
+  if(!messages.length)return call();
+  const result=JSON.parse(messages.at(-1).content);observed.push({role,...result});
+  if(role==='Coding agent'&&!changed){await writeFile(path.join(folder,'notes.txt'),'updated original\n');changed=true;return call();}
+  finish('Inspected the selected original; no behavior tests or application edits were performed.');
+ });
+ folder=path.join(f.root,'original-input');await mkdir(folder);await writeFile(path.join(folder,'notes.txt'),'first original\n');
+ const selection=await f.api('/api/local-files/select','POST',{paths:[folder]});assert.equal(selection.status,200,selection.text);selectionId=selection.data.items[0].id;
+ async function run(){const response=await f.api('/api/teams','POST',{workflowMode:'full',type:'local-edit',localFiles:[selectionId],computer:true,readOnly:true,objective:'Read notes.txt in the selected folder and report its contents. Do not modify or execute anything.',model:MODEL,run:false,web:false});assert.equal(response.status,201,response.text);let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Original inspection reuse did not finish');assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));return task;}
+ const first=await run(),planning=observed.find(item=>item.role==='Orchestrator'),research=observed.find(item=>item.role==='Researcher'),coding=observed.filter(item=>item.role==='Coding agent');
+ assert.equal(planning.inspectionReuse,undefined);assert.equal(research.inspectionReuse?.fromRole,'orchestrator');assert.equal(research.content,'first original\n');assert.equal(coding.length,2);assert.equal(coding[0].inspectionReuse?.reused,true);assert.equal(coding[1].inspectionReuse,undefined);assert.equal(coding[1].content,'updated original\n');assert.notEqual(coding[1].sha256,research.sha256);
+ assert.ok(first.actions.some(action=>action.inspectionReuse?.reused));observed.length=0;const second=await run();assert.equal(observed.find(item=>item.role==='Orchestrator').inspectionReuse,undefined);assert.equal(second.actions[0].inspectionReuse,undefined);assert.equal(await readFile(path.join(folder,'notes.txt'),'utf8'),'updated original\n');assert.equal(f.cloudCalls.length,0);
 });
 
 test('native tools resolve only separator variants of the assigned project and receipts ignore JSON property order',async t=>{
@@ -624,6 +717,43 @@ test('a non-parser failure during planner recovery retains diagnostics and never
   assert.equal(step.recovery.attempt,1);assert.equal(step.recovery.maxAttempts,1);assert.match(result.saved.content,/Fixture planner retry runner failed/);
   assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.role==='Orchestrator'));
   assert.equal(step.calls,0);assert.deepEqual(task.actions,[]);assert.ok(task.steps.slice(1).every(s=>s.status==='pending'));assert.equal(f.cloudCalls.length,0);
+});
+
+test('team polling invalidates immediately on creation, pause, resume and cancellation',async t=>{
+ const f=await fixture(t,({part})=>part({content:'Retained unfinished fixture response.'}));
+ await mkdir(path.join(f.root,'projects/poll-controls'),{recursive:true});await writeFile(path.join(f.root,'projects/poll-controls/main.py'),'value = 1\n');
+ async function poll(etag){const response=await fetch(f.base+'/api/teams',{headers:etag?{'if-none-match':etag}:{}});return {status:response.status,etag:response.headers.get('etag'),data:response.status===304?null:await response.json()};}
+ const empty=await poll();assert.equal((await poll(empty.etag)).status,304);
+ const created=await f.api('/api/teams','POST',{type:'project',project:'poll-controls',projectType:'python',readOnly:true,objective:'Review this fixture without changes or execution.',model:MODEL,run:false,web:false,cloudMode:'local'});
+ assert.equal(created.status,201,created.text);const id=created.data.task.id;
+ await until(()=>f.calls.length===1,'The polling fixture model request did not start.');
+ const running=await poll(empty.etag);assert.equal(running.status,200);assert.equal(running.data.tasks.find(task=>task.id===id).status,'running');
+ assert.equal((await f.api('/api/teams/'+id+'/pause','POST',{})).status,200);
+ await until(async()=>((await f.api('/api/teams/'+id)).data.task.control.state==='paused'),'Team did not pause');
+ const paused=await poll(running.etag);assert.equal(paused.status,200);assert.equal(paused.data.tasks.find(task=>task.id===id).control.state,'paused');
+ assert.equal((await poll(paused.etag)).status,304);
+ assert.equal((await f.api('/api/teams/'+id+'/resume','POST',{})).status,200);
+ await until(()=>f.calls.length===2,'Team did not resume its retained generation.');
+ const resumed=await poll(paused.etag);assert.equal(resumed.status,200);assert.equal(resumed.data.tasks.find(task=>task.id===id).control.state,'running');
+ assert.equal((await f.api('/api/teams/'+id+'/cancel','POST',{})).status,200);
+ await until(async()=>{const task=(await f.api('/api/teams/'+id)).data.task;return task.status==='cancelled'&&task.control.state==='finished';},'Team did not finish cancellation');
+ const cancelled=await poll(resumed.etag);assert.equal(cancelled.status,200);const task=cancelled.data.tasks.find(task=>task.id===id);
+ assert.equal(task.status,'cancelled');assert.equal(task.control.state,'finished');assert.equal(task.stopCause.code,'CANCEL_REQUESTED');
+ assert.equal(f.cloudCalls.length,0);
+});
+
+test('team polling replaces a cached running response with the actual failure',async t=>{
+ let release;
+ const f=await fixture(t,({fail})=>{release=()=>fail({error:'Fixture model disconnected unexpectedly'});});
+ await mkdir(path.join(f.root,'projects/poll-failure'),{recursive:true});await writeFile(path.join(f.root,'projects/poll-failure/main.py'),'value = 1\n');
+ const created=await f.api('/api/teams','POST',{type:'project',project:'poll-failure',projectType:'python',readOnly:true,objective:'Review this fixture without changes or execution.',model:MODEL,run:false,web:false,cloudMode:'local'});
+ assert.equal(created.status,201,created.text);const id=created.data.task.id;
+ await until(()=>typeof release==='function','Failure fixture did not start');
+ const running=await fetch(f.base+'/api/teams'),etag=running.headers.get('etag');assert.equal((await running.json()).tasks.find(task=>task.id===id).status,'running');
+ release();await until(async()=>((await f.api('/api/teams/'+id)).data.task.status==='failed'),'Actual model failure was not recorded');
+ const failed=await fetch(f.base+'/api/teams',{headers:{'if-none-match':etag}});assert.equal(failed.status,200);
+ const task=(await failed.json()).tasks.find(task=>task.id===id);assert.equal(task.status,'failed');assert.match(task.error,/Fixture model disconnected unexpectedly/);assert.equal(task.runOutcome.status,'failed');
+ assert.equal(f.cloudCalls.length,0);
 });
 
 test('Stop during the first inference prevents a parser retry and every later role',async t=>{

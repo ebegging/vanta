@@ -9,7 +9,10 @@ An in-flight snapshot is immutable and changes queued during its write require a
 subsequent write. Each caller waits for its batch's atomic replacement. Failed
 serialization or disk operations reject the save and block a successful flush;
 a subsequent successful full save can recover. The approved updater flushes all
-three stores before shutting down. There is no delayed-save timer.
+three stores before shutting down. Nonterminal progress events use a 500 ms
+deferred-save timer; tool results, state transitions and terminal outcomes still
+await a save. A save or shutdown flush cancels the timer and persists the latest
+snapshot. Deferred events are not durable until that save completes.
 Startup rewrites team history only when initialization, interrupted-job recovery
 or completion-audit migration changes it.
 

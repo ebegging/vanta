@@ -32,6 +32,24 @@ test('new receipt IDs cannot disguise repeated unchanged inspection, but source 
  assert.equal(tracker.observe(attempt('1')).state,'continue');assert.equal(tracker.observe(attempt('2')).state,'continue');assert.equal(tracker.observe(attempt('3')).state,'recover');tracker.recoveryApplied();assert.equal(tracker.observe(attempt('4')).state,'stalled');
  const fresh=tracker.observe(attempt('5','changed','changed source'));assert.equal(fresh.state,'continue');assert.equal(fresh.reset,true);
 });
+test('fresh and reused observations count as the same evidence while changed contents and identities remain progress',()=>{
+ for(const tool of ['site_read','local_file_open']){
+  const tracker=createLocalWorkProgress(),args=tool==='site_read'?{project:'fixture',file:'main.js'}:{id:'selected-original',file:'main.js'};
+  const base={success:true,content:'same source',sha256:'hash-one',fileVersion:'version-one',file:'main.js'};
+  const fresh={...base,executionEvidence:{id:'receipt',at:'first',sourceRevision:'revision-one',afterRevision:'revision-one',executed:false,evidence:[]}};
+  const reused={...base,executed:false,inspectionReuse:{reused:true,id:'cache',fromRole:'researcher',toRole:'researcher',observedAt:'second',dependencyIdentity:'same',message:'Reused observation'}};
+  assert.equal(tracker.observe({tool,args,result:fresh}).state,'continue');assert.equal(tracker.observe({tool,args,result:reused}).state,'continue');
+  const repeat=tracker.observe({tool,args,result:{...reused,inspectionReuse:{...reused.inspectionReuse,observedAt:'third'}}});assert.equal(repeat.state,'recover');assert.equal(repeat.diagnostics.repeats,3);
+  tracker.recoveryApplied();assert.equal(tracker.observe({tool,args,result:fresh}).state,'stalled');
+  const changed=tracker.observe({tool,args,result:{...reused,content:'changed source',sha256:'hash-two',fileVersion:'version-two'}});assert.equal(changed.state,'continue');assert.equal(changed.reset,true);
+  const identityChanged=tracker.observe({tool,args,result:{...reused,content:'changed source',sha256:'hash-two',fileVersion:'version-three'}});assert.equal(identityChanged.reset,true);
+ }
+ const tracker=createLocalWorkProgress(),args={project:'fixture'};
+ const result={success:true,fileCounts:{source:1,generated:0},entryPoints:[{file:'main.js',exists:true}]};
+ tracker.observe({tool:'site_inspect',args,result});tracker.observe({tool:'site_inspect',args,result:{...result,inspectionReuse:{reused:true},executed:false}});
+ assert.equal(tracker.observe({tool:'site_inspect',args,result}).state,'recover');
+ assert.equal(tracker.observe({tool:'site_inspect',args,result:{...result,fileCounts:{source:1,generated:1}}}).reset,true);
+});
 
 const accessDenied=(tool='local_file_open',extra={})=>({tool,args:{id:'local-fixture',file:'src/.env',...extra},result:{success:false,status:'needs_input',code:'LOCAL_CREDENTIAL_SELECTION_REQUIRED',selectionId:'local-fixture',selectionVersion:'1:2',file:'src/.env',original:true,retryable:false,requiredAction:'select_exact_original',read:false,content:null,written:false,patched:false}});
 test('nonretryable selection denial replans once then stops across tools and unrelated progress',()=>{

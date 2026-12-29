@@ -23,6 +23,26 @@ test('artifact inspection exposes actual registered paths and historical checks 
  const inspected=await f.service.execute('python_project',{action:'inspect'},{...f.context,runEnabled:false});
  assert.equal(inspected.plan.entryPoint,'main.py');assert.equal(inspected.artifactInspection.registeredBuild.executable,r.executable);
 });
+test('Python inspect reuses static observations across roles but refreshes interpreter and artifact state',async t=>{
+ const f=await fixture(t,{packaging:{name:'Inspection App',smoke:{args:['--self-test','--report','{report}'],report:'file'}}});
+ await fs.writeFile(path.join(f.base,'host-python.exe'),'Fixture interpreter');
+ const built=await f.service.execute('python_project',{action:'build'},f.context),owner={};
+ const inspect=role=>f.service.execute('python_project',{action:'inspect'},{...f.context,inspectionOwner:owner,inspectionRole:role});
+ const first=await inspect('researcher'),before=f.calls.length,staticCalls=()=>f.calls.filter(call=>call.args.some(arg=>arg.includes('VANTA_STATIC_PROJECT_INSPECTION'))).length,count=staticCalls();
+ const second=await inspect('coder');assert.equal(second.success,true);assert.equal(staticCalls(),count);assert.ok(f.calls.length>before,'interpreter discovery remains current');
+ assert.equal(second.inspectionReuse.fromRole,'researcher');assert.equal(second.inspectionReuse.scope,'python_static_syntax_and_metadata');assert.match(second.inspectionReuse.message,/interpreter discovery and registered artifact inspection were refreshed/);assert.doesNotMatch(second.inspectionReuse.message,/No inspection command/);assert.equal(second.syntaxCheck.historical,true);assert.equal(second.syntaxCheck.launched,false);assert.equal(second.artifactInspection.registeredBuild.integrityVerified,true);assert.equal(second.functionalityVerified,false);assert.deepEqual(second.inspection,first.inspection);
+ await fs.appendFile(built.executable,'tampered');const changed=await inspect('reviewer');assert.equal(changed.artifactInspection.success,false);assert.equal(changed.artifactInspection.registeredBuild,null);assert.equal(staticCalls(),count);
+ await fs.appendFile(path.join(f.folder,'main.py'),'\nprint("updated")');await inspect('coder');assert.equal(staticCalls(),count+1);
+ await fs.appendFile(path.join(f.base,'host-python.exe'),'updated');await inspect('reviewer');assert.equal(staticCalls(),count+2);
+ await f.service.execute('python_project',{action:'inspect'},{...f.context,inspectionOwner:{}});assert.equal(staticCalls(),count+3);
+ f.service.releaseInspection(owner);const released=await inspect('reviewer');assert.equal(released.inspectionReuse,undefined);assert.equal(staticCalls(),count+4);
+});
+test('failed Python static inspections are never reused',async t=>{
+ const f=await fixture(t);await fs.writeFile(path.join(f.base,'host-python.exe'),'Fixture interpreter');const owner={};
+ f.setIntercept(call=>call.args.some(arg=>arg.includes('VANTA_STATIC_PROJECT_INSPECTION'))?{exitCode:1,stdout:JSON.stringify({metadata:{},guarded:[],checked:1,failures:[{file:'main.py',error:'invalid syntax'}]}),stderr:'invalid syntax'}:null);
+ for(const role of ['researcher','coder'])assert.equal((await f.service.execute('python_project',{action:'inspect'},{...f.context,inspectionOwner:owner,inspectionRole:role})).success,false);
+ assert.equal(f.calls.filter(call=>call.args.some(arg=>arg.includes('VANTA_STATIC_PROJECT_INSPECTION'))).length,2);
+});
 test('artifact inspection distinguishes no build from an unknown explicit build and cannot traverse',async t=>{
  const f=await fixture(t);
  const empty=await f.service.execute('python_project',{action:'inspect',artifactOnly:true},{...f.context,runEnabled:false});
