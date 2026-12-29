@@ -4,13 +4,14 @@ import path from 'node:path';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {randomUUID} from 'node:crypto';
 
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source=await readFile(path.join(root,'server.mjs'),'utf8');
 function actualFunction(start,end){const from=source.indexOf(start),to=source.indexOf(end,from);assert.ok(from>=0&&to>from,'The production controller function is available.');return source.slice(from,to);}
 const functions=[
  actualFunction('function pythonBuildActionFields(', '\nfunction pythonPipelineAction('),
- actualFunction('async function executeAgentTool(', '\n\nawait mkdir(dataDir'),
+ actualFunction('async function executeAgentToolRaw(', '\n\nawait mkdir(dataDir'),
  actualFunction('function teamActionRecord(', '\nfunction teamSuppliesRequiredInput('),
  actualFunction('function recordWorkflowTool(', '\nasync function refreshBuildWorkflow('),
 ];
@@ -24,6 +25,7 @@ function controller(commandResult){
  const workflowRuntime=new WeakMap(),calls=[];
  const context=vm.createContext({path,projectsDir:'E:\\Originals',teamJobs:new Map(),localEditInstance:null,BUILD_COMMANDS:new Set(['site_task','site_install','site_dev_start','python_project','python_environment','python_dependencies','python_build','python_smoke','python_benchmark','git_repository']),BUILD_MUTATIONS:new Set(['site_write','site_patch','python_ci_generate']),PYTHON_PIPELINE_NAMES:new Set(['python_project','python_environment','python_dependencies','python_build','python_smoke','python_benchmark','git_repository']),workflowRuntime,parseToolArguments:value=>value,projectCliArguments:value=>value||[],siteSlug:value=>value,projectCommand:async(...args)=>{calls.push(args);return commandResult;},projectCommandFailure:value=>'Project command failed: '+(value||'No diagnostic output was captured.'),computerActionFields:()=>({}),addWorkflowBlocker:(workflow,code,message)=>workflow.blockers.push({code,message})});
  vm.runInContext(functions.join('\n'),context,{filename:'actual-vanta-controller-boundaries.mjs'});
+ context.randomUUID=randomUUID;context.LOCAL_PATH_TOOL_NAMES=new Set();
  return {context,calls,workflowRuntime};
 }
 
@@ -31,7 +33,7 @@ function workflowFixture(runtimeStore){const workflow={projects:[],files:[],chec
 
 test('legacy site_task build preserves the actual packaged assertion and its artifact receipt on failure',async()=>{
  const result=receipt({failure:true}),{context,calls}=controller(result);let failure;
- try{await context.executeAgentTool({function:{name:'site_task',arguments:{project:'original-app',script:'build'}}},{runEnabled:true});}catch(error){failure=error;}
+ try{await context.executeAgentToolRaw({function:{name:'site_task',arguments:{project:'original-app',script:'build'}}},{runEnabled:true});}catch(error){failure=error;}
  assert.ok(failure,'An unsuccessful packaged self-test remains a failure.');assert.match(failure.message,/save button did not persist/);assert.doesNotMatch(failure.message,/No diagnostic output/);assert.equal(failure.commandResult.buildId,result.buildId);assert.equal(failure.commandResult.build.success,true);assert.equal(failure.commandResult.smoke.commandResult.exitCode,1);assert.equal(failure.commandResult.artifacts[0].sha256,result.artifacts[0].sha256);assert.equal(calls.length,1);assert.equal(calls[0][0],'original-app');
 });
 

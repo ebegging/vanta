@@ -50,6 +50,16 @@ function isGuardableFailure(tool,result){
   return true;
 }
 
+function patchRecoveryHint(tool,result){
+  if(tool!=='site_patch'||result.recoverable!==true)return null;
+  const hint={};
+  if(typeof result.diagnostics==='string')hint.diagnostics=result.diagnostics.slice(0,1600);
+  if(/^[a-f0-9]{64}$/.test(result.fileSha256||''))hint.fileSha256=result.fileSha256;
+  const next=result.nextTool,args=next?.arguments;
+  if(next?.name==='site_excerpt'&&typeof args?.project==='string'&&args.project.length<=50&&typeof args.file==='string'&&args.file.length<=2000&&Number.isSafeInteger(args.start)&&args.start>0&&Number.isSafeInteger(args.count)&&args.count>0&&args.count<=60)hint.nextTool={name:'site_excerpt',arguments:{project:args.project,file:args.file,start:args.start,count:args.count}};
+  return Object.keys(hint).length?hint:null;
+}
+
 /** A failed project check can be diagnosed by a later implementation role.
  * Preserve the failure and stop dispatching this role's stale proposals. This
  * is a handoff, never a successful check or permission to replay the command.
@@ -101,8 +111,10 @@ export function createFailedCallGuard(){
           code:prior.code,
           status:prior.status,
           error:prior.error,
-          at:prior.at
+          at:prior.at,
+          ...(prior.patchRecovery?structuredClone(prior.patchRecovery):{})
         },
+        ...(prior.patchRecovery?structuredClone(prior.patchRecovery):{}),
         message:`Skipped identical retry of failed ${tool}: no state change has been observed since it failed (${prior.error}).`,
         guidance:'Inspect the recorded error and current files/state, fix the root cause or change arguments/tool before retrying. Do not repeat identical failed calls.'
       };
@@ -132,7 +144,8 @@ export function createFailedCallGuard(){
             status:result.status||'failed',
             error:String(result.error||result.message||result.detail||'Tool call failed.').slice(0,500),
             at:new Date().toISOString(),
-            blockedCount:0
+            blockedCount:0,
+            patchRecovery:patchRecoveryHint(tool,result)
           });
         }
         return {recorded:true,epoch};

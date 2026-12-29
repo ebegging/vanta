@@ -254,7 +254,8 @@ test('resource conflict reaches the live chat before model output and the correc
  const early=stream.events.find(e=>e.type==='team'&&e.team?.feasibility).team;
  assert.equal(early.feasibility.status,'constraint_conflict');assert.equal(early.feasibility.rawBytesMin,97200000000);assert.ok(!['cancelled','failed'].includes(early.status));
  release();const final=await stream.complete;const task=(await f.api('/api/teams/'+final.message.team.id)).data.task;
- assert.equal(task.status,'completed',task.error);assert.equal(task.steps[0].planning.mode,'computed');assert.equal(task.steps[0].planning.attempts,0);assert.equal(f.submissions.length,5);assert.ok(task.steps.every(s=>s.status==='completed'));
+ assert.equal(task.status,'completed',task.error);assert.equal(task.steps[0].planning.mode,'computed');assert.equal(task.steps[0].planning.attempts,0);assert.equal(f.submissions.length,3);
+ for(const step of task.steps){assert.equal(step.status,['coder','improver'].includes(step.id)?'skipped':'completed');if(step.status==='skipped'){assert.match(step.reason,/Read-only/);assert.equal(step.calls,0);}}
  assert.equal(final.message.team.feasibility.rawBytesMin,97200000000);assert.match(final.message.content,/97\.2 GB/);assert.ok(task.validation.skipped.length>0,'Analysis does not invent implementation checks');
  assert.equal((await f.api('/api/sessions/'+id)).data.session.messages.at(-1).team.feasibility.rawBytesMin,97200000000);
 });

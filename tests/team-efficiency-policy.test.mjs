@@ -10,7 +10,9 @@ test('inspection roles retain observations but cannot dispatch hidden mutating a
 });
 test('read-only adaptive reviews skip implementation; requested execution retains testing',()=>{
  const task={type:'local-edit',readOnly:true};for(const role of ['coder','tester','improver'])assert.ok(roleSkipReason(task,role));for(const role of ['orchestrator','researcher','reviewer'])assert.equal(roleSkipReason(task,role),null);
- assert.equal(roleSkipReason({...task,executionRequested:true},'tester'),null);assert.equal(roleSkipReason({...task,type:'analysis'},'coder'),null);assert.equal(roleSkipReason({...task,workflowMode:'full'},'coder'),null);
+ assert.equal(roleSkipReason({...task,executionRequested:true},'tester'),null);
+ for(const type of ['local-edit','project','analysis'])for(const workflowMode of ['full','adaptive'])for(const role of ['coder','improver'])assert.ok(roleSkipReason({...task,type,workflowMode},role));
+ assert.equal(roleSkipReason({...task,workflowMode:'full'},'tester'),null);
 });
 test('inspection stages retain research provenance and connection diagnosis without external mutations',()=>{
  const names=['research_inspect','research_tables','research_changes','integration_status','knowledge_collections','noca_schema','cloudflare_migration_status','cloudflare_dns_records','cloudflare_registrar_status','cloudflare_preflight'];
@@ -19,11 +21,23 @@ test('inspection stages retain research provenance and connection diagnosis with
  for(const name of ['cloudflare_deploy','cloudflare_dns_update','noca_request'])assert.equal(roleCallAllowed(scoped,name,{}),false);
 });
 const current={projectId:'fixture',projectType:'python',revision:'r1'};
-const good=()=>({type:'project',review:{projectId:'fixture',revision:'r1',findings:[]},validation:{passed:true,skipped:[]},actions:[],projectEvidence:{projectId:'fixture',sourceRevision:'r1',requirementsMet:true,categories:[{required:true,status:'verified'}]}});
+const good=()=>({type:'project',review:{projectId:'fixture',revision:'r1',findings:[]},validation:{passed:true,skipped:[],failures:[],sourceRevision:'r1',sourceStable:true},actions:[],projectEvidence:{projectId:'fixture',sourceRevision:'r1',requirementsMet:true,categories:[{required:true,status:'verified'}]}});
 test('clean prose is insufficient to skip improvement; explicit findings and current independent evidence required',()=>{
  assert.ok(roleSkipReason(good(),'improver',current));
- for(const change of [{review:null},{review:{projectId:'fixture',revision:'r1',findings:[{message:'bug'}]}},{validation:{passed:false}},{validation:{passed:true,skipped:['not checked']}},{projectEvidence:{...good().projectEvidence,requirementsMet:false}},{actions:[{success:false,error:'actual failure'}]},{review:{projectId:'fixture',revision:'old',findings:[]}},{workflowMode:'full'}])assert.equal(roleSkipReason({...good(),...change},'improver',current),null);
+ assert.ok(roleSkipReason({...good(),workflowMode:'full'},'improver',current));
+ for(const change of [{type:'self-improve'},{type:'local-edit'},{review:null},{review:{projectId:'fixture',revision:'r1',findings:[{message:'bug'}]}},{review:{projectId:'fixture',revision:'r1',findings:{length:0}}},{validation:{passed:false}},{validation:{passed:true,skipped:['not checked']}},{validation:{...good().validation,sourceRevision:'old'}},{validation:{...good().validation,sourceStable:false}},{validation:{...good().validation,failures:['failed check']}},{projectEvidence:{...good().projectEvidence,requirementsMet:false}},{actions:[{success:false,error:'actual failure'}]},{review:{projectId:'fixture',revision:'old',findings:[]}}])assert.equal(roleSkipReason({...good(),...change},'improver',current),null);
  assert.equal(roleSkipReason(good(),'improver',{...current,revision:'r2'}),null);
+});
+
+test('check handoffs carry compact revision and build summaries, never stale or failed evidence',()=>{
+ const receipt={id:'check',tool:'python_project',executed:true,success:true,stable:true,...current,sourceRevision:'r1',afterRevision:'r1',artifact:{file:'app.exe',sha256:'hash',buildId:'build-1'},evidence:[{category:'application_behavior',passed:true,details:{checks:12,scope:'Packaged assertions'}}]};
+ const task={evidenceReceipts:[receipt]},hashes={'app.exe':'hash'},summary=currentEvidenceHandoff(task,current,hashes)[0];
+ assert.equal(summary.sourceRevision,'r1');assert.equal(summary.passed,true);assert.equal(summary.buildId,'build-1');assert.equal(summary.checks[0].checks,12);
+ summary.artifact.sha256='mutated';assert.equal(receipt.artifact.sha256,'hash');
+ for(const change of [{executed:false},{success:false},{stable:false},{projectId:'other'},{projectType:'other'},{sourceRevision:'old'},{afterRevision:'new'}])assert.deepEqual(currentEvidenceHandoff({evidenceReceipts:[{...receipt,...change}]},current,hashes),[]);
+ assert.deepEqual(currentEvidenceHandoff(task,current,{'app.exe':'changed'}),[]);
+ const large={...receipt,artifact:undefined,evidence:[{category:'source_syntax',passed:true,details:{checks:Array(1000).fill('x'.repeat(1000)),scope:'s'.repeat(1000)}}]};
+ const compact=currentEvidenceHandoff({evidenceReceipts:[large]},current)[0];assert.equal(compact.buildId,null);assert.equal(compact.checks[0].checks.length,8);assert.equal(compact.checks[0].checksTruncated,true);assert.equal(compact.checks[0].scope.length,400);assert.ok(JSON.stringify(compact).length<3000);
 });
 test('handoffs reuse only exact current source and artifact receipts without synthesizing execution',()=>{
  const receipt={id:'receipt',at:'date',tool:'python_project',executed:true,success:true,stable:true,...current,sourceRevision:'r1',afterRevision:'r1',artifact:{file:'fixture.exe',sha256:'hash'},evidence:[{category:'application_behavior',passed:true,details:{checks:10}}]},task={evidenceReceipts:[receipt]};

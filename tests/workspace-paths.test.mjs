@@ -326,10 +326,11 @@ test('ordinary project dotfiles support project and default Computer tools with 
     call('site_read', { project: 'dotfile-project', file: '.gitignore' }),
     call('site_files', { project: 'dotfile-project' }),
     call('site_preview', { project: 'dotfile-project' })
-  ]);
+  ],{options:{num_ctx:32768}});
   assert.ok(result.results.every(item => !item.value.error), JSON.stringify(result.results));
   for (const [index, [file, content]] of files.entries()) {
     const values = result.results.slice(index * 4, index * 4 + 4).map(item => item.value);
+    assert.equal(values.length,4,JSON.stringify({file,names:result.results.map(item=>item.name),actions:result.message.actions,error:result.message.error}));
     assert.equal(values[0].file, file);
     assert.equal(values[1].content, content);
     assert.equal(values[2].projectFile, file);

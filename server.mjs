@@ -33,6 +33,7 @@ import { isSea, getAsset } from 'node:sea';
 import os from 'node:os';
 import { createRequire, isBuiltin } from 'node:module';
 import { createJsonSnapshotStore } from './tools/json-snapshot-store.mjs';
+import {findPatchMatches,patchSearchDiagnostics} from './tools/patch-diagnostics.mjs';
 import { createChangeReports } from './tools/change-reports.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -165,7 +166,7 @@ function supportsThinkingOption(model){return /^(qwen[34]|gemma4|deepseek|vanta-
 const RESPONSE_STYLE = 'Answer the user’s actual question directly. Omit generic legal or ethical preambles and closings unless requested or necessary to explain a concrete, relevant constraint. State specific limitations briefly in context; avoid stock caveats and do not repeat boilerplate from earlier replies.';
 const WEB_EVIDENCE_RULE = 'A failed or blocked web request provides no live page evidence. Report the actual tool error; do not diagnose a machine configuration problem without supporting inspection. Fixture tests establish behavior for those fixtures only, not compatibility with a live website. Verify the actual returned page, exact product/variant and required markup before claiming live parsing works or marking a URL verified. An access-challenge page, even with HTTP 200, is not product or stock evidence.';
 const TEST_REPAIR_GUIDANCE = 'Treat failing tests as evidence: inspect the cause and fix the implementation. Do not weaken, delete, or skip assertions merely to make a run pass. Change a test only when its expected behavior is demonstrably wrong or requirements have changed, and explain that correction. Report actual test failures and exit codes.';
-const PATCH_GUIDANCE = 'Before site_patch, read the current file or excerpt and copy an exact unique search snippet from it. A needs_context result means no edit was applied and includes current file text: inspect it and retry with a corrected search. Do not repeat the unchanged patch or use site_write to bypass a mismatch. Already_applied means this exact successful patch was repeated against an unchanged file; continue without applying it twice.';
+const PATCH_GUIDANCE = 'Before site_patch, read the current file or excerpt and copy an exact unique search snippet from it. A needs_context result includes matching line/column locations and two surrounding context lines, or a labeled approximate nearest range when absent. Use surrounding source to disambiguate; numbered labels and truncation markers are not file content. For truncated evidence use nextTool to read its exact range. Retry a corrected unique search, never the unchanged patch or site_write to bypass a mismatch. Already_applied means this successful patch was repeated against an unchanged file; do not apply it twice.';
 const PROJECT_TOOL_GUIDANCE = 'Choose the toolchain from site_inspect. For JavaScript tasks use site_task with an existing package script or script="node" and literal args. Use site_package for ZIP delivery, site_archive_list for archive metadata. Do not use Python application builders for a JavaScript-only project. Tests must import the app code rather than reimplementing it. The site_* tools operate on all software projects, not only websites. Inspect site_inspect/site_files for actual project type, entry points and existing paths. vanta.project.json is optional: if optionalManifests says it is absent, do not read it repeatedly or invent metadata. An optional_metadata_absent response is not a successful file read. Inspect site_files instead of inventing paths such as src/config.json. Follow returned canonical file paths. Ordinary project dotfiles such as .gitignore, .gitattributes and .editorconfig are supported. Environment templates such as .env.example are supported with placeholder values. For dependencies use site_install; site_task script="install" aliases it. Python run/start/dev accepts literal args:["--site","config/chosen.json"]. Read main.py/README first; a needs_input result is a missing configuration choice, not a reason to repeat the bare command or invent a live target. Help/listing commands do not verify application behavior.';
 const STARTUP_GUARD_GUIDANCE = 'Read current modules/manifests before editing and preserve their application type, exports and packaging. Do not append duplicate modules/imports. For Python Playwright use the public sync_playwright()/async_playwright() factory; Playwright, Browser, Page, BrowserContext and Locator are wrapper types, not empty constructors. Read installed API signatures/documentation instead of inventing methods. needs_correction means no proposed edit was saved: fix the reported source/API issue. start/dev are managed launches; inspect site_dev_status and stop explicitly with site_dev_stop. needs_setup reports a source/dependency/browser prerequisite; use launched/running to report whether an application process actually started. Never repeat an unchanged failed launch. Use an application-specific smoke test, and keep configuration-only or empty-page checks distinct from real workflow verification. Example-domain targets and unresolved configuration placeholders are not live integrations.';
 const DESKTOP_VERIFY_GUIDANCE = 'For desktop packaging, check that every relative runtime dependency is included in the package. Automated smoke runs must report startup/renderer errors and exit without a modal dialog, with a bounded deadline that allows cold portable extraction. On a verification timeout, inspect startup logs, missing packaged modules and renderer/IPC failures before retrying; extending the timeout alone does not repair a startup failure. Rebuild changed application sources before verifying the EXE.';
@@ -1849,7 +1850,7 @@ const SITE_TOOLS = [
   { name: 'site_write', description: 'Create or replace project UTF-8 source/configuration, including extensionless files and explicit environment templates (.env.example, .env.sample, .env.development.template). Use placeholder values in templates and the canonical path from a prior read/listing. Binary and real credential files are not exposed.', required: ['project', 'file', 'content'], properties: { project: { type: 'string' }, file: { type: 'string' }, content: { type: 'string', description: 'Complete UTF-8 text file content.' } } },
   { name: 'site_grep', description: 'Search a project text file and return every matching line in full, with line numbers. No file-size, match-count or line-length cutoff.', required: ['project','file','query'], properties: { project:{type:'string'}, file:{type:'string'}, query:{type:'string'} } },
   { name: 'site_excerpt', description: 'Read a line-numbered excerpt from a text source file, useful for large files.', required: ['project','file','start'], properties: { project:{type:'string'}, file:{type:'string'}, start:{type:'integer',description:'1-based line number'}, count:{type:'integer',description:'Number of complete lines; no maximum.'} } },
-  { name: 'site_patch', description: 'Replace exactly ONE matching snippet from a current file read. Uses project-relative file, e.g. src/main.js. Handles LF/CRLF differences. If search is stale or ambiguous, returns needs_context with current text and does not edit; inspect that text and retry a corrected unique search. Never repeat an unchanged mismatched patch.', required: ['project','file','search','replacement'], properties: { project:{type:'string'}, file:{type:'string',description:'Path inside project, e.g. src/main.js. Do not prefix projects/ or repeat the project slug.'}, search:{type:'string'}, replacement:{type:'string'} } },
+  { name: 'site_patch', description: 'Replace exactly ONE matching snippet from a current file read. Uses project-relative file, e.g. src/main.js. Handles LF/CRLF differences. Stale/ambiguous searches return needs_context with exact match locations and two surrounding lines, or an approximate nearest range. No edit is made. Inspect matches/context, use nextTool if truncated, and retry a corrected unique search.', required: ['project','file','search','replacement'], properties: { project:{type:'string'}, file:{type:'string',description:'Path inside project, e.g. src/main.js. Do not prefix projects/ or repeat the project slug.'}, search:{type:'string'}, replacement:{type:'string'} } },
   { name: 'site_preview', description: 'Start or reuse a localhost-only static web server for a website project. Returns a real local preview URL. Its strict Content Security Policy blocks inline scripts, inline event handlers (onclick, onsubmit, etc.), inline styles and style attributes. Put JavaScript/CSS in separate files, load them with src/href, and bind events with addEventListener. Check browser errors with site_check.', required: ['project'], properties: { project: { type: 'string' } } },
   { name: 'site_status', description: 'Show the current preview and public link status for a website project.', required: ['project'], properties: { project: { type: 'string' } } },
   { name: 'site_stop', description: 'Stop the local website preview and any public share tunnel for a project.', required: ['project'], properties: { project: { type: 'string' } } },
@@ -2906,15 +2907,11 @@ async function siteExcerpt(project,file,start=1,count=60){
 }
 const appliedProjectPatches=new Map();
 function patchContext(content,search){
-  const lines=content.split(/\r?\n/);
-  const tokens=[...new Set((search.toLowerCase().match(/[a-z0-9_]{3,}/g)||[]))].slice(0,30);
-  let best=0,score=-1;
-  for(let i=0;i<lines.length;i++){
-    const text=lines[i].toLowerCase(),next=tokens.reduce((sum,token)=>sum+Number(text.includes(token)),0);
-    if(next>score){score=next;best=i;}
-  }
-  const from=Math.max(0,best-8),to=Math.min(lines.length,best+25);
-  return {from:from+1,to,totalLines:lines.length,lines:lines.slice(from,to).map((text,i)=>`${from+i+1}: ${text.slice(0,500)}`).join('\n').slice(0,6000)};
+  return patchSearchDiagnostics(content,search).context;
+}
+function patchMismatch(project,file,content,search,found){
+  const details=patchSearchDiagnostics(content,search,found),start=details.context.from;
+  return {...details,nextTool:{name:'site_excerpt',arguments:{project,file,start,count:Math.max(1,Math.min(60,details.context.requestedTo-start+1))}}};
 }
 async function sitePatch(project,file,search,replacement){
   if(typeof search!=='string'||!search||Buffer.byteLength(search)>16000||typeof replacement!=='string'||Buffer.byteLength(replacement)>32000)throw Error('Patch snippets must contain text (search max 16 KB, replacement max 32 KB).');
@@ -2924,25 +2921,19 @@ async function sitePatch(project,file,search,replacement){
   const content=decodeProjectText(bytes);
   const requestKey=sha(JSON.stringify([full,search,replacement])),currentHash=sha(bytes);
   if(appliedProjectPatches.get(requestKey)===currentHash)return {project,file:rel,patched:false,noOp:true,success:true,status:'already_applied',message:'This exact patch was already applied and the file has not changed.',savedTo:`projects/${project}/${rel}`};
-  let first=content.indexOf(search),matched=search,lineEndingsAdjusted=false;
-  if(first<0&&/[\r\n]/.test(search)){
-    const pattern=search.split(/\r?\n/).map(part=>part.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('\\r?\\n');
-    const expression=new RegExp(pattern,'g'),one=expression.exec(content);
-    if(one)expression.lastIndex=one.index+1;
-    const two=one?expression.exec(content):null;
-    if(one&&!two){first=one.index;matched=one[0];lineEndingsAdjusted=true;}
+  const found=findPatchMatches(content,search);
+  if(found.count!==1){
+    const message=found.count===0?'The search text is stale or absent in the current file.':'The search text matches more than one location.';
+    return {project,file:rel,success:false,recoverable:true,status:'needs_context',patched:false,written:false,message,guidance:'No file was changed. Inspect matches and their two-line surrounding context, or the approximate nearest range. Line numbers are labels, not file content. If a snippet is truncated, use site_excerpt at that match range; nextTool reads the first suggested range. Retry a new exact, unique search from current source. Do not repeat the unchanged patch or replace the whole file to bypass this check.',...patchMismatch(project,rel,content,search,found),fileSha256:currentHash};
   }
-  if(first<0||content.indexOf(matched,first+1)>=0){
-    const message=first<0?'The search text is stale or absent in the current file.':'The search text matches more than one location.';
-    return {project,file:rel,success:false,recoverable:true,status:'needs_context',patched:false,message,guidance:'No file was changed. Inspect the current excerpt below (line numbers are labels, not file content), or use site_read/site_excerpt. Retry with a new exact, unique search from the current file. Do not repeat the unchanged patch or replace the whole file to bypass this check.',context:patchContext(content,search),fileSha256:currentHash};
-  }
+  const first=found.matches[0].offset,matched=content.slice(first,first+found.matches[0].length),lineEndingsAdjusted=found.mode==='line_endings';
   const nextReplacement=content.includes('\r\n')&&!/(?<!\r)\n/.test(content)?replacement.replace(/\r?\n/g,'\r\n'):replacement;
   const updated=content.slice(0,first)+nextReplacement+content.slice(first+matched.length);
   if(updated===content)return {project,file:rel,patched:false,noOp:true,success:true,status:'unchanged',message:'The requested replacement does not change the file.',savedTo:`projects/${project}/${rel}`};
   const diagnostics=await validateProjectText(full,updated);
   if(diagnostics)return {project,file:rel,...invalidProjectEdit(diagnostics),context:patchContext(content,search),fileSha256:currentHash};
   const latest=await readFile(full);
-  if(sha(latest)!==currentHash)return {project,file:rel,success:false,recoverable:true,status:'needs_context',patched:false,message:'The file changed while the proposed patch was being checked.',guidance:'No patch was applied. Inspect the current file and retry a new exact search.',context:patchContext(decodeProjectText(latest),search),fileSha256:sha(latest)};
+  if(sha(latest)!==currentHash)return {project,file:rel,success:false,recoverable:true,status:'needs_context',patched:false,written:false,message:'The file changed while the proposed patch was being checked.',guidance:'No patch was applied. Inspect these current match locations or the approximate range and retry a new exact search.',...patchMismatch(project,rel,decodeProjectText(latest),search),reason:'file_changed',fileSha256:sha(latest)};
   await writeProjectTextAtomically(full,updated);
   appliedProjectPatches.set(requestKey,sha(updated));
   if(appliedProjectPatches.size>500)appliedProjectPatches.delete(appliedProjectPatches.keys().next().value);
@@ -5988,6 +5979,7 @@ async function generate(req, res, session, regenerate) {
               tool={name,value,sources:[]};
               recordWorkflowTool(assistant.workflow,name,args,value);
               const action={tool:name,kind:value.recoverable||value.noOp?'read':BUILD_MUTATIONS.has(name)?'write':BUILD_COMMANDS.has(name)?'command':name==='site_check'?'check':'read',success:name==='site_check'?value.passed===true:value.success!==false,project:value.project || args.project || null, file:value.file || args.file || null, url:value.url || null, localUrl:value.localUrl || null, savedTo:value.savedTo || null,...(value.written!==undefined?{written:value.written}:{}),...(name==='site_patch'||value.recoverable||value.noOp?{status:value.status||(value.patched?'applied':'unchanged'),recoverable:value.recoverable===true,detail:value.message||null,diagnostics:value.diagnostics||null,guidance:value.guidance||null,patched:value.patched===true,noOp:value.noOp===true}:{}),...(value.launchManaged?{status:value.status,launchManaged:true,launched:value.launched===true,running:value.running===true,completed:value.completed===true,functionalityVerified:false,previewReady:value.previewReady===true}:{}),...(value.exitCode!==undefined?{exitCode:value.exitCode}:{}),...(value.script||args.script?{script:value.script||args.script}:{}),...(value.artifacts?.length?{artifacts:value.artifacts,savedTo:value.artifacts[0].savedTo}:{})};
+              if(name==='site_patch')for(const key of ['reason','matchCount','matchingMode','matches','matchesTruncated','nearest','nextTool','fileSha256'])if(value[key]!==undefined)action[key]=value[key];
               if(name==='site_check')Object.assign(action,{status:value.status||(!value.passed?'failed':'passed'),checks:value.checks||[],failures:value.failures||[],skipped:value.skipped||[],requiredUnavailable:value.requiredUnavailable||[],functionalityVerified:false,...(!value.passed?{error:[...(value.failures||[]),...(value.requiredUnavailable||[])].join('\n')||value.message||'Required project validation did not complete.'}:{})});
               if(value.testReport)action.testReport=value.testReport;if(value.buildJobId)action.buildJobId=value.buildJobId;Object.assign(action,pythonBuildActionFields(value));
               if(value.argumentCorrection)action.argumentCorrection=value.argumentCorrection;
@@ -6152,6 +6144,7 @@ TEAM_SOURCE_FILES.push('tools/research-evidence.mjs','tools/research-request-gat
 TEAM_SOURCE_FILES.push('tools/local-work-progress.mjs','tools/local-path-navigation.mjs');
 TEAM_SOURCE_FILES.push('tools/python-run-worker.py');
 TEAM_SOURCE_FILES.push('tools/json-snapshot-store.mjs','tools/parallel-tool-reads.mjs');
+TEAM_SOURCE_FILES.push('tools/patch-diagnostics.mjs');
 TEAM_SOURCE_FILES.push('tools/local-file-drop.mjs');
 TEAM_SOURCE_FILES.push('tools/native-picker.mjs');
 TEAM_SOURCE_FILES.push('tools/local-file-inspector.mjs','tools/local-archive-inventory.py');
@@ -6408,6 +6401,7 @@ async function checkProjectFiles(task){
  await runCheckpoint(teamControllers.get(task.id)?.signal);
  if(task.projectAuditVersion!==2)return await checkProjectFilesRaw(task);
  const before=await refreshProjectIdentity(task),result=await checkProjectFilesRaw(task),after=await taskSourceSnapshot(task);
+ Object.assign(result,{sourceRevision:before.revision,afterRevision:after.revision,sourceStable:before.projectId===after.projectId&&before.revision===after.revision});
  retainProjectReceipt(task,before,after,'final_source_check',result);
  return result;
 }
@@ -6732,6 +6726,7 @@ function teamBrowserSteps(task,args){
 }
 function teamActionRecord(task,role,name,args,result){
   const action={id:randomUUID(),...(result?.executionEvidence?{executionEvidence:result.executionEvidence}:{}),tool:name,agentRole:role,kind:BUILD_MUTATIONS.has(name)||name==='file_write'?'write':BUILD_COMMANDS.has(name)||name==='python_run'?'command':name==='site_check'?'check':'read',success:name==='site_check'?result?.passed===true:!result?.error&&result?.success!==false,project:result?.project||args.project||task.project,file:result?.projectFile||result?.file||args.file||null,url:result?.url||null,localUrl:result?.localUrl||null,savedTo:result?.savedTo||result?.artifacts?.[0]?.savedTo||null};
+  if(name==='site_patch')for(const key of ['reason','matchCount','matchingMode','matches','matchesTruncated','nearest','nextTool','fileSha256'])if(result?.[key]!==undefined)action[key]=result[key];
   if(result?.resolvedTool==='site_path_status')action.kind='inspect';
   if(result?.inspectionReuse){action.inspectionReuse=result.inspectionReuse;action.detail=result.inspectionReuse.message;}
   if(name==='site_package')Object.assign(action,{kind:'write',verified:result?.verified===true,verification:result?.verification||null,sha256:result?.sha256||null,fileCount:result?.fileCount??null});
@@ -7133,7 +7128,7 @@ async function agentRole(task, role, stageNotes) {
       if(progress.ready){planningFinalization=true;(step.planning??={status:'planning',attempts:0,recovered:false,stats:{}}).handoff={status:'requested',...progress};await teamEvent(task,'Initial planning evidence collected. Preparing the handoff to Researcher; the overall task remains unfinished.',role.id);}
     }
     if(workDecision&&!signal.aborted){
-      const handoff=(await localWorkSupport()).researchInspectionHandoff({role:role.id,decision:workDecision,observations:researchObservations,nextRole:task.readOnly&&task.workflowMode!=='full'?(task.executionRequested?'tester':'reviewer'):'coder'});
+      const handoff=(await localWorkSupport()).researchInspectionHandoff({role:role.id,decision:workDecision,observations:researchObservations,nextRole:task.readOnly?(task.executionRequested||task.workflowMode==='full'?'tester':'reviewer'):'coder'});
       if(handoff){
         const checkpoint=await saveModelCheckpoint(request,handoff.code,signal);
         step.handoff={...handoff,...checkpoint};
@@ -7214,12 +7209,12 @@ async function runTeam(task) {
       const simpleSkip=routingStage?simpleEditRoleSkipReason(task,role.id,current):null;
       if(routingStage&&!simpleSkip){
         task.adaptiveRoute=null;notes='';
-        for(const step of task.steps)if(['orchestrator','researcher'].includes(step.id)&&step.status==='skipped'){step.status='pending';step.output='';delete step.skipReason;delete step.endedAt;}
+        for(const step of task.steps)if(['orchestrator','researcher'].includes(step.id)&&step.status==='skipped'){step.status='pending';step.output='';delete step.skipReason;delete step.reason;delete step.endedAt;}
         await teamEvent(task,'Source changed before focused routing completed; Planning and Research will run against the current source.');
         roleIndex=-1;continue;
       }
       const skip=simpleSkip||roleSkipReason(task,role.id,current);
-      if(skip){const step=task.steps.find(item=>item.id===role.id);Object.assign(step,{status:'skipped',output:skip,calls:0,endedAt:new Date().toISOString(),skipReason:skip});await teamEvent(task,role.name+' skipped: '+skip,role.id);continue;}
+      if(skip){const step=task.steps.find(item=>item.id===role.id);Object.assign(step,{status:'skipped',output:skip,calls:0,endedAt:new Date().toISOString(),skipReason:skip,reason:skip});await teamEvent(task,role.name+' skipped: '+skip,role.id);continue;}
       task.activity.agentRole=role.id;
       const roleEvent=activityBegin(context,{type:'role',role:role.id,label:role.name,phase:'model'});
       if (role.id === 'tester') {

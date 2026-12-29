@@ -42,7 +42,7 @@ async function fixtureReadGate(file){
  const match=file.match(/^parallel-(.+)-(a|b)\\.txt$/);if(!match)return;
  let gate=fixtureReadGates.get(match[1]);if(!gate){gate={count:0};gate.promise=new Promise((resolve,reject)=>{gate.resolve=resolve;gate.timer=setTimeout(()=>reject(Error('Independent reads did not overlap')),5000);});fixtureReadGates.set(match[1],gate);}
  if(++gate.count===2){clearTimeout(gate.timer);gate.resolve();}await gate.promise;
- if(match[1]==='cancel'){let released=false;for(let i=0;i<250;i++){if(await stat(path.join(dataDir,'parallel-test-release')).then(()=>true,()=>false)){released=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}if(!released)throw Error('Fixture read was not released');}else if(match[2]==='a')await new Promise(resolve=>setTimeout(resolve,25));
+ if(match[1]==='cancel'){await writeFile(path.join(dataDir,'parallel-test-ready'),'Both owned reads reached their executor');let released=false;for(let i=0;i<250;i++){if(await stat(path.join(dataDir,'parallel-test-release')).then(()=>true,()=>false)){released=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}if(!released)throw Error('Fixture read was not released');}else if(match[2]==='a')await new Promise(resolve=>setTimeout(resolve,25));
 }
 `;
     const webNeedle='async function executeWebTool(call, signal) {';assert.equal(text.split(webNeedle).length,2);
@@ -224,14 +224,14 @@ test('selected original text reuse revalidates external edits and starts fresh f
   const call=()=>finish('',[{function:{name:'local_file_open',arguments:{id:selectionId,file:'notes.txt'}}}]);
   if(!messages.length)return call();
   const result=JSON.parse(messages.at(-1).content);observed.push({role,...result});
-  if(role==='Coding agent'&&!changed){await writeFile(path.join(folder,'notes.txt'),'updated original\n');changed=true;return call();}
+  if(role==='Testing agent'&&!changed){await writeFile(path.join(folder,'notes.txt'),'updated original\n');changed=true;return call();}
   finish('Inspected the selected original; no behavior tests or application edits were performed.');
  });
  folder=path.join(f.root,'original-input');await mkdir(folder);await writeFile(path.join(folder,'notes.txt'),'first original\n');
  const selection=await f.api('/api/local-files/select','POST',{paths:[folder]});assert.equal(selection.status,200,selection.text);selectionId=selection.data.items[0].id;
  async function run(){const response=await f.api('/api/teams','POST',{workflowMode:'full',type:'local-edit',localFiles:[selectionId],computer:true,readOnly:true,objective:'Read notes.txt in the selected folder and report its contents. Do not modify or execute anything.',model:MODEL,run:false,web:false});assert.equal(response.status,201,response.text);let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Original inspection reuse did not finish');assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));return task;}
- const first=await run(),planning=observed.find(item=>item.role==='Orchestrator'),research=observed.find(item=>item.role==='Researcher'),coding=observed.filter(item=>item.role==='Coding agent');
- assert.equal(planning.inspectionReuse,undefined);assert.equal(research.inspectionReuse?.fromRole,'orchestrator');assert.equal(research.content,'first original\n');assert.equal(coding.length,2);assert.equal(coding[0].inspectionReuse?.reused,true);assert.equal(coding[1].inspectionReuse,undefined);assert.equal(coding[1].content,'updated original\n');assert.notEqual(coding[1].sha256,research.sha256);
+ const first=await run(),planning=observed.find(item=>item.role==='Orchestrator'),research=observed.find(item=>item.role==='Researcher'),testing=observed.filter(item=>item.role==='Testing agent');
+ assert.equal(planning.inspectionReuse,undefined);assert.equal(research.inspectionReuse?.fromRole,'orchestrator');assert.equal(research.content,'first original\n');assert.equal(testing.length,2);assert.equal(testing[0].inspectionReuse?.reused,true);assert.equal(testing[1].inspectionReuse,undefined);assert.equal(testing[1].content,'updated original\n');assert.notEqual(testing[1].sha256,research.sha256);
  assert.ok(first.actions.some(action=>action.inspectionReuse?.reused));observed.length=0;const second=await run();assert.equal(observed.find(item=>item.role==='Orchestrator').inspectionReuse,undefined);assert.equal(second.actions[0].inspectionReuse,undefined);assert.equal(await readFile(path.join(folder,'notes.txt'),'utf8'),'updated original\n');assert.equal(f.cloudCalls.length,0);
 });
 
@@ -438,7 +438,8 @@ for(const type of ['project','local-edit'])test('full read-only '+type+' exposes
  const selection=type==='local-edit'?await f.api('/api/local-files/select','POST',{paths:[folder]}):null;if(selection)assert.equal(selection.status,200,selection.text);
  const response=await f.api('/api/teams','POST',{workflowMode:'full',type,projectType:'python',...(type==='project'?{project}:{localFiles:[selection.data.items[0].id]}),readOnly:true,executionRequested:true,objective:'Review this Python source without edits, and run the configured verification checks. Do not install dependencies or modify source.',model:MODEL,run:true,web:false,computer:type==='local-edit'});assert.equal(response.status,201,response.text);
  let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Read-only verification contract did not finish');
- for(const role of ROLES){const sent=f.calls.find(call=>call.role===role);assert.ok(sent,role);const tools=sent.body.tools.map(tool=>tool.function),python=tools.find(tool=>tool.name==='python_project');assert.ok(python,role);assert.deepEqual(python.parameters.properties.action.enum,role==='Testing agent'?['inspect','verify']:['inspect']);for(const name of ['python_smoke','python_benchmark'])assert.equal(tools.some(tool=>tool.name===name),role==='Testing agent',role+' '+name);for(const name of ['site_patch','site_write','local_file_patch','local_file_write','python_dependencies','python_build'])assert.equal(tools.some(tool=>tool.name===name),false,role+' has no source/environment writes');assert.deepEqual(tools.find(tool=>tool.name==='git_repository').parameters.properties.action.enum,['status','diff','log']);}
+ for(const role of ROLES.filter(role=>!['Coding agent','Improvement agent'].includes(role))){const sent=f.calls.find(call=>call.role===role);assert.ok(sent,role);const tools=sent.body.tools.map(tool=>tool.function),python=tools.find(tool=>tool.name==='python_project');assert.ok(python,role);assert.deepEqual(python.parameters.properties.action.enum,role==='Testing agent'?['inspect','verify']:['inspect']);for(const name of ['python_smoke','python_benchmark'])assert.equal(tools.some(tool=>tool.name===name),role==='Testing agent',role+' '+name);for(const name of ['site_patch','site_write','local_file_patch','local_file_write','python_dependencies','python_build'])assert.equal(tools.some(tool=>tool.name===name),false,role+' has no source/environment writes');assert.deepEqual(tools.find(tool=>tool.name==='git_repository').parameters.properties.action.enum,['status','diff','log']);}
+ for(const id of ['coder','improver']){const step=task.steps.find(step=>step.id===id);assert.equal(step.status,'skipped');assert.equal(step.calls,0);assert.match(step.reason,/Read-only/);assert.equal(f.calls.some(call=>call.role==={coder:'Coding agent',improver:'Improvement agent'}[id]),false);}
  assert.equal(task.actions.length,0);assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 1\n');
 });
 
@@ -478,7 +479,8 @@ test('different read tools overlap while preserving web source citations',async 
 test('analysis-only teams can overlap enabled web tools without inventing a project workspace',async t=>{
  const f=await fixture(t,({role,body,finish})=>{if(!body.messages.some(message=>message.role==='tool'))return finish('',['a','b'].map(suffix=>({id:suffix,function:{name:'read_web_page',arguments:{url:'https://parallel.example/'+role.toLowerCase().replaceAll(' ','-')+'/'+suffix}}})));finish(role+': analyzed the returned fixture pages.');},{parallelGate:true});
  const result=await f.chat({content:'Use six agents for analysis only. Compare the documented approaches without creating or changing any files.',systemInstructions:'Use six agents for analysis.',web:true});
- const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.type,'analysis');assert.equal(task.status,'completed',JSON.stringify(task.events));assert.equal(task.activity.events.filter(event=>event.parallel&&event.status==='completed').length,12);assert.equal(task.sources.length,12);
+ const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.type,'analysis');assert.equal(task.status,'completed',JSON.stringify(task.events));assert.equal(task.activity.events.filter(event=>event.parallel&&event.status==='completed').length,8);assert.equal(task.sources.length,8);
+ for(const id of ['coder','improver']){const step=task.steps.find(step=>step.id===id);assert.equal(step.status,'skipped');assert.equal(step.calls,0);assert.match(step.reason,/Read-only/);}
 });
 
 test('a parallel read failure retains the successful sibling and its real failure receipt',async t=>{
@@ -491,8 +493,9 @@ test('Stop drains concurrent read receipts and never executes the later write',a
  const f=await fixture(t,({finish})=>finish('',[...['a','b'].map(suffix=>({id:suffix,function:{name:'site_read',arguments:{project:'parallel-stop',file:'parallel-cancel-'+suffix+'.txt'}}})),{id:'never-write',function:{name:'site_write',arguments:{project:'parallel-stop',file:'never.txt',content:'must not run'}}}]),{parallelGate:true,captureActivity:true});
  const project=path.join(f.root,'projects/parallel-stop');await mkdir(project,{recursive:true});for(const suffix of ['a','b'])await writeFile(path.join(project,'parallel-cancel-'+suffix+'.txt'),'Actual '+suffix);
  const id=await f.create(),pending=f.message(id);await until(()=>f.wireEvents.some(part=>part.type==='activity'&&part.activity.events.filter(event=>event.parallel&&event.status==='started').length===2),'Parallel reads never started');
+ await until(()=>readFile(path.join(f.root,'data/parallel-test-ready'),'utf8').then(()=>true,()=>false),'Both reads must reach the executor before testing cancellation drainage');
  assert.equal((await f.api('/api/sessions/'+id+'/stop','POST',{})).data.stopped,true);await writeFile(path.join(f.root,'data/parallel-test-release'),'release owned fixture reads');const result=await pending;
- assert.equal(result.saved.responseState,'stopped');assert.equal(result.saved.actions.length,2);assert.ok(result.saved.actions.every(action=>action.tool==='site_read'&&action.success));assert.equal(f.calls.length,1);await assert.rejects(readFile(path.join(project,'never.txt')),{code:'ENOENT'});
+ assert.equal(result.saved.responseState,'stopped');assert.equal(result.saved.actions.length,2);assert.ok(result.saved.actions.every(action=>action.tool==='site_read'&&action.success),JSON.stringify(result.saved.actions));assert.equal(f.calls.length,1);await assert.rejects(readFile(path.join(project,'never.txt')),{code:'ENOENT'});
 });
 
 test('enabled execution, web, desktop and hosting capabilities are scoped from each role first request',async t=>{

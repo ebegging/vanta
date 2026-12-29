@@ -44,6 +44,18 @@ test('successful state mutation advances epoch and allows retrying previously fa
   assert.equal(guard.check('site_task',{project:'demo',script:'test'}),null);
 });
 
+test('blocked patch retry retains bounded locations and a read-only excerpt hint',()=>{
+  const guard=createFailedCallGuard(),args={project:'demo',file:'main.js',search:'old',replacement:'new'},nextTool={name:'site_excerpt',arguments:{project:'demo',file:'main.js',start:8,count:5}};
+  guard.observe('site_patch',args,{success:false,recoverable:true,status:'needs_context',message:'The search text matches more than one location.',diagnostics:'2 exact matches at 10:1–10:3, 20:1–20:3.',fileSha256:'a'.repeat(64),nextTool});
+  nextTool.arguments.start=99;
+  const blocked=guard.check('site_patch',args);
+  assert.equal(blocked.executed,false);assert.match(blocked.diagnostics,/10:1/);assert.equal(blocked.nextTool.arguments.start,8);assert.equal(blocked.originalFailure.fileSha256,'a'.repeat(64));
+  blocked.nextTool.arguments.start=75;assert.equal(guard.check('site_patch',args).nextTool.arguments.start,8);
+  assert.equal(guard.check('site_patch',{...args,search:'current unique text'}),null);
+  const other=createFailedCallGuard();other.observe('site_patch',args,{success:false,recoverable:true,diagnostics:'x'.repeat(10000),nextTool:{name:'site_write',arguments:{content:'never replay'}}});
+  const limited=other.check('site_patch',args);assert.equal(limited.diagnostics.length,1600);assert.equal(limited.nextTool,undefined);
+});
+
 test('does not block read-only tools or transient rate-limited/timeout failures',()=>{
   const guard=createFailedCallGuard();
   guard.observe('site_read',{project:'demo',file:'missing.js'},{success:false,error:'ENOENT'});

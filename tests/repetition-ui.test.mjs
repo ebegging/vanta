@@ -26,6 +26,7 @@ test('repetition recovery replaces looping draft, preserves actions/timer, and d
     const message={id:`answer-${++sequence}`,role:'assistant',model:session.model,content,thinking:'',actions,recovery:recovery(status),responseState:status==='recovered'?'completed':status==='stopped'?'stopped':'interrupted',responseDurationMs:1200,...(error?{error}:{}),createdAt:new Date().toISOString()};
     session.messages.push(message);send({type:'done',message,complete:status==='recovered',stopped:status==='stopped'});stream.end();stream=null;
   };
+  const publicFiles=new Set(await readdir(path.join(sourceRoot,'public')));
   const server=http.createServer(async(req,res)=>{
     try{
       const json=data=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(data));};
@@ -40,10 +41,10 @@ test('repetition recovery replaces looping draft, preserves actions/timer, and d
         session.messages.push({id:`user-${sequence}`,role:'user',content:JSON.parse(body).content});
         res.writeHead(200,{'Content-Type':'application/x-ndjson'});res.flushHeaders();stream=res;return;
       }
-      if(req.url===`/api/sessions/${sessionId}/stop`){finish('stopped','Response stopped.');return json({ok:true});}
+      if(req.url===`/api/sessions/${sessionId}/cancel`){finish('stopped','Response stopped.');return json({ok:true});}
       if(req.url?.startsWith('/api/'))return json({ok:true});
-      const files={'/':'index.html','/app.js':'app.js','/teams.js':'teams.js','/styles.css':'styles.css','/favicon.svg':'favicon.svg'};
-      const file=files[req.url];if(!file){res.writeHead(404);return res.end();}
+      const pathname=new URL(req.url,'http://fixture.local').pathname;
+      const file=pathname==='/'?'index.html':pathname.slice(1);if(!publicFiles.has(file)){res.writeHead(404);return res.end();}
       res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':'text/html');res.end(await readFile(path.join(sourceRoot,'public',file)));
     }catch(error){res.writeHead(500);res.end(error.message);}
   });
@@ -51,6 +52,7 @@ test('repetition recovery replaces looping draft, preserves actions/timer, and d
   t.after(()=>new Promise(resolve=>{stream?.end();server.closeAllConnections();server.close(resolve);}));
   const browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());
   const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];
+  page.setDefaultTimeout(5000);
   page.on('pageerror',error=>errors.push(error.message));
   await page.addInitScript(id=>localStorage.setItem('vanta.lastSession.v1',id),sessionId);
   await page.goto(`http://127.0.0.1:${server.address().port}`);
