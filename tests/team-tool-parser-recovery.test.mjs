@@ -90,7 +90,7 @@ async function fixtureReadGate(file){
     assert.equal((await lstat(absolute)).isSymbolicLink(),false);
     await rm(absolute,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   });
-  // These legacy regressions exercise the explicit full-role compatibility mode.
+  // Full workflow mode preserves six stages; each stage retains its own tool contract.
   async function api(route,method='GET',body){if(method==='POST'&&body&&(route==='/api/teams'||route.endsWith('/messages')))body={workflowMode:'full',...body};const r=await fetch(base+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});let text='';if(captureActivity&&route.endsWith('/messages')){let pending='';const decoder=new TextDecoder();for await(const chunk of r.body){const part=decoder.decode(chunk,{stream:true});text+=part;pending+=part;const lines=pending.split('\n');pending=lines.pop();for(const line of lines)if(line.trim())wireEvents.push(JSON.parse(line));}}else text=await r.text();let data;try{data=JSON.parse(text);}catch{data=text;}return {status:r.status,text,data};}
   await until(async()=>{if(child.exitCode!==null)throw Error(logs);try{return (await api('/api/teams')).status===200;}catch{return false;}},'Fixture failed to start: '+logs);
   async function create(){const r=await api('/api/sessions','POST',{model:MODEL});assert.equal(r.status,201,r.text);return r.data.session.id;}
@@ -284,8 +284,10 @@ test('Python team schemas bind native tools to the assigned project and avoid un
   const call=f.calls.find(c=>c.role===role);assert.ok(call,role);
   const tools=call.body.tools.map(t=>t.function),names=tools.map(t=>t.name);
   assert.equal(names.includes('site_package_verify'),false);assert.equal(names.includes('site_package'),false);
-  for(const name of ['python_project','python_smoke'])assert.deepEqual(tools.find(t=>t.name===name).parameters.properties.project.enum,['native-contract']);
-  assert.ok(call.body.messages.some(m=>m.role==='system'&&m.content.includes('PYTHON ACCEPTANCE:')));
+  assert.deepEqual(tools.find(t=>t.name==='python_project').parameters.properties.project.enum,['native-contract']);
+  assert.deepEqual(tools.find(t=>t.name==='python_project').parameters.properties.action.enum,['inspect']);
+  assert.equal(names.includes('python_smoke'),false,'Run-off roles do not advertise executable verification');
+  assert.ok(call.body.messages.some(m=>m.role==='system'&&m.content.includes('PYTHON INSPECTION:')),'Run-off roles receive Python inspection guidance rather than instructions to execute unavailable tools');
  }
  assert.notEqual(task.status,'completed','No execution receipts means native acceptance cannot be complete');
  assert.equal(task.projectEvidence.functionalityVerified,false);
@@ -318,11 +320,11 @@ test('path status inspects binary existence without text access, execution, crea
  assert.equal(task.projectEvidence.categories.find(c=>c.category==='application_behavior').status,'unverified');
 });
 
-for(const repair of [true,false])test('a repeated failed research test hands off without replay and '+(repair?'verifies the actual repair':'retains the unresolved failure'),async t=>{
+for(const repair of [true,false])test('a repeated failed Testing check hands off without replay and '+(repair?'verifies the actual repair':'retains the unresolved failure'),async t=>{
   let handoffSeen=false;
   const call=(name,args)=>({function:{name,arguments:args}});
   const f=await fixture(t,({role,roleAttempt,body,project,finish})=>{
-    if(role==='Researcher'){
+    if(role==='Testing agent'){
       if(roleAttempt===1)return finish('',[
         call('site_write',{project,file:'main.py',content:'value = 2\n'}),
         call('site_write',{project,file:'test_repair.py',content:'import unittest\nfrom main import value\nclass TestValue(unittest.TestCase):\n    def test_required_value(self):\n        self.assertEqual(value, 3)\n'}),
@@ -330,7 +332,7 @@ for(const repair of [true,false])test('a repeated failed research test hands off
       ]);
       return finish('',[call('site_task',{project,script:'test'}),...(roleAttempt>=3?[call('site_write',{project,file:'must-not-run.txt',content:'stale proposal'})]:[])]);
     }
-    if(role==='Coding agent'){
+    if(role==='Improvement agent'){
       if(roleAttempt===1){
         handoffSeen=body.messages.some(m=>m.role==='user'&&m.content.includes('TEAM_FAILED_CHECK_HANDOFF')&&m.content.includes('site_task'));
         return finish('',[call('site_read',{project,file:'main.py'})]);
@@ -345,16 +347,16 @@ for(const repair of [true,false])test('a repeated failed research test hands off
   await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['running','queued'].includes(task.status);},'Repair handoff did not terminate');
   assert.notEqual(task.status,'failed',task.error);
   assert.ok(task.steps.every(step=>step.status==='completed'),JSON.stringify(task.steps.map(s=>({id:s.id,status:s.status}))));
-  assert.ok(handoffSeen,'Coding must receive executor-recorded failing-check context');
-  const handoff=task.steps.find(s=>s.id==='researcher').handoff;
+  assert.ok(handoffSeen,'Improvement must receive executor-recorded failing-check context');
+  const handoff=task.steps.find(s=>s.id==='tester').handoff;
   assert.equal(handoff.code,'TEAM_FAILED_CHECK_HANDOFF');assert.equal(handoff.taskComplete,false);
   assert.deepEqual(handoff.notExecuted.map(p=>p.tool),['site_write']);
   assert.equal(await stat(path.join(f.root,'projects/repair-handoff/must-not-run.txt')).then(()=>true,()=>false),false);
   assert.equal(await readFile(path.join(f.root,'projects/repair-handoff/main.py'),'utf8'),repair?'value = 3\n':'value = 2\n');
-  assert.ok(task.actions.some(a=>a.tool==='site_task'&&a.agentRole==='researcher'&&a.success===false),'Original failed execution must remain');
-  const failed=task.actions.find(a=>a.tool==='site_task'&&a.agentRole==='researcher'&&a.executionEvidence);
+  assert.ok(task.actions.some(a=>a.tool==='site_task'&&a.agentRole==='tester'&&a.success===false),'Original failed execution must remain');
+  const failed=task.actions.find(a=>a.tool==='site_task'&&a.agentRole==='tester'&&a.executionEvidence);
   if(repair){
-  assert.ok(task.actions.some(a=>a.tool==='site_task'&&a.agentRole==='coder'&&a.success===true),'Repaired check must actually run: '+JSON.stringify(task.actions.filter(a=>a.tool==='site_task')));
+  assert.ok(task.actions.some(a=>a.tool==='site_task'&&a.agentRole==='improver'&&a.success===true),'Repaired check must actually run: '+JSON.stringify(task.actions.filter(a=>a.tool==='site_task')));
   assert.equal(task.pendingToolActions.length,0,JSON.stringify(task.pendingToolActions));
   assert.equal(failed.recovery.status,'recovered');
   }else{
@@ -364,7 +366,7 @@ for(const repair of [true,false])test('a repeated failed research test hands off
     assert.ok(task.pendingToolActions.some(a=>a.code==='REPEATED_FAILED_CALL'));
   }
   assert.ok(task.actions.filter(a=>a.code==='REPEATED_FAILED_CALL').every(a=>a.originalActionId===failed.id));
-  assert.equal(f.calls.filter(c=>c.role==='Researcher').length,3);assert.equal(f.cloudCalls.length,0);
+  assert.equal(f.calls.filter(c=>c.role==='Testing agent').length,3);assert.equal(f.cloudCalls.length,0);
 });
 
 test('a malformed Orchestrator tool turn recovers before all six real roles and the actual file edit',async t=>{
@@ -390,40 +392,76 @@ test('a malformed Orchestrator tool turn recovers before all six real roles and 
   assert.equal(task.actions.filter(a=>a.tool==='site_write'&&a.success).length,1);assert.equal(f.cloudCalls.length,0);
 });
 
-test('all six project roles can perform actual scoped edits with identical task tools',async t=>{
+test('full six-role workflows retain inspection tools and reserve actual source edits for implementation stages',async t=>{
  const f=await fixture(t,({role,body,project,finish})=>{
   const file=role.toLowerCase().replaceAll(' ','-')+'.txt',results=body.messages.filter(message=>message.role==='tool');
+  if(['Orchestrator','Researcher','Review agent'].includes(role)){if(!results.length)return finish('',[{function:{name:'site_files',arguments:{project}}}]);return finish(role+': inspected actual project inventory.');}
   if(!results.length)return finish('',[{function:{name:'site_write',arguments:{project,file,content:'Verified '+role+' source contribution.'}}}]);
   if(results.length===1)return finish('',[{function:{name:'site_read',arguments:{project,file}}}]);
   finish(role+': saved and read back the actual contribution.');
  });
  const result=await f.chat({content:'Build a complete website project named shared-tools with testing and review using six agents.',systemInstructions:''});
  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.status,'completed',JSON.stringify(task.validation));
- const first=f.calls[0].body.tools;assert.ok(first.some(tool=>tool.function.name==='site_write'));
- for(const call of f.calls){assert.deepEqual(call.body.tools,first);const names=call.body.tools.map(tool=>tool.function.name);assert.equal(new Set(names).size,names.length);assert.ok(!names.includes('site_task'));assert.ok(!names.includes('search_web'));}
- assert.deepEqual(task.actions.filter(action=>action.tool==='site_write'&&action.success).map(action=>action.agentRole),['orchestrator','researcher','coder','tester','reviewer','improver']);
- for(const role of ROLES)assert.equal(await readFile(path.join(f.root,'projects/shared-tools',role.toLowerCase().replaceAll(' ','-')+'.txt'),'utf8'),'Verified '+role+' source contribution.');
+ for(const call of f.calls){const names=call.body.tools.map(tool=>tool.function.name),inspection=['Orchestrator','Researcher','Review agent'].includes(call.role);assert.equal(names.includes('site_write'),!inspection);assert.ok(names.includes('site_files'));assert.equal(new Set(names).size,names.length);assert.ok(!names.includes('site_task'));assert.ok(!names.includes('search_web'));}
+ assert.deepEqual(task.actions.filter(action=>action.tool==='site_write'&&action.success).map(action=>action.agentRole),['coder','tester','improver']);
+ for(const role of ROLES){const file=path.join(f.root,'projects/shared-tools',role.toLowerCase().replaceAll(' ','-')+'.txt');if(['Orchestrator','Researcher','Review agent'].includes(role))assert.equal(await stat(file).then(()=>true,()=>false),false);else assert.equal(await readFile(file,'utf8'),'Verified '+role+' source contribution.');}
  assert.equal(f.cloudCalls.length,0);
+});
+
+for(const workflowMode of ['full','adaptive'])test(workflowMode+' Python roles advertise concise inspection actions and preserve execution-stage tools',async t=>{
+ const f=await fixture(t,({finish})=>finish('Tool contract inspected. No application verification was run.'));
+ const project='python-role-scope',folder=path.join(f.root,'projects',project);await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const response=await f.api('/api/teams','POST',{workflowMode,type:'project',projectType:'python',project,objective:'Inspect the Python application architecture, plan required source improvements and review implementation requirements.',model:MODEL,run:true,web:false,computer:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Python role scopes did not finish');
+ const sizes={};
+ for(const role of ROLES){const sent=f.calls.find(call=>call.role===role);assert.ok(sent,role);const tools=sent.body.tools.map(tool=>tool.function),python=tools.find(tool=>tool.name==='python_project'),inspection=['Orchestrator','Researcher','Review agent'].includes(role);assert.ok(python,role);assert.deepEqual(python.parameters.properties.action.enum,inspection?['inspect']:['inspect','build','verify']);assert.deepEqual(python.parameters.properties.project.enum,[project]);for(const name of ['evidenceId','evidenceSha256','offset','count'])assert.ok(python.parameters.properties[name],role+' retains saved evidence paging '+name);for(const name of ['python_build','python_smoke','python_benchmark','python_dependencies','site_patch','site_task','site_install'])assert.equal(tools.some(tool=>tool.name===name),!inspection,role+' capability '+name);assert.deepEqual(tools.find(tool=>tool.name==='git_repository').parameters.properties.action.enum,inspection?['status','diff','log']:['status','diff','log','init','branch','commit','tag']);sizes[role]=Buffer.byteLength(JSON.stringify(sent.body.tools));}
+ for(const role of ['Orchestrator','Researcher','Review agent'])assert.ok(sizes[role]<sizes['Coding agent'],'Inspection schemas must be smaller than the actual execution-stage tool set');
+ assert.equal(task.actions.length,0,'Advertising a verification tool never runs it');assert.equal(task.validation.functionalityVerified,false,'Completing source inspection must not certify application behavior');t.diagnostic('Actual emitted tool-schema UTF-8 bytes: '+JSON.stringify(sizes));
+});
+
+for(const denied of ['site_patch','python_project'])test('full Researcher immediately hands off an unadvertised '+denied+' instead of executing or retrying it',async t=>{
+ const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
+  if(role==='Researcher'){assert.equal(roleAttempt,1,'Researcher must leave the role after its operation handoff');if(denied==='site_patch')assert.ok(!body.tools.some(tool=>tool.function.name==='site_patch'));else assert.deepEqual(body.tools.find(tool=>tool.function.name==='python_project').function.parameters.properties.action.enum,['inspect']);return finish('',[{function:{name:denied,arguments:denied==='site_patch'?{project,file:'main.py',search:'value = 1',replacement:'value = 9'}:{project,action:'verify'}}},{function:{name:'site_write',arguments:{project,file:'must-not-run.txt',content:'stale researcher proposal'}}}]);}
+  if(role==='Coding agent'&&roleAttempt===1){assert.ok(body.messages.some(message=>message.role==='user'&&message.content.includes('TEAM_ROLE_HANDOFF')),'Coding must receive the recorded handoff');if(denied==='site_patch')return finish('',[{function:{name:'site_patch',arguments:{project,file:'main.py',search:'value = 1',replacement:'value = 2'}}}]);}
+  finish(role+': reported only recorded results.');
+ });
+ const project='research-scope',folder=path.join(f.root,'projects',project);await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const response=await f.api('/api/teams','POST',{workflowMode:'full',type:'project',projectType:'python',project,objective:'Inspect the Python architecture and improve its implementation using evidence and code review.',model:MODEL,run:denied==='python_project',web:false,computer:false});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Researcher handoff did not finish');
+ assert.notEqual(task.status,'failed',task.error);const researcher=task.actions.filter(action=>action.agentRole==='researcher');assert.equal(researcher.length,1,JSON.stringify(researcher));assert.equal(researcher[0].tool,denied);assert.equal(researcher[0].success,false);assert.equal(researcher[0].executed,false);assert.equal(researcher[0].code,'TEAM_ROLE_HANDOFF');assert.equal(task.steps.find(step=>step.id==='researcher').handoff.notExecuted[0].tool,'site_write');assert.equal(f.calls.filter(call=>call.role==='Researcher').length,1);assert.equal(await stat(path.join(folder,'must-not-run.txt')).then(()=>true,()=>false),false);assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),denied==='site_patch'?'value = 2\n':'value = 1\n');
+ if(denied==='site_patch')assert.ok(task.actions.some(action=>action.agentRole==='coder'&&action.tool==='site_patch'&&action.success));else assert.equal(task.actions.some(action=>action.tool==='python_project'&&action.success),false);
+});
+
+for(const type of ['project','local-edit'])test('full read-only '+type+' exposes requested Python verification only to Testing',async t=>{
+ const f=await fixture(t,({finish})=>finish('Source remains unchanged. No executable verification was performed.'));
+ const project='readonly-python-contract',folder=path.join(f.root,type==='project'?'projects/'+project:'selected-original');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const selection=type==='local-edit'?await f.api('/api/local-files/select','POST',{paths:[folder]}):null;if(selection)assert.equal(selection.status,200,selection.text);
+ const response=await f.api('/api/teams','POST',{workflowMode:'full',type,projectType:'python',...(type==='project'?{project}:{localFiles:[selection.data.items[0].id]}),readOnly:true,executionRequested:true,objective:'Review this Python source without edits, and run the configured verification checks. Do not install dependencies or modify source.',model:MODEL,run:true,web:false,computer:type==='local-edit'});assert.equal(response.status,201,response.text);
+ let task;await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['queued','running'].includes(task.status);},'Read-only verification contract did not finish');
+ for(const role of ROLES){const sent=f.calls.find(call=>call.role===role);assert.ok(sent,role);const tools=sent.body.tools.map(tool=>tool.function),python=tools.find(tool=>tool.name==='python_project');assert.ok(python,role);assert.deepEqual(python.parameters.properties.action.enum,role==='Testing agent'?['inspect','verify']:['inspect']);for(const name of ['python_smoke','python_benchmark'])assert.equal(tools.some(tool=>tool.name===name),role==='Testing agent',role+' '+name);for(const name of ['site_patch','site_write','local_file_patch','local_file_write','python_dependencies','python_build'])assert.equal(tools.some(tool=>tool.name===name),false,role+' has no source/environment writes');assert.deepEqual(tools.find(tool=>tool.name==='git_repository').parameters.properties.action.enum,['status','diff','log']);}
+ assert.equal(task.actions.length,0);assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),'value = 1\n');
 });
 
 for(const team of [false,true])test((team?'all six roles':'direct chat')+' overlaps actual independent reads and preserves write/read barriers and receipt order',async t=>{
  const f=await fixture(t,({role,body,finish})=>{
-  const prefix=role.toLowerCase().replaceAll(' ','-'),results=body.messages.filter(message=>message.role==='tool');
+  const prefix=role.toLowerCase().replaceAll(' ','-'),results=body.messages.filter(message=>message.role==='tool'),inspection=team&&['Orchestrator','Researcher','Review agent'].includes(role);
   if(!results.length)return finish('',[
    {id:'read-a',function:{name:'site_read',arguments:{project:'parallel-tools',file:'parallel-'+prefix+'-a.txt'}}},
    {id:'read-b',function:{name:'site_read',arguments:{project:'parallel-tools',file:'parallel-'+prefix+'-b.txt'}}},
-   {id:'write-state',function:{name:'site_write',arguments:{project:'parallel-tools',file:'state.txt',content:role+' verified change'}}},
-   {id:'read-state',function:{name:'site_read',arguments:{project:'parallel-tools',file:'state.txt'}}}
+   ...(!inspection?[
+    {id:'write-state',function:{name:'site_write',arguments:{project:'parallel-tools',file:'state.txt',content:role+' verified change'}}},
+    {id:'read-state',function:{name:'site_read',arguments:{project:'parallel-tools',file:'state.txt'}}}
+   ]:[])
   ]);
-  assert.deepEqual(results.map(result=>result.tool_call_id),['read-a','read-b','write-state','read-state']);
-  assert.match(results[0].content,/Actual A/);assert.match(results[1].content,/Actual B/);assert.ok(results[3].content.includes(role+' verified change'));
+  assert.deepEqual(results.map(result=>result.tool_call_id),inspection?['read-a','read-b']:['read-a','read-b','write-state','read-state']);
+  assert.match(results[0].content,/Actual A/);assert.match(results[1].content,/Actual B/);if(!inspection)assert.ok(results[3].content.includes(role+' verified change'));
   finish(role+': verified actual reads and saved change.');
  },{parallelGate:true});
  const project=path.join(f.root,'projects/parallel-tools');await mkdir(project,{recursive:true});await writeFile(path.join(project,'index.html'),'<title>Fixture</title><h1>Existing project</h1>');
  for(const role of team?ROLES:['Direct']){const prefix=role.toLowerCase().replaceAll(' ','-');for(const suffix of ['a','b'])await writeFile(path.join(project,'parallel-'+prefix+'-'+suffix+'.txt'),'Actual '+suffix.toUpperCase());}
  const result=await f.chat({content:'Implement the required changes in existing project parallel-tools'+(team?' using six agents.':'.'),systemInstructions:team?'Use six agents.':'Use a single agent for this request.'});
  const owner=team?(await f.api('/api/teams/'+result.saved.team.id)).data.task:result.saved;
- assert.ok(owner.actions.every(action=>action.success),JSON.stringify(owner.actions));assert.equal(owner.actions.filter(action=>action.tool==='site_write').length,team?6:1);
+ assert.ok(owner.actions.every(action=>action.success),JSON.stringify(owner.actions));assert.equal(owner.actions.filter(action=>action.tool==='site_write').length,team?3:1);
  for(const role of team?['orchestrator','researcher','coder','tester','reviewer','improver']:[null]){
   const events=owner.activity.events.filter(event=>event.parallel&&(!role||event.role===role));assert.equal(events.length,2);assert.equal(events[0].parallel.batchId,events[1].parallel.batchId);assert.equal(events[0].parallel.size,2);assert.ok(events.every(event=>event.status==='completed'));
   assert.ok(Date.parse(events[1].endedAt)<Date.parse(events[0].endedAt),'Faster second read finishes first while protocol results stay ordered');
@@ -457,16 +495,14 @@ test('Stop drains concurrent read receipts and never executes the later write',a
  assert.equal(result.saved.responseState,'stopped');assert.equal(result.saved.actions.length,2);assert.ok(result.saved.actions.every(action=>action.tool==='site_read'&&action.success));assert.equal(f.calls.length,1);await assert.rejects(readFile(path.join(project,'never.txt')),{code:'ENOENT'});
 });
 
-test('enabled execution, web, desktop and hosting capabilities are available to every role from its first request',async t=>{
+test('enabled execution, web, desktop and hosting capabilities are scoped from each role first request',async t=>{
  const f=await fixture(t,({finish})=>finish('Tool-contract inspection only; no execution or deployment was performed.'));
  await mkdir(path.join(f.root,'projects/capability-contract'),{recursive:true});await writeFile(path.join(f.root,'projects/capability-contract/index.html'),'<title>Contract fixture</title><h1>Existing local source</h1>');
  const result=await f.chat({content:'Use six agents to build a complete website project named capability-contract and deploy the website to Cloudflare Pages.',systemInstructions:'',run:true,web:true,computer:true,publish:true,vision:true});
  assert.ok(result.saved.team?.id,result.response.text);
- const firstTurns=ROLES.map(role=>f.calls.find(call=>call.role===role));assert.ok(firstTurns.every(Boolean));const tools=firstTurns[0].body.tools,names=tools.map(tool=>tool.function.name);
- for(const call of firstTurns)assert.deepEqual(call.body.tools,tools);
- for(const name of ['site_write','site_task','site_install','search_web','read_web_page','research_scrape','python_run','browser_automate','desktop_snapshot','desktop_click','vision_audit'])assert.ok(names.includes(name),name);
- assert.equal(names.includes('python_build'),false,'Website tasks retain general Python execution but do not advertise Python application packaging');
- assert.ok(names.some(name=>name.startsWith('cloudflare_')));assert.equal(new Set(names).size,names.length);assert.equal(f.cloudCalls.length,0);
+ const firstTurns=ROLES.map(role=>f.calls.find(call=>call.role===role));assert.ok(firstTurns.every(Boolean));
+ for(const call of firstTurns){const names=call.body.tools.map(tool=>tool.function.name),inspection=['Orchestrator','Researcher','Review agent'].includes(call.role);for(const name of ['search_web','read_web_page','research_scrape','desktop_snapshot'])assert.ok(names.includes(name),call.role+' missing '+name);for(const name of ['site_write','site_task','site_install','python_run','browser_automate','desktop_click','vision_audit'])assert.equal(names.includes(name),!inspection,call.role+' capability '+name);assert.equal(names.includes('python_build'),false,'Website tasks do not advertise Python application packaging');assert.ok(names.some(name=>name.startsWith('cloudflare_')));assert.equal(new Set(names).size,names.length);}
+ assert.equal(f.cloudCalls.length,0);
  const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;assert.equal(task.actions.length,0,'Tool availability is not execution');assert.notEqual(task.status,'completed','A deployment without evidence remains incomplete');
 });
 
@@ -591,7 +627,7 @@ test('a planner that keeps requesting inspections hands off after completed evid
  assert.equal(task.steps[0].planning.handoff.status,'completed');assert.equal(task.steps[0].planning.handoff.reason,'initial_inspection_complete');
  assert.equal(task.steps[0].planning.stats.inputTokens,80);assert.equal(task.steps[0].planning.stats.outputTokens,40);
  assert.equal(task.steps[0].stats.inputTokens,80);assert.equal(task.steps[0].stats.outputTokens,40);
- assert.ok(f.calls.filter(c=>c.role!=='Orchestrator').every(c=>c.body.tools?.some(t=>t.function.name==='site_write')));
+ for(const call of f.calls.filter(c=>c.role!=='Orchestrator'))assert.equal(call.body.tools?.some(tool=>tool.function.name==='site_write'),['Coding agent','Testing agent','Improvement agent'].includes(call.role),'Planning finalization preserves the later role-specific tool contracts');
  assert.ok(task.steps.every(s=>s.status==='completed'));assert.equal(f.cloudCalls.length,0);
  assert.match(await readFile(path.join(f.root,'projects/planner-handoff/index.html'),'utf8'),/Implemented after actual planning inspection/);
 });

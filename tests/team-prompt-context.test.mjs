@@ -4,14 +4,15 @@ import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {inspectionRole} from '../tools/team-efficiency-policy.mjs';
 
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source=await readFile(path.join(sourceRoot,'server.mjs'),'utf8');
 function section(start,end){const from=source.indexOf(start),to=source.indexOf(end,from);assert.ok(from>=0&&to>from,start);return source.slice(from,to);}
 function fixture(){
- const context=vm.createContext({path,adaptiveContextState:new WeakMap(),roleTools:(_task,role)=>['local_file_list','local_file_open',...(['coder','improver'].includes(role)?['local_file_write','local_file_patch']:[])].map(name=>({function:{name}})),unresolvedTeamActions:task=>task.pendingActions||[],recentMemory:task=>task.memory||''});
+ const context=vm.createContext({path,inspectionRole,adaptiveContextState:new WeakMap(),roleTools:(_task,role)=>['local_file_list','local_file_open',...(['coder','improver'].includes(role)?['local_file_write','local_file_patch']:[])].map(name=>({function:{name}})),unresolvedTeamActions:task=>task.pendingActions||[],recentMemory:task=>task.memory||''});
  for(const name of ['RESPONSE_STYLE','WEB_EVIDENCE_RULE','FILE_READ_GUIDANCE','PYTHON_PIPELINE_GUIDANCE','LOCAL_PATH_GUIDANCE','NOCA_GUIDANCE','LOCAL_INTEGRATION_GUIDANCE','CLOUDFLARE_MIGRATION_GUIDANCE'])context[name]='Fixture '+name+' instructions.';
- vm.runInContext(section('const PARALLEL_TOOL_GUIDANCE=','let parallelReadSupport;')+'\nthis.parallelGuidance=PARALLEL_TOOL_GUIDANCE;\n'+section('function localSelectionWorkspace(','function localTaskTargets(')+section('function localTeamPrompt(','function teamPrompt(')+section('function selectAdaptiveContext(','function referenceIdenticalRead(')+section('function prepareLocalPerformance(','let activeInference ='),context);
+ vm.runInContext(section('const PARALLEL_TOOL_GUIDANCE=','let parallelReadSupport;')+'\nthis.parallelGuidance=PARALLEL_TOOL_GUIDANCE;\n'+section('const PYTHON_INSPECTION_GUIDANCE=','function pythonRoleTools(')+section('function localSelectionWorkspace(','function localTaskTargets(')+section('function localTeamPrompt(','function teamPrompt(')+section('function selectAdaptiveContext(','function referenceIdenticalRead(')+section('function prepareLocalPerformance(','let activeInference ='),context);
  return context;
 }
 const selections=[{id:'fixture-root',kind:'folder',name:'original-app',path:'C:/fixture/original-app'},{id:'fixture-reference',kind:'file',name:'reference.txt',path:'C:/fixture/reference.txt'}];
@@ -24,6 +25,8 @@ test('every local work role receives selected-original instructions once with it
   const prompts=f.localTeamPrompt(task,{id,name:id,purpose:'Perform the assigned fixture work.'},'Planning: verify source before changing it.');
   assert.equal(occurrences(prompts.system,instructions),1);assert.equal(occurrences(prompts.user,instructions),0);assert.equal(occurrences(prompts.system+'\n'+prompts.user,instructions),1);
   assert.equal(occurrences(prompts.system,f.parallelGuidance),1);
+  assert.equal(prompts.system.includes('PYTHON INSPECTION:'),inspectionRole(id));
+  assert.equal(prompts.system.includes('Fixture PYTHON_PIPELINE_GUIDANCE instructions.'),!inspectionRole(id));
   for(const item of selections){const metadata=JSON.stringify({...item,...(item.kind==='folder'?{rootArguments:{id:item.id,file:''}}:{})});assert.equal(occurrences(prompts.system,metadata),1);}
   assert.ok(prompts.system.includes('Additional instructions set by the user:\n'+task.systemInstructions));assert.ok(prompts.system.includes('ROLE TOOL CONTRACT: Only these tools are available: local_file_list, local_file_open'));
   for(const rule of ['A stale/moved original needs a new selection','The legacy local_file_read tool is not available in new model requests','Text tools preserve binary/UTF-16 originals.','File syntax/hash checks do not prove application behavior.'])assert.ok(prompts.system.includes(rule));

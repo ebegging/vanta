@@ -79,11 +79,11 @@ test('fresh isolated focus timer workflow verifies actual unit, browser and ZIP 
  const f=await fixture(t),name='fresh-focus-timer',folder=await f.project(name,{},'website');await cp(path.join(sourceRoot,'tests/fixtures/focus-timer'),folder,{recursive:true});
  const roles=new Set();f.setPlan((role,results,payload)=>{
   roles.add(role);assert.equal(payload.tools.some(tool=>tool.function.name==='python_build'),false,'A website must not advertise Python build tools');
-  if(role==='Researcher'&&!results.length)return [call('python_project',{project:name,action:'inspect'}),call('site_task',{project:name,script:'node',args:['--test','timer.test.mjs']})];
-  if(role==='Coding agent'&&!results.length)return [call('site_write',{project:name,file:'README.md',content:'Isolated workflow: actual exported timer and controlled-clock browser verification.'})];
+  if(role==='Researcher'&&!results.length)return [call('site_files',{project:name})];
+  if(role==='Coding agent'&&!results.length)return [call('python_project',{project:name,action:'inspect'}),call('site_task',{project:name,script:'node',args:['--test','timer.test.mjs']}),call('site_write',{project:name,file:'README.md',content:'Isolated workflow: actual exported timer and controlled-clock browser verification.'})];
   if(role==='Testing agent'&&!results.length)return [call('site_task',{project:name,script:'test-timer'}),call('site_behavior_test',{project:name,profile:'focus_timer'})];
-  if(role==='Review agent'&&!results.length)return [call('site_package',{project:name,file:'delivery.zip'})];
-  if(role==='Review agent'&&results.length===1)return [call('site_package_verify',{project:name,file:'delivery.zip'})];
+  if(role==='Improvement agent'&&!results.length)return [call('site_package',{project:name,file:'delivery.zip'})];
+  if(role==='Improvement agent'&&results.length===1)return [call('site_package_verify',{project:name,file:'delivery.zip'})];
   return [];
  });
  const task=await f.task(name,'Verify the actual focus timer unit tests, browser behavior, and generate and verify a ZIP.',true,'full');
@@ -111,9 +111,9 @@ test('team retains missing-input diagnostics and cannot complete after help inst
   assert.equal(task.actions[1].informational,true);assert.equal(await lstat(path.join(folder,'ran.txt')).catch(()=>null),null);
 });
 
-test('all six roles receive project archive and Node tools; a failed package remains an actual blocker',async t=>{
+test('all six roles inspect archives while execution roles package; a failed package remains an actual blocker',async t=>{
  const f=await fixture(t);await f.project('archive-team',{'main.js':'console.log("fixture");\n','already.zip':'existing artifact'},'application');const roles=new Set();
- f.setPlan((role,results,payload)=>{roles.add(role);for(const name of ['site_task','site_package','site_archive_list'])assert.ok(payload.tools.some(item=>item.function.name===name),role+' missing '+name);return role==='Coding agent'&&!results.length?[call('site_package',{project:'archive-team',file:'already.zip'})]:[];});
+ f.setPlan((role,results,payload)=>{roles.add(role);assert.ok(payload.tools.some(item=>item.function.name==='site_archive_list'),role+' missing archive inspection');const inspection=['Orchestrator','Researcher','Review agent'].includes(role);for(const name of ['site_task','site_package'])assert.equal(payload.tools.some(item=>item.function.name===name),!inspection,role+' capability '+name);return role==='Coding agent'&&!results.length?[call('site_package',{project:'archive-team',file:'already.zip'})]:[];});
  const task=await f.task('archive-team','Inspect the existing project and package its source as a local ZIP.',true,'full');assert.equal(roles.size,6);assert.equal(task.status,'needs_fixes');assert.ok(task.pendingToolActions.some(action=>action.tool==='site_package'));assert.equal(await readFile(path.join(f.root,'projects/archive-team/already.zip'),'utf8'),'existing artifact');
 });
 

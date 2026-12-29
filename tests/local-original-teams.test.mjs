@@ -152,22 +152,24 @@ test('repeated successful research reads hand off and the next agent makes a ver
  assert.ok(task.activity.events.some(event=>event.label==='Research observations handed to Coding agent'&&event.status==='completed'));
 });
 
-test('repeated Python warm-up hands real import diagnostics to Coding which repairs and verifies a worker',async t=>{
+test('Researcher hands Python warm-up to Coding which observes real import diagnostics, repairs and verifies a worker',async t=>{
  let calls=0;
  const warm='import sys, os\nsys.path.insert(0, os.getcwd())\ntry:\n import worker_fixture\nexcept ModuleNotFoundError:\n print("worker unavailable")\nprint("All workers ready!")\n';
  const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected,payload})=>{
-  if(role==='Researcher'){if(messages.length)assert.equal(JSON.parse(messages.at(-1).content).success,true,messages.at(-1).content);assert.ok(++calls<=3);return {calls:[{function:{name:'python_run',arguments:{code:warm}}}]};}
+  if(role==='Researcher'){assert.equal(++calls,1,'The inspection role hands execution off without another model turn.');assert.ok(!payload.tools.some(tool=>tool.function.name==='python_run'));return {calls:[{function:{name:'python_run',arguments:{code:warm}}}]};}
   if(role==='Coding agent'){
-   const prompt=payload.messages.find(item=>item.role==='user').content;assert.match(prompt,/repeated_python_command/);assert.match(prompt,/worker_fixture/);assert.match(prompt,/"taskVerified":false/);
-   if(!messages.length)return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'worker_fixture.py',expectedSha256:null,content:'READY = True\n'}}}]};
-   if(messages.length===1){assert.equal(JSON.parse(messages[0].content).success,true,messages[0].content);return {calls:[{function:{name:'python_run',arguments:{code:'import sys, os\nsys.path.insert(0, os.getcwd())\nimport worker_fixture\nassert worker_fixture.READY is True\nprint("WORKER_CHECK_PASSED")\n'}}}]};}
+   const prompt=payload.messages.find(item=>item.role==='user').content;assert.match(prompt,/TEAM_ROLE_HANDOFF/);assert.match(prompt,/python_run/);assert.match(prompt,/"executed":false/);
+   if(!messages.length)return {calls:[{function:{name:'python_run',arguments:{code:warm}}}]};
+   if(messages.length===1){const diagnostic=JSON.parse(messages[0].content);assert.equal(diagnostic.success,true);assert.ok(diagnostic.importErrors.some(item=>item.module==='worker_fixture'),'Printed readiness must retain the observed missing import.');return {calls:[{function:{name:'local_file_write',arguments:{id:selected.id,file:'worker_fixture.py',expectedSha256:null,content:'READY = True\n'}}}]};}
+   if(messages.length===2){assert.equal(JSON.parse(messages[1].content).success,true,messages[1].content);return {calls:[{function:{name:'python_run',arguments:{code:'import sys, os\nsys.path.insert(0, os.getcwd())\nimport worker_fixture\nassert worker_fixture.READY is True\nprint("WORKER_CHECK_PASSED")\n'}}}]};}
    const check=JSON.parse(messages.at(-1).content);assert.equal(check.success,true);assert.match(check.stdout,/WORKER_CHECK_PASSED/);assert.ok(!check.importErrors.some(item=>item.module==='worker_fixture'));
   }
   return {calls:[],content:role+': retain actual execution receipts and verification scope.'};
  }});
- const task=await createOriginalTask(f,{objective:'Repair and verify the local worker in the selected folder.',run:true});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.equal(calls,3);
- const handoff=task.steps.find(step=>step.id==='researcher').handoff;assert.equal(handoff.reason,'repeated_python_command');assert.equal(handoff.taskComplete,false);assert.ok(handoff.commandEvidence.importErrors.some(item=>item.module==='worker_fixture'));
- assert.equal(await readFile(path.join(f.external,'worker_fixture.py'),'utf8'),'READY = True\n');assert.equal(task.actions.filter(action=>action.tool==='python_run'&&action.agentRole==='researcher').length,3);
+ const task=await createOriginalTask(f,{objective:'Repair and verify the local worker in the selected folder.',run:true});assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.equal(calls,1);
+ const handoff=task.steps.find(step=>step.id==='researcher').handoff;assert.equal(handoff.code,'TEAM_ROLE_HANDOFF');assert.equal(handoff.executed,false);assert.equal(handoff.toRole,'coder');
+ assert.equal(await readFile(path.join(f.external,'worker_fixture.py'),'utf8'),'READY = True\n');const attempts=task.actions.filter(action=>action.tool==='python_run'&&action.agentRole==='researcher');assert.equal(attempts.length,1);assert.equal(attempts[0].executed,false);assert.equal(attempts[0].success,false);
+ assert.ok(task.actions.some(action=>action.agentRole==='coder'&&action.tool==='python_run'&&action.importErrors?.some(item=>item.module==='worker_fixture')));
  assert.ok(task.actions.some(action=>action.agentRole==='coder'&&action.tool==='python_run'&&action.exitCode===0&&action.stdout.includes('WORKER_CHECK_PASSED')));
 });
 
@@ -321,14 +323,14 @@ async function createOriginalTask(f,overrides={}){
   const created=await f.api('/api/teams','POST',{...f.options,type:'local-edit',objective:handoffObjective,...overrides});assert.equal(created.status,201,created.text);return f.task(created.data.task.id);
 }
 
-test('every role can read and edit the selected original using the same task tool contract',async t=>{
- const f=await fixture(t,{folder:true,modelPlan:input=>freshFixtureEdit(input,input.role)||{calls:[],content:input.role+': verified its recorded source change.'}});
+test('every role can inspect originals while implementation roles retain verified edits',async t=>{
+ const inspection=new Set(['Orchestrator','Researcher','Review agent']);
+ const f=await fixture(t,{folder:true,modelPlan:input=>inspection.has(input.role)?{calls:input.messages.length?[]:[{function:{name:'local_file_open',arguments:{id:input.selected.id,file:'main.js'}}}],content:input.role+': inspected the source without editing.'}:freshFixtureEdit(input,input.role)||{calls:[],content:input.role+': verified its recorded source change.'}});
  const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.equal(task.status,'completed',JSON.stringify(task.events));
- const writes=task.actions.filter(action=>action.tool==='local_file_write'&&action.success);assert.deepEqual(writes.map(action=>action.agentRole),['orchestrator','researcher','coder','tester','reviewer','improver']);
- const first=f.seen[0].payload.tools;for(const call of f.seen)assert.deepEqual(call.payload.tools,first,'All roles begin with the same task capabilities');
- assert.ok(first.some(tool=>tool.function.name==='local_file_write'));assert.ok(!first.some(tool=>tool.function.name==='python_run'),'Run off remains effective');
- assert.equal(task.steps[0].planning.toolsEnabled,true);assert.equal(task.steps[0].planning.status,'completed');assert.equal(task.steps[0].planning.policy.mode,'brief');assert.equal(task.steps[0].calls,2);
- const actual=await readFile(f.original,'utf8');assert.equal(actual.split('reviewedImplementation_').length-1,6);assert.deepEqual(task.pendingToolActions,[]);assert.ok(!task.steps.some(step=>step.handoff));
+ const writes=task.actions.filter(action=>action.tool==='local_file_write'&&action.success);assert.deepEqual(writes.map(action=>action.agentRole),['coder','tester','improver']);
+ for(const call of f.seen){const names=call.payload.tools.map(tool=>tool.function.name);assert.ok(names.includes('local_file_open'));assert.equal(names.includes('local_file_write'),!inspection.has(call.role),call.role);assert.equal(names.includes('local_file_patch'),!inspection.has(call.role),call.role);assert.ok(!names.includes('python_run'),'Run off remains effective');}
+ assert.equal(task.steps[0].planning.toolsEnabled,true);assert.equal(task.steps[0].planning.status,'completed');assert.equal(task.steps[0].planning.policy.mode,'brief');assert.equal(task.steps[0].calls,1);
+ const actual=await readFile(f.original,'utf8');assert.equal(actual.split('reviewedImplementation_').length-1,3);assert.deepEqual(task.pendingToolActions,[]);assert.ok(!task.steps.some(step=>step.handoff));
 });
 
 test('all original-file roles retain independent concurrent read receipts without modifying originals',async t=>{
@@ -338,8 +340,8 @@ test('all original-file roles retain independent concurrent read receipts withou
  assert.equal(task.actions.length,12);assert.ok(task.actions.every(action=>action.success&&action.tool==='local_file_open'));assert.equal(task.activity.events.filter(event=>event.parallel&&event.status==='completed').length,12);assert.deepEqual(await readFile(f.original),before);
 });
 
-test('a shared editing tool still rejects stale writes from Researcher and retains the failure',async t=>{
- const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>({calls:role==='Researcher'&&!messages.length?[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}}]:[],content:role+': recorded the actual result.'})}),before=await readFile(f.original);
+test('an implementation role still rejects stale original writes and retains the failure',async t=>{
+ const f=await fixture(t,{folder:true,modelPlan:({role,messages,selected})=>({calls:role==='Coding agent'&&!messages.length?[{function:{name:'local_file_write',arguments:{id:selected.id,file:'main.js',content:rejectedReplacement,expectedSha256:null}}}]:[],content:role+': recorded the actual result.'})}),before=await readFile(f.original);
  const task=await createOriginalTask(f);assert.deepEqual(f.mockErrors,[]);assert.notEqual(task.status,'completed');const action=task.actions.find(action=>action.tool==='local_file_write');assert.equal(action.success,false);assert.notEqual(action.code,'LOCAL_ROLE_EDIT_HANDOFF');assert.deepEqual(await readFile(f.original),before);
 });
 
@@ -551,12 +553,9 @@ async function chat(f,id,content,options={}){
 function noSourceEdits(calls){for(const call of calls)assert.ok(!(call.payload.tools||[]).some(tool=>['local_file_write','local_file_patch','file_write','python_build','python_ci_generate'].includes(tool.function.name)),call.role+' must not receive source-editing tools');}
 
 test('desired application behavior grants Coding edits and continuation retains the same verified scope',async t=>{
- const f=await fixture(t,{folder:true,modelPlan:input=>{
-  if(input.role==='Researcher'&&input.payload.tools?.some(tool=>tool.function.name==='local_file_write'))return freshFixtureEdit(input,'Researcher')||{calls:[],content:'Researcher: verified the source change.'};
-  return scopePlan(input);
- }}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
+ const f=await fixture(t,{folder:true,modelPlan:scopePlan}),session=(await f.api('/api/sessions','POST',{model:'qwen3:14b'})).data.session.id;
  for(const content of ['I want this inventory bot to send updates automatically help me do that. Use six agents.','continue the work']){
-  const result=await chat(f,session,content);assert.ok(result.task);assert.equal(result.task.readOnly,false);assert.equal(result.task.requiresImplementation,true);assert.equal(result.task.status,'completed');assert.ok(result.task.actions.some(action=>action.agentRole==='coder'&&action.tool==='local_file_write'&&action.success));assert.ok(result.task.actions.some(action=>action.agentRole==='researcher'&&action.tool==='local_file_write'&&action.success));assert.ok(!result.task.steps.some(step=>step.handoff));
+  const result=await chat(f,session,content);assert.ok(result.task);assert.equal(result.task.readOnly,false);assert.equal(result.task.requiresImplementation,true);assert.equal(result.task.status,'completed');assert.ok(result.task.actions.some(action=>action.agentRole==='coder'&&action.tool==='local_file_write'&&action.success));assert.ok(!result.task.actions.some(action=>action.agentRole==='researcher'&&action.tool==='local_file_write'));assert.ok(!result.task.steps.some(step=>step.handoff));
  }
  const before=await readFile(f.original),start=f.seen.length;
  const stopped=await chat(f,session,'Do not modify the original files.');assert.equal(stopped.task.readOnly,true);noSourceEdits(f.seen.slice(start));assert.deepEqual(await readFile(f.original),before);assert.deepEqual(f.mockErrors,[]);
@@ -574,7 +573,7 @@ test('delegated six-role fixes retain editing and run tools while protecting nam
  for(const lead of ['Use all six roles to fix','Have your agents repair','Ask the agent team to update']){
   const start=f.seen.length,task=await createOriginalTask(f,{objective:lead+' the bug in main.js. Inspect the existing source, make the smallest edit, then RUN the existing tests. Do not modify main.test.js. Do not create unrelated projects.',run:true,computer:true});
   assert.equal(task.readOnly,false,lead);assert.equal(task.requiresImplementation,true,lead);assert.equal(task.status,'completed',task.result);
-  for(const call of f.seen.slice(start)){const names=(call.payload.tools||[]).map(t=>t.function.name);assert.ok(names.includes('local_file_patch'),call.role);assert.ok(names.includes('python_run'),call.role);}
+  for(const call of f.seen.slice(start)){const names=(call.payload.tools||[]).map(t=>t.function.name),inspection=['Orchestrator','Researcher','Review agent'].includes(call.role);assert.ok(names.includes('local_file_open'),call.role);assert.equal(names.includes('local_file_patch'),!inspection,call.role);assert.equal(names.includes('python_run'),!inspection,call.role);}
   assert.equal(await readFile(protectedFile,'utf8'),protectedText);assert.ok(task.actions.some(a=>a.tool==='local_file_write'&&a.success));
  }
  const before=await readFile(f.original),start=f.seen.length,review=await createOriginalTask(f,{objective:'Use all six roles to fix the bug conceptually. Do not modify any original files; provide a review only.',run:true});

@@ -27,11 +27,11 @@ test('six ordered roles expose the correct Python contracts and retain actual re
  assert.ok(task&&!['queued','running'].includes(task.status),'The six-role team must reach an actual recorded terminal state.');
  assert.deepEqual(task.steps.map(step=>step.name),roles);assert.ok(task.steps.every(step=>step.status==='completed'),JSON.stringify(task.steps));
  const firstTurns=roles.map(role=>f.roleRequests.find(item=>item.role===role));assert.ok(firstTurns.every(Boolean));
- for(const entry of firstTurns)assert.deepEqual(entry.body.tools,firstTurns[0].body.tools,'All six roles receive the same task contract.');
  for(const entry of firstTurns){
   const tools=new Map((entry.body.tools||[]).map(tool=>[tool.function.name,tool.function]));
   assert.ok(tools.has('python_environment'),entry.role);assert.ok(tools.has('git_repository'),entry.role);assert.ok(tools.has('python_project'),entry.role+' must receive automatic Python inspection.');
-  for(const name of ['python_dependencies','python_build','python_smoke','python_benchmark','python_ci_generate'])assert.ok(tools.has(name),entry.role+' is missing '+name);
+  assert.deepEqual(tools.get('python_project').parameters.properties.action.enum,['inspect']);assert.deepEqual(tools.get('python_environment').parameters.properties.action.enum,['status']);assert.deepEqual(tools.get('git_repository').parameters.properties.action.enum,['status','diff','log']);
+  for(const name of ['python_dependencies','python_build','python_smoke','python_benchmark','python_ci_generate'])assert.equal(tools.has(name),false,entry.role+' must not advertise '+name+' with Run disabled');
  }
  const expectedRoles=['orchestrator','researcher','coder','tester','reviewer','improver'],actions=task.actions.filter(action=>['python_environment','git_repository'].includes(action.tool));
  assert.deepEqual(actions.map(action=>action.agentRole),expectedRoles);assert.ok(actions.every(action=>action.kind==='read'&&action.success===true&&action.jobId));
