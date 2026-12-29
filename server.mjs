@@ -5053,6 +5053,23 @@ async function pythonTarget(args={},options={}){
  const project=args.project||(options.projects?.size===1?[...options.projects][0]:null);if(!project)throw Object.assign(Error('Choose an existing project or selected original project folder.'),{status:400});return {folder:await projectPath(project),project:siteSlug(project)};
 }
 function pythonFolderOverlap(a,b){const x=path.resolve(a).toLowerCase(),y=path.resolve(b).toLowerCase();return x===y||x.startsWith(y+path.sep)||y.startsWith(x+path.sep);}
+// Refresh only failed command targets. Source snapshots exclude .git, so its
+// presence has a separate identity: external git init must also reopen retries.
+async function refreshFailedCallState(guard,name,args,context={}){
+ if(!guard.hasFailures()||!['git_repository','site_task'].includes(name))return false;
+ try{
+  context.signal?.throwIfAborted();
+  const target=await pythonTarget(args,context);
+  const state=context.task?await taskSourceSnapshot(context.task):await projectPolicy().snapshot(target.project||target.selectionId,target.selectionId?{originalPath:target.folder,kind:'folder'}:undefined);
+  let changed=guard.observeState('source:'+state.projectId,state.revision);
+  if(name==='git_repository'){
+   let identity='absent';
+   try{const info=await lstat(path.join(target.folder,'.git'));identity=JSON.stringify([info.isDirectory()?'directory':'file',info.dev,info.ino,info.birthtimeMs]);}catch(error){if(error.code!=='ENOENT')throw error;}
+   changed=guard.observeState('git:'+target.folder,identity)||changed;
+  }
+  context.signal?.throwIfAborted();return changed;
+ }catch(error){context.signal?.throwIfAborted();return false;} // Inaccessible state is not evidence of repair.
+}
 async function executePythonPipeline(name,args,context={}){
  let argumentCorrection=null;
  const assigned=context.task?.type!=='local-edit'?context.task?.project:null;
@@ -5067,8 +5084,8 @@ async function executePythonPipelineRaw(name,args,context={}){
  const denied=await rejectPythonRoute(name,args,context);if(denied)return denied;
  const services=await pythonPipeline(),target=await pythonTarget(args,context);context.signal?.throwIfAborted();
  const owner=[...teamJobs.values()].find(({task})=>task.id!==context.task?.id&&localTaskTargets(task).some(item=>pythonFolderOverlap(target.folder,item.path)));
- if(owner)return {success:false,recoverable:true,status:'needs_context',message:'A six-role team is working on this original project. Wait for it to finish.',taskId:owner.task.id};
- const busy=[...pythonPipelineJobs.values()].find(job=>job.status==='running'&&pythonFolderOverlap(target.folder,job.folder));if(busy)return {success:false,recoverable:true,status:'needs_context',message:'A Python/Git job already owns this project.',jobId:busy.id};
+ if(owner)return {success:false,recoverable:true,status:'busy',message:'A six-role team is working on this original project. Wait for it to finish.',taskId:owner.task.id};
+ const busy=[...pythonPipelineJobs.values()].find(job=>job.status==='running'&&pythonFolderOverlap(target.folder,job.folder));if(busy)return {success:false,recoverable:true,status:'busy',message:'A Python/Git job already owns this project.',jobId:busy.id};
  const job={id:randomUUID(),tool:name,...target,status:'running',startedAt:new Date().toISOString()},controller=new AbortController();job.controller=controller;pythonPipelineJobs.set(job.id,job);const abort=()=>controller.abort();context.signal?.addEventListener('abort',abort,{once:true});if(context.signal?.aborted)controller.abort();
  let result;
  try{
@@ -5991,9 +6008,10 @@ async function generate(req, res, session, regenerate) {
           let commandAttempted=false;
           if(!parallelReads.has(call)&&await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:localIds,tools:request.tools,request,owner:assistant,context:activityContext,signal:controller.signal,publish:progress=>streamEvent(res,{type:'web_status',text:progress.message})})){workDecision=null;break;}
           const guardArgs=structuredClone(args);
+          await refreshFailedCallState(failedCallGuard,name,guardArgs,{localItems:selectedOriginals?localItems:null,projects:verifiedToolProjects,signal:controller.signal});
           const blockedRetry=!parallelReads.has(call)?failedCallGuard.check(name,guardArgs):null;
           if(blockedRetry){
-            const blockedEvent=activityBegin(activityContext,{tool:name,label:'Skipped identical retry: '+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
+            const blockedEvent=activityBegin(activityContext,{tool:name,label:(blockedRetry.scope==='tool_project'?'Stopped repeated failures: ':'Skipped identical retry: ')+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
             activityEnd(activityContext,blockedEvent,{status:'failed',error:blockedRetry.message});
             request.messages.push(modelToolMessage(name,blockedRetry,call,false));
             assistant.actions.push({tool:name,...blockedRetry});
@@ -6110,7 +6128,8 @@ async function generate(req, res, session, regenerate) {
             tool.value=await recoverOriginalTool(originalRecovery,{name,args,value:tool.value,ids:localIds,tools:request.tools,signal:controller.signal,context:activityContext,record:async action=>{assistant.actions.push(action);streamEvent(res,{type:'agent_actions',actions:assistant.actions});}});
             if(tool.value.automaticRecovery&&originalAction?.tool===name){originalAction.automaticRecovery=tool.value.automaticRecovery;streamEvent(res,{type:'agent_actions',actions:assistant.actions});}
           }
-          failedCallGuard.observe(name,guardArgs,tool?.value);
+          const guardObservation=failedCallGuard.observe(name,guardArgs,tool?.value);
+          if(guardObservation.recorded)await refreshFailedCallState(failedCallGuard,name,guardArgs,{localItems:selectedOriginals?localItems:null,projects:verifiedToolProjects,signal:controller.signal});
           const toolMessage=modelToolMessage(tool.name,tool.value,call,Boolean(tool.value?.imageBase64)&&await modelHasVision(model));
           request.messages.push(referenceIdenticalRead(request.messages,toolMessage));
           const observed=workTracker?.observe({tool:name,args,result:tool.value});
@@ -7011,7 +7030,7 @@ async function agentRole(task, role, stageNotes) {
   const limit = Infinity;
   let toolCalls = 0,planningRounds=0,planningFinalization=false;
   const planningResults=[];
-  const failedCallGuard=createFailedCallGuard();
+  const failedCallGuard=createFailedCallGuard({project:task.type==='local-edit'?null:task.project});
   const workTracker=originalRecovery?.tracker||(await localWorkSupport()).createLocalWorkProgress();
   // Each role starts a new model context and may revalidate its inputs. Keep
   // shared typed failure/capability evidence, but not another role's read-loop counters.
@@ -7063,9 +7082,10 @@ async function agentRole(task, role, stageNotes) {
       const context={owner:task,role:role.id,signal,publish:()=>{}};
       if(!parallelReads.has(call)&&await preflightOriginalTool(originalRecovery,{name,args,call,calls:turn.toolCalls,ids:task.localFiles?.map(item=>item.id),tools,request,owner:task,context,signal,publish:progress=>teamEvent(task,progress.message,role.id)})){workDecision=null;break;}
       const guardArgs=structuredClone(args);
+      if(await refreshFailedCallState(failedCallGuard,name,guardArgs,{task,signal}))repeatedFailures.clear();
       const blockedRetry=!parallelReads.has(call)?failedCallGuard.check(name,guardArgs):null;
       if(blockedRetry){
-        const blockedEvent=activityBegin(context,{tool:name,label:'Skipped identical retry: '+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
+        const blockedEvent=activityBegin(context,{tool:name,label:(blockedRetry.scope==='tool_project'?'Stopped repeated failures: ':'Skipped identical retry: ')+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
         activityEnd(context,blockedEvent,{status:'failed',error:blockedRetry.message});
         messages.push({role:'tool',tool_name:name,...(call.id?{tool_call_id:call.id}:{}),content:JSON.stringify(blockedRetry)});
         const originalAction=name==='site_task'?task.actions.findLast(action=>action.tool===name&&action.success===false&&action.executionEvidence&&action.project===(args.project||task.project)&&action.script===args.script&&JSON.stringify(action.args||[])===JSON.stringify(args.args||[])):null;
@@ -7163,7 +7183,9 @@ async function agentRole(task, role, stageNotes) {
         result=await recoverOriginalTool(originalRecovery,{name,args,value:result,ids:task.localFiles.map(item=>item.id),tools,signal,context,record:async action=>{task.actions??=[];task.actions.push({...action,agentRole:role.id});await teamEvent(task,'Read-only recovery: '+action.tool,role.id);}});
         if(result.automaticRecovery&&originalAction?.tool===name)originalAction.automaticRecovery=result.automaticRecovery;
       }
-      failedCallGuard.observe(name,guardArgs,result);
+      const guardObservation=failedCallGuard.observe(name,guardArgs,result);
+      if(guardObservation.mutated)repeatedFailures.clear();
+      if(guardObservation.recorded&&await refreshFailedCallState(failedCallGuard,name,guardArgs,{task,signal}))repeatedFailures.clear();
       if(COMPUTER_TOOL_NAMES.has(name))messages.push(referenceIdenticalRead(messages,modelToolMessage(name,result,call,Boolean(result?.imageBase64)&&await modelHasVision(task.model))));
       else messages.push(referenceIdenticalRead(messages,{ role: 'tool', tool_name: name, ...(call.id?{tool_call_id:call.id}:{}), content: JSON.stringify(result) }));
       if(roleHandoff){

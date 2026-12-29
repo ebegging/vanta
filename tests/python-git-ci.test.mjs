@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,lstat,rm,copyFile} from 'node:fs/promises';
@@ -8,7 +9,7 @@ import {createHash} from 'node:crypto';
 import {createGitAgent,GIT_TOOLS} from '../tools/git-agent.mjs';
 import {createPythonProjectTemplates,PYTHON_CI_TOOL} from '../tools/python-project-templates.mjs';
 
-const parent=process.platform==='win32'?'E:/VantaBuildTools/python-git-ci-tests':'/tmp/vanta-git-ci-tests';
+const parent=path.join(tmpdir(),'vanta-git-ci-tests');
 async function fixture(t){await mkdir(parent,{recursive:true});const folder=await mkdtemp(path.join(parent,'case-'));t.after(async()=>{assert.equal(path.dirname(path.resolve(folder)).toLowerCase(),path.resolve(parent).toLowerCase());assert.match(path.basename(folder),/^case-/);assert.equal((await lstat(folder)).isSymbolicLink(),false);await rm(folder,{recursive:true,force:true,maxRetries:8,retryDelay:50});});return folder;}
 function git(folder,...args){const result=spawnSync('git',['-C',folder,...args],{windowsHide:true,encoding:'utf8'});assert.equal(result.status,0,result.stderr||result.stdout);return result.stdout;}
 const gitAvailable=spawnSync('git',['--version'],{windowsHide:true}).status===0;

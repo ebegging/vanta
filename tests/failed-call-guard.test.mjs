@@ -75,16 +75,76 @@ test('transport errors and stale browser snapshots remain retryable',()=>{
   }
 });
 
-test('deep distinct arguments never collide and successful commands or changed evidence reopen retries',()=>{
+test('deep distinct arguments never collide and measured mutations or changed evidence reopen retries',()=>{
   const guard=createFailedCallGuard(),nested=value=>{for(let i=0;i<40;i++)value={child:value};return value;};
   guard.observe('site_task',nested('a'),{success:false,error:'Failed'});
   assert.equal(guard.check('site_task',nested('b')),null);
   assert.equal(guard.check('site_task',nested('a')).code,'REPEATED_FAILED_CALL');
-  guard.observe('site_task',{script:'repair'},{success:true,exitCode:0});assert.equal(guard.check('site_task',nested('a')),null);
+  guard.observe('site_task',{script:'repair'},{success:true,exitCode:0,executionEvidence:{projectId:'demo',sourceRevision:'before',afterRevision:'after'}});assert.equal(guard.check('site_task',nested('a')),null);
   guard.observe('site_read',{file:'a.js'},{success:true,sha256:'first'});
   guard.observe('site_task',{script:'test'},{success:false,error:'Failed'});
   guard.observe('site_read',{file:'a.js'},{success:true,sha256:'second'});
   assert.equal(guard.check('site_task',{script:'test'}),null);
+});
+
+test('deterministic non-read preflight rejections are guarded even when nothing executed',()=>{
+ for(const tool of ['git_repository','site_task','site_patch'])for(const status of ['needs_context','needs_input','needs_correction','needs_setup']){
+  const guard=createFailedCallGuard(),args={project:'demo',action:'status',script:'node'};
+  assert.equal(guard.observe(tool,args,{success:false,executed:false,recoverable:true,status,code:'PREREQUISITE_MISSING',message:'Missing prerequisite'}).recorded,true);
+  const blocked=guard.check(tool,args);assert.equal(blocked.code,'REPEATED_FAILED_CALL');assert.equal(blocked.executed,false);assert.equal(blocked.originalFailure.status,status);assert.equal(blocked.originalFailure.code,'PREREQUISITE_MISSING');
+  assert.equal(guard.observe(tool,args,blocked).recorded,false);
+ }
+});
+
+test('non-execution, transient outcomes and read-only failures never consume the command budget',()=>{
+ const ignored=[...['not_executed','rate_limited','timeout','needs_snapshot','needs_target','waiting','busy','cancelled','stopped'].map(status=>({status})),{code:'REPEATED_FAILED_CALL'},{code:'TOOL_PROJECT_RETRY_STALLED'},{status:'failed',executed:false}];
+ for(const result of ignored){
+  const guard=createFailedCallGuard();
+  for(let i=0;i<6;i++){const args={project:'demo',script:'node',args:[String(i)]};assert.equal(guard.observe('site_task',args,{success:false,error:'Unavailable',...result}).recorded,false);assert.equal(guard.check('site_task',args),null);}
+  assert.equal(guard.hasFailures(),false);
+ }
+ const guard=createFailedCallGuard();for(const tool of ['site_read','site_excerpt','site_grep','site_inspect','site_command_logs'])assert.equal(guard.observe(tool,{project:'demo'},{success:false,executed:false,status:'needs_context'}).recorded,false);
+});
+
+test('unchanged successful observations cannot erase a failed command; real repair does',()=>{
+ const guard=createFailedCallGuard(),args={project:'demo',script:'test'},evidence={projectId:'demo',sourceRevision:'v1',afterRevision:'v1'};
+ guard.observe('site_task',args,{success:false,error:'Test failed',executionEvidence:evidence});const epoch=guard.epoch();
+ for(const [tool,params,result] of [
+  ...['status','diff','log'].map(action=>['git_repository',{action},{success:true}]),
+  ['python_project',{action:'verify'},{success:true}],['python_project',{action:'inspect'},{success:true}],
+  ['python_environment',{action:'status'},{success:true}],['python_dependencies',{action:'check'},{success:true}],
+  ['site_task',{script:'node'},{success:true,exitCode:0}],['site_task',{script:'check'},{success:true,exitCode:0,executionEvidence:evidence}],
+  ['site_write',{file:'main.py'},{success:true,noOp:true}],['site_patch',{file:'main.py'},{success:true,patched:false}]
+ ]){guard.observe(tool,params,result);assert.equal(guard.epoch(),epoch,tool+' '+JSON.stringify(params));}
+ assert.equal(guard.check('site_task',args).code,'REPEATED_FAILED_CALL');
+ for(const [tool,params,result] of [['git_repository',{action:'init'},{success:true}],['site_write',{file:'main.py'},{success:true,written:true}],['site_patch',{file:'main.py'},{success:true,patched:true}]]){
+  guard.observe('site_task',args,{success:false,error:'Test failed'});assert.equal(guard.observe(tool,params,result).mutated,true);assert.equal(guard.check('site_task',args),null);
+ }
+ guard.observe('site_task',args,{success:false,error:'Test failed',executionEvidence:evidence});
+ assert.equal(guard.observeState('source:demo','v1'),false);assert.equal(guard.observeState('source:demo','v2'),true);assert.equal(guard.check('site_task',args),null);
+ guard.observeState('git:demo','absent');guard.observe('git_repository',{action:'status'},{success:false,status:'needs_context',executed:false});
+ assert.equal(guard.observeState('git:demo','directory'),true);assert.equal(guard.check('git_repository',{action:'status'}),null);
+});
+
+test('three varied command failures bound each project circuit and leave real repair available',()=>{
+ for(const tool of ['git_repository','site_task']){
+  const guard=createFailedCallGuard(),args=i=>({project:'demo',...(tool==='site_task'?{script:'node',args:['missing-'+i+'.mjs']}:{action:['status','diff','log','status','diff'][i],paths:['missing-'+i]})});
+  for(let i=0;i<3;i++){assert.equal(guard.check(tool,args(i)),null);guard.observe(tool,args(i),{success:false,status:'needs_context',executed:false,error:'Missing prerequisite'});}
+  const blocked=guard.check(tool,args(3));assert.equal(blocked.code,'TOOL_PROJECT_RETRY_STALLED');assert.equal(blocked.scope,'tool_project');assert.equal(blocked.failedCalls,3);assert.equal(blocked.blockedRetries,1);assert.equal(blocked.executed,false);
+  guard.observe(tool,args(3),blocked);assert.equal(guard.check(tool,args(4)).blockedRetries,2);
+  assert.equal(guard.check(tool,{...args(4),project:'another'}),null);
+  assert.equal(guard.check(tool,{project:'demo',...(tool==='site_task'?{script:'install'}:{action:'init'})}),null);
+  guard.observe('site_patch',{project:'demo',file:'main.py'},{success:true,patched:true});assert.equal(guard.check(tool,args(0)),null);assert.equal(guard.check(tool,args(4)),null);
+ }
+});
+
+test('assigned project circuit covers omitted project args and keeps exact check handoff',()=>{
+ const guard=createFailedCallGuard({project:'demo'});
+ for(const script of ['test','check','lint'])guard.observe('site_task',{script},{success:false,error:'Failed'});
+ const args={script:'test'},first=guard.check('site_task',args),second=guard.check('site_task',args);
+ assert.equal(first.code,'REPEATED_FAILED_CALL');assert.equal(second.blockedRetries,2);
+ assert.equal(teamFailedCheckHandoff({role:'tester',type:'project',project:'demo',tool:'site_task',args,blockedRetry:second}).toRole,'improver');
+ assert.equal(guard.check('site_task',{project:'demo',script:'node'}).scope,'tool_project');
 });
 
 test('failed project checks hand executor evidence to a later repair role without claiming success',()=>{

@@ -369,6 +369,87 @@ for(const repair of [true,false])test('a repeated failed Testing check hands off
   assert.equal(f.calls.filter(c=>c.role==='Testing agent').length,3);assert.equal(f.cloudCalls.length,0);
 });
 
+// Real executor regressions: no mocked successful Git/command outcomes.
+async function initFixtureGit(folder){
+ const child=spawn(process.env.VANTA_GIT||'git',['-C',folder,'init','-b','main'],{windowsHide:true,stdio:['ignore','pipe','pipe']});let output='';
+ child.stdout.on('data',part=>output+=part);child.stderr.on('data',part=>output+=part);
+ const code=await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});assert.equal(code,0,output);
+}
+async function retryFixtureTask(f,project){
+ const response=await f.api('/api/teams','POST',{type:'project',projectType:'python',project,objective:'Inspect and repair the project prerequisites and verify the result using actual command evidence.',model:MODEL,cloudMode:'local',run:true,web:false,vision:false,computer:false,options:{num_ctx:32768}});
+ assert.equal(response.status,201,response.text);let task;
+ await until(async()=>{task=(await f.api('/api/teams/'+response.data.task.id)).data.task;return !['running','queued'].includes(task.status);},'Retry fixture did not terminate');return task;
+}
+const latestRetryResult=body=>JSON.parse(body.messages.findLast(item=>item.role==='tool').content);
+
+for(const external of [false,true])test('Git prerequisite retries block until '+(external?'external git init resolves needs_context':'the agent initializes a non-git project'),async t=>{
+ let folder;const results=[];
+ const f=await fixture(t,async({role,roleAttempt,body,project,finish})=>{
+  if(role!=='Coding agent')return finish(role+': retain actual evidence.');
+  const call=action=>finish('',[{function:{name:'git_repository',arguments:{project,action}}}]);
+  if(roleAttempt===1)return call('status');
+  results.push(latestRetryResult(body));
+  if(roleAttempt===2)return call('status');
+  if(roleAttempt===3){if(external){await initFixtureGit(folder);return call('status');}return call('init');}
+  if(roleAttempt===4&&!external)return call('status');
+  finish('The status command now succeeded after repository initialization. This is not proof of application functionality.');
+ });
+ // A parent repository causes the actual needs_context prerequisite rejection.
+ if(external)await initFixtureGit(f.root);folder=path.join(f.root,'projects/git-retry');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const task=await retryFixtureTask(f,'git-retry');assert.notEqual(task.status,'failed',task.error);
+ assert.equal(results[0].success,false);assert.equal(results[0].status,external?'needs_context':'needs_setup');assert.match(results[0].message,external?/repository root/:/not a Git repository/);
+ assert.equal(results[1].code,'REPEATED_FAILED_CALL');assert.equal(results[1].executed,false);
+ assert.equal(results.at(-1).success,true);assert.equal(results.at(-1).action,'status');assert.equal(results.at(-1).repository.toLowerCase(),folder.toLowerCase());
+ assert.equal(task.actions.filter(action=>action.tool==='git_repository'&&action.code==='REPEATED_FAILED_CALL').length,1);
+ assert.equal(f.calls.filter(call=>call.role==='Coding agent').length,external?4:5);assert.equal(f.cloudCalls.length,0);
+});
+
+for(const external of [false,true])test('site_task preflight retries reopen after '+(external?'external source changes':'a real site_write repair'),async t=>{
+ let folder;const results=[];
+ const f=await fixture(t,async({role,roleAttempt,body,project,finish})=>{
+  if(role!=='Coding agent')return finish(role+': retain actual evidence.');
+  const call=()=>finish('',[{function:{name:'site_task',arguments:{project,script:'node',args:['helper.mjs']}}}]);
+  if(roleAttempt===1)return call();results.push(latestRetryResult(body));
+  if(roleAttempt===2)return call();
+  if(roleAttempt===3){if(external){await writeFile(path.join(folder,'helper.mjs'),'console.log("repair verified");\n');return call();}return finish('',[{function:{name:'site_write',arguments:{project,file:'helper.mjs',content:'console.log("repair verified");\n'}}}]);}
+  if(roleAttempt===4&&!external)return call();
+  finish('The command actually succeeded after its missing entry point was created.');
+ });
+ folder=path.join(f.root,'projects/command-retry');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const task=await retryFixtureTask(f,'command-retry');assert.notEqual(task.status,'failed',task.error);
+ assert.equal(results[0].success,false);assert.equal(results[0].status,'needs_context');assert.equal(results[0].executed,false);assert.equal(results[0].code,'PROJECT_COMMAND_SCHEMA');
+ assert.equal(results[1].code,'REPEATED_FAILED_CALL');assert.equal(results[1].executed,false);
+ assert.equal(results.at(-1).success,true);assert.match(results.at(-1).output,/repair verified/);
+ assert.notEqual(results[0].executionEvidence.afterRevision,results.at(-1).executionEvidence.afterRevision);
+ assert.equal(task.actions.filter(action=>action.tool==='site_task'&&action.code==='REPEATED_FAILED_CALL').length,1);assert.equal(f.cloudCalls.length,0);
+});
+
+for(const mode of ['git','preflight','node'])test('varied '+mode+' failures stop after three real failures without a mutation',async t=>{
+ const results=[];const f=await fixture(t,({role,roleAttempt,body,project,finish})=>{
+  if(role!=='Coding agent')return finish(role+': retain actual evidence.');
+  if(roleAttempt>1)results.push(latestRetryResult(body));
+  const tool=mode==='git'?'git_repository':'site_task',args=mode==='git'?{action:'diff',paths:['missing-'+roleAttempt]}:{script:'node',args:['failing.mjs','attempt-'+roleAttempt]};
+  finish('',[{function:{name:tool,arguments:{project,...args}}},...(roleAttempt===5?[{function:{name:'site_write',arguments:{project,file:'must-not-run.txt',content:'stale queued proposal'}}}]:[])]);
+ });
+ const folder=path.join(f.root,'projects/varied-retry');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ if(mode==='node')await writeFile(path.join(folder,'failing.mjs'),'console.error("actual command failure"); process.exitCode = 1;\n');
+ const task=await retryFixtureTask(f,'varied-retry');assert.equal(task.status,'failed');assert.match(task.error,/Stopped .* retries.*3 failed calls/);
+ assert.equal(results.length,4);assert.ok(results.slice(0,3).every(result=>result.success===false&&!result.code?.includes('RETRY_STALLED')));
+ if(mode==='preflight')assert.ok(results.slice(0,3).every(result=>result.executed===false&&result.code==='PROJECT_COMMAND_SCHEMA'));
+ if(mode==='node')assert.ok(results.slice(0,3).every(result=>result.exitCode===1&&result.executionEvidence.executed===true&&result.output.includes('actual command failure')),JSON.stringify(results));
+ if(mode==='git')assert.ok(results.slice(0,3).every(result=>result.status==='needs_setup'));
+ const blocked=task.actions.filter(action=>action.code==='TOOL_PROJECT_RETRY_STALLED');assert.equal(blocked.length,2);assert.deepEqual(blocked.map(action=>action.blockedRetries),[1,2]);assert.ok(blocked.every(action=>action.executed===false&&action.success===false&&action.failedCalls===3));
+ assert.equal(f.calls.filter(call=>call.role==='Coding agent').length,5);assert.equal(await stat(path.join(folder,'must-not-run.txt')).then(()=>true,()=>false),false);assert.equal(f.cloudCalls.length,0);
+});
+
+test('direct chat applies the same varied command failure circuit',async t=>{
+ const f=await fixture(t,({body,index,finish})=>finish('',[{function:{name:'site_task',arguments:{project:'chat-retry',script:'node',args:['failing.mjs','attempt-'+index]}}}]));
+ const folder=path.join(f.root,'projects/chat-retry');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const result=await f.chat({content:'Use the existing chat-retry project and inspect its Node command prerequisites.',run:true,options:{num_ctx:32768}});
+ assert.equal(result.done.complete,false);assert.match(result.saved.error,/3 failed calls/);
+ const blocked=result.saved.actions.filter(action=>action.code==='TOOL_PROJECT_RETRY_STALLED');assert.equal(blocked.length,2);assert.ok(blocked.every(action=>action.executed===false));assert.equal(f.calls.length,5);assert.equal(f.cloudCalls.length,0);
+});
+
 test('a malformed Orchestrator tool turn recovers before all six real roles and the actual file edit',async t=>{
   const f=await fixture(t,({role,roleAttempt,body,project,fail,finish})=>{
     if(role==='Orchestrator'&&roleAttempt===1)return fail({thinking:'Abandoned malformed planner draft.'});

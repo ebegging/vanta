@@ -63,6 +63,8 @@ const STATE_CHANGING_TOOLS=new Set([
   'browser_open','browser_connect','browser_automate','cloudflare_deploy','cloudflare_domain_attach'
 ]);
 const TRANSIENT_STATUSES=new Set(['rate_limited','timeout','needs_snapshot','needs_target','waiting','busy','cancelled','stopped']);
+const PREFLIGHT_FAILURE_STATUSES=new Set(['needs_context','needs_input','needs_correction','needs_setup']);
+const PROJECT_FAILURE_LIMIT=3;
 
 function canonicalValue(value,depth=0){
   if(depth>128)throw new TypeError('Arguments too deep for a reliable retry signature.');
@@ -82,6 +84,9 @@ function callSignature(tool,args){
 
 function isStateMutationSuccess(tool,args,result){
   if(!result||result.success===false||result.error||result.recoverable||result.noOp===true||result.written===false||result.patched===false)return false;
+  if(tool==='git_repository')return result.success===true&&['init','branch','commit','tag'].includes(args?.action);
+  if((tool==='python_project'&&['inspect','verify'].includes(args?.action))||(tool==='python_environment'&&args?.action==='status')||(tool==='python_dependencies'&&args?.action==='check'))return false;
+  if(tool==='site_task')return typeof result.executionEvidence?.sourceRevision==='string'&&typeof result.executionEvidence.afterRevision==='string'&&result.executionEvidence.sourceRevision!==result.executionEvidence.afterRevision;
   if(tool==='browser_automate')return Array.isArray(result.steps)&&result.steps.some(step=>step?.status==='completed');
   if(tool==='local_file_data_import'||tool==='local_file_android')return (args?.action||'inspect')!=='inspect';
   if(tool==='python_run')return result.exitCode===0;
@@ -91,7 +96,8 @@ function isStateMutationSuccess(tool,args,result){
 function isGuardableFailure(tool,result){
   if(READ_ONLY_TOOLS.has(tool)||!result||typeof result!=='object')return false;
   if(result.success!==false&&!result.error)return false;
-  if(result.status==='not_executed'||result.executed===false)return false;
+  if(result.status==='not_executed'||['REPEATED_FAILED_CALL','TOOL_PROJECT_RETRY_STALLED'].includes(result.code))return false;
+  if(result.executed===false&&!PREFLIGHT_FAILURE_STATUSES.has(result.status))return false;
   if(TRANSIENT_STATUSES.has(result.status))return false;
   if(/(?:TIMEOUT|TIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ABORT|HTTP_(?:429|5\d\d))/i.test(String(result.code||''))||/\b(?:timed?\s*out|timeout|temporarily unavailable|connection reset|rate limit)\b/i.test(String(result.error||result.message||'')))return false;
   return true;
@@ -125,34 +131,52 @@ export function teamFailedCheckHandoff({role,type,readOnly,project,tool,args,blo
 }
 
 /**
- * Prevents identical failed non-read tool calls from re-executing when nothing
- * no state change has been observed. Original failures remain intact.
+ * Prevents unchanged failed non-read calls and bounded project-command loops.
+ * Original failures remain intact; successful observations are not mutations.
  */
-export function createFailedCallGuard(){
+export function createFailedCallGuard({project=null}={}){
   let epoch=0;
   const failures=new Map();
   const observedVersions=new Map();
+  const projectFailures=new Map();
+  function advance(){epoch++;failures.clear();projectFailures.clear();}
+  function observeState(key,version){
+    if(typeof key!=='string'||typeof version!=='string')return false;
+    const previous=observedVersions.get(key);observedVersions.set(key,version);
+    while(observedVersions.size>256)observedVersions.delete(observedVersions.keys().next().value);
+    if(previous!==undefined&&previous!==version){advance();return true;}return false;
+  }
+  function projectKey(tool,args){
+    if(!['git_repository','site_task'].includes(tool))return null;
+    // Initialization/installation can repair the prerequisite. Keep their own
+    // bounded budget so a circuit never blocks the first repair attempt.
+    const repair=tool==='git_repository'&&args?.action==='init'||tool==='site_task'&&args?.script==='install';
+    return callSignature(tool,{project:args?.selectionId||project||args?.project||'current',repair});
+  }
 
   return {
     epoch:()=>epoch,
+    hasFailures:()=>failures.size>0,
+    observeState,
     reset(){
-      epoch++;
-      failures.clear();
+      advance();
     },
     check(tool,args){
       if(READ_ONLY_TOOLS.has(tool))return null;
       const key=callSignature(tool,args);
       if(!key)return null;
-      const prior=failures.get(key);
+      const group=projectFailures.get(projectKey(tool,args)),circuit=group?.attempts>=PROJECT_FAILURE_LIMIT;
+      const exact=failures.get(key),prior=exact||(circuit?group.last:null);
       if(!prior||prior.epoch!==epoch)return null;
-      prior.blockedCount++;
+      const blockedCount=circuit?++group.blockedCount:++prior.blockedCount;
       return {
         success:false,
         status:'not_executed',
         executed:false,
         recoverable:true,
-        code:'REPEATED_FAILED_CALL',
-        blockedRetries:prior.blockedCount,
+        code:circuit&&!exact?'TOOL_PROJECT_RETRY_STALLED':'REPEATED_FAILED_CALL',
+        blockedRetries:blockedCount,
+        ...(circuit?{scope:'tool_project',failedCalls:group.attempts,failureLimit:PROJECT_FAILURE_LIMIT}:{}),
         originalFailure:{
           tool:prior.tool,
           code:prior.code,
@@ -162,22 +186,26 @@ export function createFailedCallGuard(){
           ...(prior.patchRecovery?structuredClone(prior.patchRecovery):{})
         },
         ...(prior.patchRecovery?structuredClone(prior.patchRecovery):{}),
-        message:`Skipped identical retry of failed ${tool}: no state change has been observed since it failed (${prior.error}).`,
-        guidance:'Inspect the recorded error and current files/state, fix the root cause or change arguments/tool before retrying. Do not repeat identical failed calls.'
+        message:circuit?`Stopped ${tool} retries for this project after ${group.attempts} failed calls without a state change. Last failure: ${prior.error}`:`Skipped identical retry of failed ${tool}: no state change has been observed since it failed (${prior.error}).`,
+        guidance:tool==='git_repository'?'Inspect the recorded Git prerequisite. Use action="init" only if repository initialization is intended and authorized; otherwise continue independent work or report the blocker. Read-only status/diff/log calls do not repair Git state. No operation is replayed automatically.':circuit?'Inspect site_inspect and site_command_logs, then repair the actual script, arguments or source before retrying. Do not vary no-progress commands or make unrelated edits to reset the guard. No failed check became successful.':'Inspect the recorded error and current files/state, fix the root cause or change arguments/tool before retrying. Do not repeat identical failed calls.'
       };
     },
     observe(tool,args,result){
-      if(READ_ONLY_TOOLS.has(tool)&&result?.success===true){
+      let mutated=false;
+      const evidence=result?.executionEvidence;
+      if(evidence?.projectId&&typeof evidence.afterRevision==='string'){
+        mutated=observeState('source:'+evidence.projectId,evidence.afterRevision);
+        if(!mutated&&typeof evidence.sourceRevision==='string'&&evidence.sourceRevision!==evidence.afterRevision){advance();mutated=true;}
+      }else if(result?.projectIdentity?.projectId&&typeof result.sourceRevision==='string')mutated=observeState('source:'+result.projectIdentity.projectId,result.sourceRevision);
+      if(READ_ONLY_TOOLS.has(tool)&&result&&result.success!==false&&!result.error&&!result.recoverable){
         const version=result.fullFileSha256||result.sha256||result.fileVersion;
         const key=callSignature(tool,args);
         if(key&&typeof version==='string'){
-          const previous=observedVersions.get(key);observedVersions.set(key,version);
-          if(previous!==undefined&&previous!==version){epoch++;failures.clear();return {mutated:true,epoch};}
+          mutated=observeState(key,version)||mutated;
         }
       }
       if(isStateMutationSuccess(tool,args,result)){
-        epoch++;
-        failures.clear();
+        if(!mutated)advance();
         return {mutated:true,epoch};
       }
       if(isGuardableFailure(tool,result)){
@@ -195,9 +223,13 @@ export function createFailedCallGuard(){
             patchRecovery:patchRecoveryHint(tool,result)
           });
         }
-        return {recorded:true,epoch};
+        const groupKey=projectKey(tool,args);
+        if(groupKey){const group=projectFailures.get(groupKey)||{attempts:0,blockedCount:0};group.attempts++;group.last=failures.get(key);projectFailures.set(groupKey,group);}
+        while(failures.size>256)failures.delete(failures.keys().next().value);
+        while(projectFailures.size>64)projectFailures.delete(projectFailures.keys().next().value);
+        return {recorded:true,mutated,epoch};
       }
-      return {recorded:false,epoch};
+      return {recorded:false,mutated,epoch};
     }
   };
 }
