@@ -1,3 +1,4 @@
+import {isOllamaCloudModel} from './model-classification.mjs';
 import path from 'node:path';
 import {readFile as fsReadFile,stat} from 'node:fs/promises';
 import {openAsBlob} from 'node:fs';
@@ -13,7 +14,7 @@ export function createKnowledgeServices({home=process.cwd(),config:provided,conf
  const fail=error=>({success:false,code:error.code||'KNOWLEDGE_ERROR',error:redact(error.message),uncertain:error.uncertain===true});
  const busy=()=>operations+(starting?1:0);
  async function withSlot(signal,config,run){signal?.throwIfAborted();const release=await acquireSlot(signal,{baseUrl:config.embeddingUrl,model:config.embedding.model});try{signal?.throwIfAborted();return await run();}finally{release();}}
- async function settings(){let config;try{config=provided||JSON.parse(await readFile(configPath,'utf8'));}catch(error){throw issue(error.code==='ENOENT'?'KNOWLEDGE_NOT_CONFIGURED':'KNOWLEDGE_CONFIG','The local knowledge service has not been configured.');}if(config.enabled!==true)throw issue('KNOWLEDGE_DISABLED','The local knowledge service is disabled.');if(config.stateRoot!==undefined&&(!path.isAbsolute(config.stateRoot)||config.stateRoot.includes('\0')))throw issue('KNOWLEDGE_CONFIG','Knowledge state root must be an absolute path.');const baseUrl=localURL(config.baseUrl),embeddingUrl=localURL(config.embedding?.baseUrl);if(!config.embedding?.model||/cloud/i.test(config.embedding.model))throw issue('KNOWLEDGE_LOCAL_ONLY','Choose an installed local embedding model.');privateKey=String(await readFile(config.apiKeyFile,'utf8')).trim();if(!privateKey||/[\r\n]/.test(privateKey))throw issue('KNOWLEDGE_AUTH','The knowledge API key is missing.');return {...config,baseUrl,embeddingUrl};}
+ async function settings(){let config;try{config=provided||JSON.parse(await readFile(configPath,'utf8'));}catch(error){throw issue(error.code==='ENOENT'?'KNOWLEDGE_NOT_CONFIGURED':'KNOWLEDGE_CONFIG','The local knowledge service has not been configured.');}if(config.enabled!==true)throw issue('KNOWLEDGE_DISABLED','The local knowledge service is disabled.');if(config.stateRoot!==undefined&&(!path.isAbsolute(config.stateRoot)||config.stateRoot.includes('\0')))throw issue('KNOWLEDGE_CONFIG','Knowledge state root must be an absolute path.');const baseUrl=localURL(config.baseUrl),embeddingUrl=localURL(config.embedding?.baseUrl);if(!config.embedding?.model||isOllamaCloudModel(config.embedding.model))throw issue('KNOWLEDGE_LOCAL_ONLY','Choose an installed local embedding model.');privateKey=String(await readFile(config.apiKeyFile,'utf8')).trim();if(!privateKey||/[\r\n]/.test(privateKey))throw issue('KNOWLEDGE_AUTH','The knowledge API key is missing.');return {...config,baseUrl,embeddingUrl};}
  async function request(config,route,{method='GET',body,form,signal,embedding=false,timeoutMs=60000}={}){
   const options={method,redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]):AbortSignal.timeout(timeoutMs),headers:embedding?{}:{Authorization:'Bearer '+privateKey}};
   if(form)options.body=form;else if(body!==undefined){options.headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
@@ -26,7 +27,7 @@ export function createKnowledgeServices({home=process.cwd(),config:provided,conf
   const data=await request(config,'/api/v1/retrieval/embedding',{signal});
   if(data.RAG_EMBEDDING_ENGINE!=='ollama'||data.RAG_EMBEDDING_MODEL!==config.embedding.model||localURL(data.ollama_config?.url)!==config.embeddingUrl)throw issue('KNOWLEDGE_LOCAL_ONLY','Open WebUI embedding settings differ from the configured local Ollama model. No document was sent.');
   const models=await request(config,'/api/tags',{embedding:true,signal,timeoutMs:3000}),model=models.models?.find(item=>item.name===config.embedding.model);
-  if(!model||model.remote_host||model.remote_model){verifiedEmbedding=null;throw issue('KNOWLEDGE_EMBEDDING','The configured local embedding model is not installed in Ollama.');}
+  if(!model||isOllamaCloudModel(model)){verifiedEmbedding=null;throw issue('KNOWLEDGE_EMBEDDING','The configured local embedding model is not installed in Ollama.');}
   const signature=JSON.stringify([config.baseUrl,config.embeddingUrl,config.embedding.model,model.digest||null]);if(verifiedEmbedding?.signature!==signature)verifiedEmbedding=null;
   if(probe&&!verifiedEmbedding){
    const result=await withSlot(signal,config,()=>request(config,'/api/embed',{method:'POST',body:{model:config.embedding.model,input:'Vanta local knowledge readiness.',keep_alive:0},embedding:true,signal,timeoutMs:120000}));

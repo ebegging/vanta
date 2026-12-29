@@ -149,6 +149,24 @@ async function apiFixture(t) {
   }};
 }
 
+test('local-only chat and team APIs reject cloud aliases and allow ordinary local cloud names', {timeout:60000},async t=>{
+ const f=await apiFixture(t),local={name:'cloudberry:latest',capabilities:['completion']},remote=[
+  {name:'alias-host',remote_host:'https://example.invalid'}, {name:'alias-model',remote_model:'remote'},
+  {name:'alias-nested-host',details:{remote_host:'https://example.invalid'}}, {name:'alias-nested-model',details:{remote_model:'remote'}},
+  {name:'alias-provider',provider:'ollama-cloud'}, {name:'fixture-cloud'}, {name:'fixture:cloud'}];
+ f.setInventory([local,...remote]);
+ for(const {name:model} of remote){
+  assert.equal((await f.api('/api/models/default','POST',{model})).status,400);
+  const team=await f.api('/api/teams','POST',{type:'project',project:'cloud-routing-fixture',objective:'Explain this fixture without tools.',model,cloudMode:'local',run:false,web:false,computer:false});assert.equal(team.status,400,team.text);assert.match(team.text,/Ollama Cloud/);
+  const session=(await f.api('/api/sessions','POST',{model})).data.session;
+  const reply=await f.api('/api/sessions/'+session.id+'/messages','POST',{content:'Say hello.',model,agent:false,web:false,run:false,computer:false,publish:false,cloudMode:'local',options:{think:false,num_ctx:4096}});
+  assert.match(reply.text,/LOCAL_ONLY_CLOUD_MODEL/);assert.equal(f.calls.length,0);
+ }
+ const session=(await f.api('/api/sessions','POST',{model:local.name})).data.session;
+ const reply=await f.api('/api/sessions/'+session.id+'/messages','POST',{content:'Say hello.',model:local.name,agent:false,web:false,run:false,computer:false,publish:false,cloudMode:'local',options:{think:false,num_ctx:4096}});
+ assert.equal(reply.status,200,reply.text);assert.equal(f.calls.length,1);assert.equal(f.calls[0].model,local.name);assert.match(reply.text,/Fixture response/);
+});
+
 test('model-default API persists selections, preserves active requests and honors Qwen4 thinking', {timeout:90000}, async t => {
   const f=await apiFixture(t);
   assert.deepEqual((await f.api('/api/models/default')).data,{configuredDefaultModel:'',preferredModel:OLD,online:true});

@@ -17,6 +17,12 @@ async function fixture(t,extra={}){
  const service=createCodingHarnesses({home,...extra});t.after(async()=>{await service.shutdown();for(let i=0;i<100&&service.busy();i++)await pause(20);assert.equal(path.dirname(home),os.tmpdir());assert.match(path.basename(home),/^vanta-harness-/);await rm(home,{recursive:true,force:true,maxRetries:5,retryDelay:50});});return {home,workspace,service,request:{engine:'cline',workspace,objective:'write',model:'fixture-local',baseUrl:'http://127.0.0.1:11434/v1',ownerId:'chat-fixture'}};
 }
 async function finished(service,id){for(let i=0;i<300;i++){const item=await service.job(id);if(!['queued','running','cancelling'].includes(item.status))return item;await pause(20);}throw Error('Fixture job did not finish.');}
+test('coding delegation permits a local cloud namespace but rejects explicit cloud markers before jobs exist',async t=>{
+ const f=await fixture(t);
+ for(const model of ['model-cloud','model:cloud','model:cloud-q4']){const result=await f.service.start({...f.request,model});assert.equal(result.success,false);assert.match(result.error,/local model/);}
+ assert.equal((await f.service.list()).length,0);
+ const result=await f.service.start({...f.request,model:'cloud-lab/local:latest'});assert.equal(result.success,true);assert.equal((await finished(f.service,result.job.id)).status,'completed');
+});
 test('local endpoint requires literal loopback and rejects redirects, credentials and cloud hosts',()=>{assert.equal(localHarnessEndpoint('http://127.0.0.1:1234/v1/'),'http://127.0.0.1:1234/v1');for(const value of ['https://api.openai.com/v1','http://localhost:1234/v1','http://127.0.0.1:1234/v1?url=x','http://user:pass@127.0.0.1/v1','file:///v1'])assert.throws(()=>localHarnessEndpoint(value));});
 test('status probes installed workers, missing Bionic is honest, and no job state is created',async t=>{const f=await fixture(t);const before=await readdir(path.join(f.home,'data'));const status=await f.service.status();assert.equal(status.engines.cline.ready,true);assert.equal(status.engines.cline.version,'fixture');assert.equal(status.engines.bionic.installed,false);assert.deepEqual(await readdir(path.join(f.home,'data')),before);});
 test('GPU lease uses the original runtime before a compatibility bridge rewrites the endpoint',async t=>{

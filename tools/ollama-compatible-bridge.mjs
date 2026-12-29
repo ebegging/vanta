@@ -1,3 +1,4 @@
+import {isOllamaCloudModel} from './model-classification.mjs';
 import http from 'node:http';
 import {randomBytes,randomUUID} from 'node:crypto';
 
@@ -77,7 +78,7 @@ const finishReason=(part,hasTools)=>part.done_reason==='length'?'length':hasTool
 /** Each bridge belongs to one worker/job and one selected model, not a global proxy. */
 export async function startOllamaCompatibleBridge({baseUrl,model,contextLength=16384,signal,fetchImpl=fetch}={}){
  const origin=endpoint(baseUrl);
- if(typeof model!=='string'||!model.trim()||/(?:^|[/:_-])cloud(?:$|[/:_-])/i.test(model))throw Error('Choose an installed local model for the coding bridge.');
+ if(typeof model!=='string'||!model.trim()||isOllamaCloudModel(model))throw Error('Choose an installed local model for the coding bridge.');
  if(!Number.isSafeInteger(contextLength)||contextLength<1024)throw Error('The coding context must be at least 1024 tokens.');
  signal?.throwIfAborted();
  const probe=await fetchImpl(origin+'/api/version',{redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(3000)]):AbortSignal.timeout(3000)});

@@ -99,10 +99,22 @@ window.VantaSelfUpdate = (() => {
   const projectPreview={panel:$('#project-preview'),toggle:$('#open-project-preview'),project:$('#project-preview-project'),state:$('#project-preview-state'),status:$('#project-preview-status'),frame:$('#project-preview-frame'),image:$('#project-preview-image'),empty:$('#project-preview-empty'),console:$('#project-preview-console'),caption:$('#project-preview-caption'),refresh:$('#project-preview-refresh'),start:$('#project-preview-start'),external:$('#project-preview-external'),expand:$('#project-preview-expand')};
   const projectPreviewState={project:'',projects:[],timer:null,request:null,version:0,busy:false,expanded:false,dismissed:null,observed:null,lastImage:null,lastResult:null};
 
+  function classifyOllamaCloudModel(model) {
+    // One browser classifier; parity with tools/model-classification.mjs is tested.
+    const cloudName = value => {
+      if (typeof value !== 'string') return false;
+      const leaf = value.trim().split('/').at(-1), separator = leaf.indexOf(':');
+      const name = separator < 0 ? leaf : leaf.slice(0, separator), tag = separator < 0 ? '' : leaf.slice(separator + 1);
+      return /(?:^|[-_.])cloud$/i.test(name) || /(?:^|[-_.])cloud(?:$|[-_.])/i.test(tag);
+    };
+    if (typeof model === 'string') return cloudName(model);
+    if (!model || typeof model !== 'object' || Array.isArray(model)) return false;
+    return Boolean(model.remote_host || model.remote_model || model.details?.remote_host || model.details?.remote_model || model.provider === 'ollama-cloud') || cloudName(model.name) || cloudName(model.model);
+  }
+
   function isOllamaCloudModel(model = state.selectedModel) {
-    const name = typeof model === 'string' ? model : model?.name || model?.model || '';
-    const details = typeof model === 'object' ? model : (state.status?.ollama?.models || []).find(item => item.name === name);
-    return /:(?:[^:]*-)?cloud$/i.test(name) || Boolean(details?.remote_host || details?.remote_model || details?.provider === 'ollama-cloud');
+    const metadata = typeof model === 'string' ? (state.status?.ollama?.models || []).find(item => item.name === model || item.model === model) : model;
+    return classifyOllamaCloudModel(model) || classifyOllamaCloudModel(metadata);
   }
 
   function modelDetails(model = state.selectedModel) {
@@ -201,7 +213,7 @@ window.VantaSelfUpdate = (() => {
         systemInstructions: typeof saved.systemInstructions === 'string' ? saved.systemInstructions.slice(0,6000) : '',
         publish: migrateCapabilities || saved.publish !== false,
         model: typeof saved.model === 'string' ? saved.model : '',
-        defaultModel: validPerformanceModel(saved.defaultModel) && !/:(?:[^:]*-)?cloud$|^(?:lmstudio|basalt)::/i.test(saved.defaultModel) ? saved.defaultModel : '',
+        defaultModel: validPerformanceModel(saved.defaultModel) && !classifyOllamaCloudModel(saved.defaultModel) && !/^(?:lmstudio|basalt)::/i.test(saved.defaultModel) ? saved.defaultModel : '',
         ...(automatic?{...AUTOMATIC_PERFORMANCE,num_ctx:automaticContext}:{}),
       };
   }

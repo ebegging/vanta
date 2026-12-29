@@ -4,6 +4,13 @@ import http from 'node:http';
 import {startOllamaCompatibleBridge} from '../tools/ollama-compatible-bridge.mjs';
 const model='fixture:4b';
 const message={role:'assistant',content:'Exact local answer.'};
+test('bridge classifies bounded cloud markers before probing and permits local cloud namespaces',async()=>{
+ let probes=0;const fetchImpl=async()=>{probes++;return new Response(JSON.stringify({version:'0.40.25'}),{headers:{'content-type':'application/json'}});},baseUrl='http://127.0.0.1:11434/v1';
+ for(const model of ['model-cloud','model:cloud','model:cloud-q4'])await assert.rejects(startOllamaCompatibleBridge({baseUrl,model,fetchImpl}),/installed local model/);
+ assert.equal(probes,0);
+ for(const model of ['cloudberry:7b','cloud-lab/local:latest']){const bridge=await startOllamaCompatibleBridge({baseUrl,model,fetchImpl});try{assert.ok(bridge);}finally{await bridge?.close();}}
+ assert.equal(probes,2);
+});
 async function fixture(t,options={}){
  const captured=[];let handler=options.handler;
  const server=http.createServer(async(req,res)=>{

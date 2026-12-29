@@ -67,7 +67,8 @@
   function selectedModel() { return $('composer-model')?.value || ''; }
   function modelIssue(model) {
     if (!model) return 'Select a local Ollama model.';
-    if (window.VantaModels?.isCloud?.(model) || /:(?:[^:]*-)?cloud$/i.test(model)) return 'Choose a local Ollama model; cloud models cannot be benchmarked here.';
+    if (typeof window.VantaModels?.isCloud !== 'function') return 'Model information is loading. Try again when it is ready.';
+    if (window.VantaModels.isCloud(model)) return 'Choose a local Ollama model; cloud models cannot be benchmarked here.';
     if (window.VantaModels?.isStrata?.(model) || /^(?:lmstudio|basalt)::/i.test(model)) return 'This benchmark requires a local Ollama model.';
     return '';
   }

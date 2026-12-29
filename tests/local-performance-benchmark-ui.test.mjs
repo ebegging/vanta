@@ -16,7 +16,7 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const blankMetrics={wallMs:null,firstOutputMs:null,firstAnswerMs:null,loadMs:null,promptEvalMs:null,evalMs:null,promptTokens:null,outputTokens:null,tokensPerSecond:null};
 function report(){return {schema:1,id:ID,status:'running',model:MODEL,modelDigest:'fixture-digest',startedAt:'2026-01-01T12:00:00.000Z',endedAt:null,contextTokens:16384,repetitions:2,plannedTrials:12,currentTrial:{caseId:'inventory',phase:'warm',repetition:1},trials:[{id:'one',caseId:'extraction',caseName:'Structured extraction',phase:'cold',repetition:1,status:'failed',correct:false,error:'Fixture answer did not match',complete:false,doneReason:null,metrics:{...blankMetrics,wallMs:1234},resources:{samples:[{at:'2026-01-01T12:00:00.000Z'},{at:'2026-01-01T12:00:01.000Z'},{at:'2026-01-01T12:00:02.000Z'}],peakSystemRamUsedBytes:8*1073741824,peakGpuMemoryUsedMb:1024,peakGpuUtilizationPercent:37}}],summary:{completedTrials:1,passedTrials:0,failedTrials:1,phases:{cold:{total:1,passed:0,medians:{...blankMetrics}},warm:{total:0,passed:0,medians:{...blankMetrics}}}}};}
 
-async function fixture(t,{initial=[]}={}){
+async function fixture(t,{initial=[],savedDefault='',models=[{name:MODEL,capabilities:['completion','tools']},{name:CLOUD,capabilities:['completion','tools']}]}={}){
  const state={runs:initial,writes:[],reads:0,inflight:0,maxInflight:0,listDelay:0,rejectStart:null};
  const errors=[],external=[];
  const server=http.createServer(async(req,res)=>{
@@ -40,7 +40,7 @@ async function fixture(t,{initial=[]}={}){
     if(state.rejectStart)return json({error:state.rejectStart},409);
     const run={...report(),...body};state.runs=[run];return json({run},202);
    }
-   if(req.url==='/api/status')return json({ollama:{online:true,models:[{name:MODEL,capabilities:['completion','tools']},{name:CLOUD,capabilities:['completion','tools']}],loaded:[]},capabilities:{}});
+   if(req.url==='/api/status')return json({ollama:{online:true,models,loaded:[]},capabilities:{}});
    if(req.url==='/api/cloud')return json({enabled:false,usage:{}});
    if(req.url==='/api/preferences')return json({memoryInjection:false,stats:{},latest:[]});
    if(req.url==='/api/sessions')return json({sessions:[]});
@@ -62,7 +62,7 @@ async function fixture(t,{initial=[]}={}){
  page.on('pageerror',error=>errors.push(error.message));
  const origin='http://127.0.0.1:'+server.address().port;
  await page.route('**/*',route=>{if(new URL(route.request().url()).origin!==origin){external.push(route.request().url());return route.abort();}return route.continue();});
- await page.addInitScript(model=>localStorage.setItem('vanta.settings.v1',JSON.stringify({model,num_ctx:8192,think:true,automaticPerformanceVersion:1,automaticPerformance:false})),MODEL);
+ await page.addInitScript(({model,defaultModel})=>localStorage.setItem('vanta.settings.v1',JSON.stringify({model,defaultModel,num_ctx:8192,think:true,automaticPerformanceVersion:1,automaticPerformance:false})),{model:MODEL,defaultModel:savedDefault});
  await page.goto(origin);
  await page.waitForFunction(model=>document.querySelector('#composer-model')?.value===model,MODEL);
  const saved=await page.evaluate(()=>localStorage.getItem('vanta.settings.v1'));
@@ -119,6 +119,28 @@ test('cloud selection is blocked and a rejected start remains an honest visible 
  await page.locator('#performance-benchmark-start').click();await page.locator('#performance-benchmark-error').waitFor();
  assert.equal(await page.locator('#performance-benchmark-error').textContent(),state.rejectStart);assert.equal(await page.locator('#performance-benchmark-start').isDisabled(),false);assert.equal(await page.locator('#performance-benchmark-results details').count(),0);
  assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
+});
+
+test('chat, teams and benchmarks agree on cloud metadata and wait if the shared browser classifier is unavailable',options,async t=>{
+ const local='cloudberry:7b',names=[{name:MODEL},{name:local},{name:'cloud-lab/local:latest'},{name:'model-cloud'},{name:'model:cloud'},
+  {name:'nested-host',details:{remote_host:'https://example.invalid'}},{name:'nested-model',details:{remote_model:'remote'}},{name:'provider-alias',provider:'ollama-cloud'}];
+ const f=await fixture(t,{models:names.map(item=>({...item,capabilities:['completion','tools']}))}),{page,state}=f;await f.enter();
+ async function select(model){await page.evaluate(model=>{const select=document.querySelector('#composer-model');select.value=model;select.dispatchEvent(new Event('change',{bubbles:true}));},model);}
+ for(const item of names){await select(item.name);const cloud=!['cloudberry:7b','cloud-lab/local:latest',MODEL].includes(item.name);
+  assert.equal(await page.evaluate(name=>window.VantaModels.isCloud(name),item.name),cloud,item.name);
+  assert.equal(await page.locator('#performance-benchmark-start').isDisabled(),cloud,item.name);assert.equal(await page.locator('#team-submit').isDisabled(),cloud,item.name);
+  assert.equal(await page.locator('#cloud-route').inputValue(),'local');
+ }
+ await page.evaluate(()=>{window.VantaModels.isCloud=()=>false;});await select('model:cloud');
+ assert.equal(await page.locator('#performance-benchmark-start').isDisabled(),false);assert.equal(await page.locator('#team-submit').isDisabled(),false);
+ await page.evaluate(()=>{delete window.VantaModels.isCloud;});await select(local);
+ assert.equal(await page.locator('#performance-benchmark-start').isDisabled(),true);assert.equal(await page.locator('#team-submit').isDisabled(),true);
+ assert.match(await page.locator('#performance-benchmark-model').textContent(),/loading/);
+ assert.deepEqual(state.writes,[]);assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
+});
+
+test('saved cloud defaults use the same classifier during initial settings load',options,async t=>{
+ const f=await fixture(t,{savedDefault:'model-cloud'});assert.equal(await f.page.locator('#default-model').inputValue(),'');assert.equal(await f.page.locator('#cloud-route').inputValue(),'local');assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
 });
 
 test('winning benchmark runs offer explicit Save to model tuning while failed runs do not',options,async t=>{

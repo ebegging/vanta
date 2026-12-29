@@ -14,6 +14,7 @@ async function until(predicate, message = 'condition', timeout = 5000) {
 }
 
 async function fixture(t, options = {}) {
+  const model = options.model || MODEL;
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'vanta-performance-test-'));
   const requests = [], timers = new Set();
   let loaded = false, context = 4096, chats = 0, aborted = 0, acquired = 0, released = 0;
@@ -23,11 +24,11 @@ async function fixture(t, options = {}) {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
     requests.push({path: req.url, body});
     const json = value => { res.writeHead(200, {'content-type': 'application/json'}); res.end(JSON.stringify(value)); };
-    if (req.url === '/api/tags') return json({models: [{name: MODEL, model: MODEL, digest: DIGEST, size: 1048576, ...(options.cloudTags ? {remote_host: 'example.invalid'} : {})}]});
-    if (req.url === '/api/show') return json(options.cloudShow ? {remote_model: 'remote'} : {details: {family: 'fixture'}});
+    if (req.url === '/api/tags') return json({models: [{name: model, model, digest: DIGEST, size: 1048576, ...(options.cloudTags ? {remote_host: 'example.invalid'} : {}),...options.tagMetadata}]});
+    if (req.url === '/api/show') return json(options.showMetadata || (options.cloudShow ? {remote_model: 'remote'} : {details: {family: 'fixture'}}));
     if (req.url === '/api/version') return json({version: 'fixture-1'});
-    if (req.url === '/api/ps') return json({models: loaded || options.unloadFails ? [{name: MODEL, digest: options.wrongDigest && chats ? 'b'.repeat(64) : DIGEST, size: 1048576, size_vram: 524288, context_length: options.wrongContext && chats ? 8192 : context}] : []});
-    if (req.url === '/api/generate') { assert.equal(body.model, MODEL); assert.equal(body.keep_alive, 0); loaded = false; return json({done: true, done_reason: 'unload'}); }
+    if (req.url === '/api/ps') return json({models: loaded || options.unloadFails ? [{name: model, digest: options.wrongDigest && chats ? 'b'.repeat(64) : DIGEST, size: 1048576, size_vram: 524288, context_length: options.wrongContext && chats ? 8192 : context}] : []});
+    if (req.url === '/api/generate') { assert.equal(body.model, model); assert.equal(body.keep_alive, 0); loaded = false; return json({done: true, done_reason: 'unload'}); }
     if (req.url !== '/api/chat') { res.statusCode = 404; res.end(); return; }
     chats++; loaded = true; context = body.options.num_ctx;
     res.on('close', () => { if (!res.writableEnded) aborted++; });
@@ -65,6 +66,18 @@ async function complete(fixture, settings = {}) {
   await until(() => !fixture.benchmark.active, 'benchmark completion');
   return (await fixture.benchmark.list()).find(item => item.id === run.id);
 }
+
+test('bounded model markers and nested remote metadata protect local benchmark inference',async t=>{
+ for(const name of ['cloudberry:7b','cloud-lab/local:latest'])await t.test(name,async t=>{
+  const f=await fixture(t,{model:name}),run=await complete(f,{model:name});assert.equal(run.status,'completed');assert.equal(run.summary.passedTrials,6);
+ });
+ for(const name of ['model-cloud','model:cloud'])await t.test(name,async t=>{
+  const f=await fixture(t,{model:name});await assert.rejects(f.benchmark.start({model:name}),/cloud/i);assert.equal(f.chats,0);assert.equal(f.acquired,0);
+ });
+ for(const key of ['tagMetadata','showMetadata'])for(const marker of [{details:{remote_host:'https://example.invalid'}},{details:{remote_model:'remote'}},{provider:'ollama-cloud'}])await t.test(key+' '+JSON.stringify(marker),async t=>{
+  const f=await fixture(t,{[key]:marker});await assert.rejects(f.benchmark.start({model:MODEL}),/cloud/i);assert.equal(f.chats,0);assert.equal(f.acquired,0);assert.equal(f.requests.some(item=>item.path==='/api/generate'),false);
+ });
+});
 
 test('real HTTP chunks measure output separately from answer; paired settings and persisted metrics are exact', async t => {
   const f = await fixture(t, {sampleResources: () => ({systemRamUsedBytes: 1000, systemRamTotalBytes: 2000, gpu: {memoryUsedMb: 12, memoryTotalMb: 24, utilizationPercent: 50}})});

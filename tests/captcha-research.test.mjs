@@ -54,7 +54,7 @@ for await(const line of lines){
 
 // The fixture has no access to production keys, models, browser profile or jobs.
 // Provider requests stay on loopback and the worker is a deterministic child.
-async function fixture({mode='verified',detectedDemo='',localError=false,localText='{"text":"abc"}',modelDelay=false,envKey=true,googleEnv=false,vision=true,cloudError=false,finalSaveDelay=false}={}){
+async function fixture({mode='verified',detectedDemo='',localError=false,localText='{"text":"abc"}',modelDelay=false,envKey=true,googleEnv=false,vision=true,cloudError=false,finalSaveDelay=false,modelMetadata={}}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'vanta-captcha-test-'));
   // Use the bundle's source policy so new server imports are included while
   // user data, credentials, projects, runtimes and caches remain excluded.
@@ -79,8 +79,8 @@ async function fixture({mode='verified',detectedDemo='',localError=false,localTe
   const localCalls=[],cloudCalls=[];let pendingModel=null;
   const local=http.createServer(async(req,res)=>{
     res.setHeader('Content-Type','application/json');
-    if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:LOCAL_MODEL,capabilities:vision?['completion','vision']:['completion']}]}));
-    if(req.url==='/api/show')return res.end(JSON.stringify({capabilities:vision?['completion','vision']:['completion'],details:{family:'qwen35'}}));
+    if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:LOCAL_MODEL,capabilities:vision?['completion','vision']:['completion'],...modelMetadata}]}));
+    if(req.url==='/api/show')return res.end(JSON.stringify({capabilities:vision?['completion','vision']:['completion'],details:{family:'qwen35'},...modelMetadata}));
     if(req.url==='/api/ps')return res.end('{"models":[]}');
     if(req.url!=='/api/chat'){res.statusCode=404;return res.end('{}');}
     const body=JSON.parse(await readBody(req));localCalls.push(body);
@@ -276,6 +276,15 @@ test('a non-vision local model is rejected without making a blind image request'
   const f=await fixture({vision:false});t.after(f.cleanup);await f.settings();const run=await f.api('/api/captcha-research/jobs','POST',{demo:'text'});
   if(run.status===202)assert.equal((await f.finished(run.data.job.id)).status,'failed');else assert.ok(run.status>=400&&run.status<500,run.text);
   assert.equal(f.localCalls.length,0);assert.equal(f.cloudCalls.length,0);
+});
+
+test('local vision aliases with nested remote metadata or a cloud provider never send an image',async t=>{
+ for(const modelMetadata of [{details:{remote_host:'https://example.invalid'}},{details:{remote_model:'remote'}},{provider:'ollama-cloud'}])await t.test(JSON.stringify(modelMetadata),async t=>{
+  const f=await fixture({modelMetadata});t.after(f.cleanup);await f.settings();assert.equal((await f.state()).providers.ollama.models.some(model=>model.name===LOCAL_MODEL),false);const result=await f.api('/api/captcha-research/jobs','POST',{demo:'text'});
+  if(result.status===202){const job=await f.finished(result.data.job.id);assert.equal(job.status,'failed');assert.match(job.error,/installed local Ollama model/);}
+  else{assert.ok(result.status>=400&&result.status<500,result.text);assert.match(result.text,/installed local Ollama model/);}
+  assert.equal(f.localCalls.length,0);assert.equal(f.cloudCalls.length,0);assert.equal((await f.actions()).filter(action=>action.kind==='act').length,0);
+ });
 });
 
 test('OpenAI research requires existing cloud opt-in and then reuses the selected encrypted-key configuration',async t=>{

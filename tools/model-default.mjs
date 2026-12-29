@@ -1,3 +1,4 @@
+import {isOllamaCloudModel} from './model-classification.mjs';
 import {readFile, mkdir, writeFile, rename, unlink} from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -15,7 +16,7 @@ function validModelName(model) {
 export function isLocalDefaultCandidate(model) {
   if (!model || !validModelName(model.name) || !model.name) return false;
   if (model.provider && model.provider !== 'ollama') return false;
-  if (model.remote_model || model.remote_host || /(?:^|[-:])cloud$/i.test(model.name)) return false;
+  if (isOllamaCloudModel(model)) return false;
   if (/^(?:lmstudio|basalt|strata):/i.test(model.name)) return false;
   const capabilities = model.capabilities;
   if (Array.isArray(capabilities) && capabilities.length) return capabilities.includes('completion');
@@ -74,7 +75,7 @@ export async function createModelDefault({home, listModels, showModel, onWarning
       try { metadata = await showModel?.(model); }
       catch { throw settingError('The model capabilities could not be verified; the saved default was not changed.', 503); }
     }
-    if (!metadata || metadata.remote_model || metadata.remote_host) throw settingError('The default must be a verified local Ollama text-generation model.');
+    if (!metadata || isOllamaCloudModel(metadata)) throw settingError('The default must be a verified local Ollama text-generation model.');
     if (!Array.isArray(metadata.capabilities) || !metadata.capabilities.length) throw settingError('Ollama did not report this model’s capabilities; the saved default was not changed.', 503);
     if (!metadata.capabilities.includes('completion')) throw settingError('This model does not support text generation and cannot be the chat default.');
   }

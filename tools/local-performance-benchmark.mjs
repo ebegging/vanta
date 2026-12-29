@@ -1,3 +1,4 @@
+import {isOllamaCloudModel as cloudMetadata} from './model-classification.mjs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {mkdir, readFile, readdir, rename, stat, writeFile} from 'node:fs/promises';
@@ -47,7 +48,6 @@ const sameKeys = (value, keys) => value && typeof value === 'object' && !Array.i
 const modelName = item => String(item?.name || item?.model || '');
 const normalizedName = name => name.includes(':') ? name : name + ':latest';
 const matchesName = (item, name) => [item?.name, item?.model].some(value => typeof value === 'string' && normalizedName(value) === normalizedName(name));
-const cloudMetadata = value => !!(value?.remote_host || value?.remote_model || value?.details?.remote_host || value?.details?.remote_model || /(?:^|[:/_.-])cloud(?:$|[:/_.-])/i.test(modelName(value)));
 
 function abortable(promise, signal) {
   signal.throwIfAborted();

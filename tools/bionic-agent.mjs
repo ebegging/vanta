@@ -1,3 +1,4 @@
+import {isOllamaCloudModel} from './model-classification.mjs';
 import path from 'node:path';
 import {readFile,writeFile,mkdir,stat,rename} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
@@ -11,7 +12,7 @@ const localEndpoint=value=>{const url=new URL(value);if(url.protocol!=='http:'||
 export function bionicConfiguration(request,{contextLength=16384,vision=false}={}){
  if(request.runEnabled!==true||request.readOnly)throw Error('Bionic coding requires Run and an editing role.');
  if(!path.isAbsolute(request.workspace||'')||!path.isAbsolute(request.stateDir||''))throw Error('Bionic needs an absolute workspace and private job directory.');
- if(typeof request.objective!=='string'||!request.objective.trim()||typeof request.model!=='string'||!request.model.trim()||/(?:^|[/:_-])cloud(?:$|[/:_-])/i.test(request.model))throw Error('Choose a concrete task and an installed local model.');
+ if(typeof request.objective!=='string'||!request.objective.trim()||typeof request.model!=='string'||!request.model.trim()||isOllamaCloudModel(request.model))throw Error('Choose a concrete task and an installed local model.');
  const baseUrl=localEndpoint(request.baseUrl),key='vanta-local';
  return {settings:{updates:{automaticDownloadsEnabled:false},developer:{betaDangerouslyEnableAgentControlAPI:true},agent:{rootModelSpecifier:{type:'externalApi',model:key},webSearchEnabled:false,explorationSubagentEnabled:false}},
   catalog:{CONSENT:true,models:{[key]:{enabled:true,apiStyle:'chatCompletions',baseUrl,apiKey:'local-only',model:request.model,maxContextLength:contextLength,maxOutputTokens:Math.min(8192,Math.floor(contextLength/2)),vision}}},

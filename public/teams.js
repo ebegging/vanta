@@ -29,11 +29,12 @@
   function syncRunDefault(){if(!runOverridden)ids.run.checked=window.VantaCapabilities?.getSettings?.().run===true;}
   function projectName(task){ return task.type==='analysis'?'Analysis / architecture':projectNames[task.projectType] || 'Existing project'; }
   function taskName(task){return task.type==='self-improve'?'VANTA UPDATE':task.type==='analysis'?'ANALYSIS / ARCHITECTURE':task.readOnly?'READ-ONLY REVIEW':projectName(task);}
-  function cloudModel(model){return window.VantaModels?.isCloud?.(model) || /:(?:[^:]*-)?cloud$/i.test(String(model||''));}
+  function cloudModel(model){return typeof window.VantaModels?.isCloud==='function'&&window.VantaModels.isCloud(model)===true;}
   function strataModel(model){return window.VantaModels?.isStrata?.(model) === true;}
   function modelLabel(model){return window.VantaModels?.label?.(model) || model || 'No model selected';}
   function updateTeamModelLabel(){
     const model=$('#composer-model')?.value,route=$('#cloud-route')?.value||'local';
+    const modelInfoReady=typeof window.VantaModels?.isCloud==='function';
     const openai=['sol','astra'].includes(route),strata=strataModel(model);
     const strataOffline=!openai&&strata&&window.VantaModels?.isReady?.(model)!==true;
     const setup=strata?window.VantaModels?.setup?.(model):null;
@@ -44,9 +45,9 @@
     ids.profile.disabled=automatic;ids.profile.title=automatic?'Automatic settings follow the selected model. Turn off Automatic model settings to choose a manual team profile.':'';
     const label=ids.form.querySelector('.teams-panel-heading > span');
     if(label){label.textContent=openai?'OPENAI CLOUD':strata?strataOffline?`STRATA · ${(setup?.label||'Offline').toUpperCase()}`:'LOCAL STRATA':cloudModel(model)?localCloudConflict?'CHOOSE LOCAL MODEL':'OLLAMA CLOUD':route==='local'?'LOCAL ONLY':'LOCAL FIRST';label.title=modelLabel(model);}
-    ids.submit.disabled=state.submitting||!model||strataOffline||localCloudConflict;
+    ids.submit.disabled=state.submitting||!model||!modelInfoReady||strataOffline||localCloudConflict;
     ids.submit.textContent=state.submitting?'Adding to queue…':strataOffline?setup?.phase==='downloading'?'Model downloading…':setup?.phase==='preparing'?'Model preparing…':setup?.phase==='failed'?'Model setup failed':'Start local model first':'Start six-agent workflow';
-    ids.submit.title=strataOffline?setup?.detail||'Run Start AtomicChat DeepSeek.cmd and wait for Strata to load.':localCloudConflict?'Choose a local model or change routing to Auto.':'';
+    ids.submit.title=!modelInfoReady?'Model information is loading. Try again when it is ready.':strataOffline?setup?.detail||'Run Start AtomicChat DeepSeek.cmd and wait for Strata to load.':localCloudConflict?'Choose a local model or change routing to Auto.':'';
   }
   function el(tag, cls, content){ const node=document.createElement(tag); if(cls)node.className=cls; if(content!=null)node.textContent=String(content); return node; }
   function shortDate(raw){ try {return new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}).format(new Date(raw));} catch {return '—';} }
@@ -130,6 +131,7 @@
     const model=$('#composer-model')?.value;
     const cloudMode=$('#cloud-route')?.value||'local';
     if(!model)return show('Select a model before starting. Local Strata models need their local server running.');
+    if(typeof window.VantaModels?.isCloud!=='function')return show('Model information is loading. Try again when it is ready.');
     if(cloudMode==='local'&&cloudModel(model))return show('This model runs in Ollama Cloud. Choose a local model or change routing to Auto.');
     if(!['sol','astra'].includes(cloudMode)&&strataModel(model)&&window.VantaModels?.isReady?.(model)!==true)return show(window.VantaModels?.setup?.(model)?.detail||'Run Start AtomicChat DeepSeek.cmd and wait for the local model to load before starting this team.');
     if(objective.length<10)return show('Write a more specific objective (at least 10 characters).');

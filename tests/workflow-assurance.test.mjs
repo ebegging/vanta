@@ -91,7 +91,8 @@ test('independent evaluation checks reject the seeded bug and changed test files
 });
 test('evaluation refuses cloud models and running work, retaining isolated outcomes',async t=>{
  const root=await folder(t),dataDir=path.join(root,'data'),projectsDir=path.join(root,'projects');let busy=true;
- const service=createWorkflowEvaluation({dataDir,projectsDir,isBusy:()=>busy,modelInfo:async name=>({name,remote_host:name==='remote'?'cloud':undefined}),createTask:async body=>({id:body.project}),getTask:()=>({status:'completed',actions:[]}),stopTask:async()=>{},pythonCommand});
+ const service=createWorkflowEvaluation({dataDir,projectsDir,isBusy:()=>busy,modelInfo:async name=>({name,...({remote:{remote_host:'https://example.invalid'},nested:{details:{remote_model:'remote'}},provider:{provider:'ollama-cloud'}}[name]||{})}),createTask:async body=>({id:body.project}),getTask:()=>({status:'completed',actions:[]}),stopTask:async()=>{},pythonCommand});
  await assert.rejects(()=>service.start({model:'local',cases:['node-repair']}),/current work/);busy=false;await assert.rejects(()=>service.start({model:'remote',cases:['node-repair']}),/local model/);
- await service.start({model:'local',cases:['node-repair']});for(let n=0;n<100&&service.active;n++)await new Promise(resolve=>setTimeout(resolve,30));const [result]=await service.list();assert.equal(result.status,'completed');assert.equal(result.passed,0);assert.equal(result.cases[0].independentVerified,false);assert.equal(result.cases[0].teamStatus,'completed');
+ for(const model of ['nested','provider','model:cloud','model-cloud'])await assert.rejects(()=>service.start({model,cases:['node-repair']}),/local model/);
+ await service.start({model:'cloudberry:latest',cases:['node-repair']});for(let n=0;n<100&&service.active;n++)await new Promise(resolve=>setTimeout(resolve,30));const [result]=await service.list();assert.equal(result.model,'cloudberry:latest');assert.equal(result.settings.cloudMode,'local');assert.equal(result.status,'completed');assert.equal(result.passed,0);assert.equal(result.cases[0].independentVerified,false);assert.equal(result.cases[0].teamStatus,'completed');
 });

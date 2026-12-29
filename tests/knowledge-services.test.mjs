@@ -44,6 +44,16 @@ test('remote origins and cloud embedding names are rejected before any network r
  }
 });
 
+test('local embedding names containing cloud work, but remote metadata blocks inference and upload',async()=>{
+ const model='cloudberry-embed:latest',settings={...config,embedding:{...config.embedding,model}};
+ for(const marker of [null,{remote_host:'https://example.invalid'},{remote_model:'remote'},{details:{remote_host:'https://example.invalid'}},{details:{remote_model:'remote'}},{provider:'ollama-cloud'}]){
+  const {service,calls}=harness({settings,override:({route})=>route==='/api/v1/retrieval/embedding'?json({RAG_EMBEDDING_ENGINE:'ollama',RAG_EMBEDDING_MODEL:model,ollama_config:{url:config.embedding.baseUrl}}):route==='/api/tags'?json({models:[{name:model,digest:'fixture',...marker}]}):undefined});
+  const result=await service.start();assert.equal(result.success,marker===null,JSON.stringify(marker));
+  if(marker){assert.equal(result.code,'KNOWLEDGE_EMBEDDING');assert.equal(calls.some(call=>call.route==='/api/embed'||call.route.startsWith('/api/v1/files')),false);}
+  else{assert.equal(result.ready,true);assert.equal(result.embedding.verified,true);}
+ }
+});
+
 test('inventory cancellation bounds a stalled readiness request without starting inference',async()=>{
  const controller=new AbortController();let entered;
  const waiting=new Promise(resolve=>entered=resolve);

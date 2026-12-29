@@ -1,3 +1,4 @@
+import {isOllamaCloudModel} from './model-classification.mjs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {randomUUID,createHash} from 'node:crypto';
@@ -45,7 +46,7 @@ export function createWorkflowEvaluation({dataDir,projectsDir,createTask,getTask
   if(!Array.isArray(cases)||!cases.length||new Set(cases).size!==cases.length||cases.some(id=>!EVALUATION_CASES.some(item=>item.id===id)))throw Error('Choose known evaluation cases.');
   if(!Number.isInteger(timeoutSeconds)||timeoutSeconds<30||timeoutSeconds>1800)throw Error('Case timeout must be between 30 and 1800 seconds.');
   if(!Number.isInteger(contextTokens)||contextTokens<4096||contextTokens>32768)throw Error('Evaluation context must be between 4096 and 32768 tokens.');
-  const metadata=await modelInfo(model);if(!metadata||metadata.remote_host||metadata.remote_model||/cloud/i.test(metadata.name))throw Error('Choose an installed local model; evaluation never uses cloud fallback.');
+  const metadata=await modelInfo(model);if(!metadata||isOllamaCloudModel(metadata))throw Error('Choose an installed local model; evaluation never uses cloud fallback.');
   const run={schema:1,id:randomUUID(),model:metadata.name,modelDigest:metadata.digest||null,status:'running',startedAt:new Date().toISOString(),cases:[],timeoutSeconds,settings:{contextTokens,thinking:false,temperature:0,cloudMode:'local'},scope:'Real model decisions through Vanta six-role execution. Independent checks cover only the named fixtures; they do not prove arbitrary tasks will succeed.'};
   active=run;await save(run);
   void (async()=>{try{for(const id of cases){

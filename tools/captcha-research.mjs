@@ -3,6 +3,7 @@
 import {readFile,writeFile,mkdir,rename,lstat,unlink,rmdir} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import {isOllamaCloudModel} from './model-classification.mjs';
 import path from 'node:path';
 
 export const DEMOS=[
@@ -75,7 +76,7 @@ export async function createResearchLab({dataDir,sourceRoot,nodeBinary,ollamaBas
   function cleanError(error){let message=redact(error?.message||error);for(const secret of [googleKeyCache,process.env.GOOGLE_API_KEY])if(secret)message=message.split(secret).join('[REDACTED]');return message.replace(/AIza[A-Za-z0-9_-]{20,}/g,'[REDACTED]').slice(0,900);}
   async function providers(){
     const [cloud,tags]=await Promise.all([openAIStatus(),fetch(ollamaBase+'/api/tags',{signal:AbortSignal.timeout(3500)}).then(responseJson).catch(()=>({models:[]}))]);
-    return {openai:{ready:cloud.enabled&&cloud.keyStored,model:settings.openaiModel},gemini:{keyStored:Boolean(settings.encryptedGoogleKey||process.env.GOOGLE_API_KEY?.trim())},ollama:{models:(tags.models||[]).filter(model=>!/(?:^|[-:])cloud$/i.test(model.name)).map(model=>({name:model.name}))}};
+    return {openai:{ready:cloud.enabled&&cloud.keyStored,model:settings.openaiModel},gemini:{keyStored:Boolean(settings.encryptedGoogleKey||process.env.GOOGLE_API_KEY?.trim())},ollama:{models:(tags.models||[]).filter(model=>!isOllamaCloudModel(model)).map(model=>({name:model.name}))}};
   }
   async function state(){return {settings:safeSettings(),providers:await providers(),demos:DEMOS,jobs:structuredClone(jobs),license:{summary:'Optional academic research, education or authorized security testing only. The supplied project prohibits commercial use.',url:'https://github.com/aydinnyunus/ai-captcha-bypass',source:'third-party/ai-captcha-research/LICENSE.txt'}};}
   async function update(input){return serialize(async()=>{
@@ -84,7 +85,7 @@ export async function createResearchLab({dataDir,sourceRoot,nodeBinary,ollamaBas
     const next={...settings};if(input.enabled!==undefined){if(typeof input.enabled!=='boolean')throw failure('Enabled must be true or false.');next.enabled=input.enabled;}
     if(input.provider!==undefined){if(!['ollama','openai','gemini'].includes(input.provider))throw failure('Choose a supported model provider.');next.provider=input.provider;}
     for(const key of ['localModel','openaiModel','geminiModel'])if(input[key]!==undefined)next[key]=modelName(input[key]);
-    if(/(?:^|[-:])cloud$/i.test(next.localModel))throw failure('Choose a local Ollama vision model for local research.');
+    if(isOllamaCloudModel(next.localModel))throw failure('Choose a local Ollama vision model for local research.');
     if(input.googleApiKey!==undefined&&input.googleApiKey!==''){
       if(typeof input.googleApiKey!=='string'||input.googleApiKey.length<10||input.googleApiKey.length>500||/[\s\x00-\x1f]/.test(input.googleApiKey))throw failure('Enter a valid Google API key.');
       next.encryptedGoogleKey=await protect(input.googleApiKey);googleKeyCache='';
@@ -97,9 +98,9 @@ export async function createResearchLab({dataDir,sourceRoot,nodeBinary,ollamaBas
     else if(config.provider==='gemini'){if(!await googleKey())throw failure('Save a Google API key in Research settings first.');}
     else{
       if(demo==='audio')throw failure('Audio transcription requires OpenAI or Gemini; local Ollama research supports images.');
-      if(/(?:^|[-:])cloud$/i.test(config.localModel))throw failure('The local provider cannot use an Ollama Cloud model.');
+      if(isOllamaCloudModel(config.localModel))throw failure('The local provider cannot use an Ollama Cloud model.');
       const info=await fetch(ollamaBase+'/api/show',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:config.localModel}),signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])}).then(responseJson);
-      if(info.remote_host||info.remote_model||!info.capabilities?.includes('vision'))throw failure('The selected model must be an installed local Ollama model with vision capability. Choose a vision model in Research settings.');
+      if(isOllamaCloudModel(info)||!info.capabilities?.includes('vision'))throw failure('The selected model must be an installed local Ollama model with vision capability. Choose a vision model in Research settings.');
     }
   }
   async function analyze(config,job,{imageBase64,prompt,audio},signal){

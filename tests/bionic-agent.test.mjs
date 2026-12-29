@@ -5,6 +5,10 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const {bionicConfiguration,readAgentStream,createBionicCheckpointObserver}=await import(pathToFileURL(path.join(root,'tools/bionic-agent.mjs')));
 const request={runEnabled:true,readOnly:false,workspace:path.resolve('project'),stateDir:path.resolve('state'),objective:'Fix and test the parser.',model:'qwen3.5:4b',baseUrl:'http://127.0.0.1:11434/v1'};
+test('Bionic uses the common cloud boundary for local names and namespaces',()=>{
+ for(const model of ['cloudberry:7b','cloud-lab/local:latest'])assert.equal(bionicConfiguration({...request,model}).catalog.models['vanta-local'].model,model);
+ for(const model of ['model-cloud','model:cloud','model:cloud-q4'])assert.throws(()=>bionicConfiguration({...request,model}),/installed local model/);
+});
 test('Bionic uses the selected local model and an isolated agent configuration',()=>{const cfg=bionicConfiguration(request,{contextLength:8192,vision:true});assert.equal(cfg.catalog.models['vanta-local'].baseUrl,request.baseUrl);assert.equal(cfg.catalog.models['vanta-local'].model,request.model);assert.equal(cfg.catalog.models['vanta-local'].maxOutputTokens,4096);assert.equal(cfg.catalog.models['vanta-local'].vision,true);assert.equal(cfg.settings.agent.webSearchEnabled,false);assert.equal(cfg.settings.agent.explorationSubagentEnabled,false);assert.equal(cfg.launch.workingDirectory,request.workspace);});
 test('Bionic rejects cloud endpoints, cloud models, read-only roles and missing Run',()=>{for(const changes of [{baseUrl:'https://api.openai.com/v1'},{baseUrl:'http://localhost:1234/v1'},{baseUrl:'http://127.0.0.1:1234/v1?forward=remote'},{model:'qwen-cloud'},{runEnabled:false},{readOnly:true},{workspace:'relative'}])assert.throws(()=>bionicConfiguration({...request,...changes}));});
 const response=value=>new Response(value,{status:200});

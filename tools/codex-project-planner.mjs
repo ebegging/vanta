@@ -1,7 +1,8 @@
+import {isOllamaCloudModel} from './model-classification.mjs';
 // The local model proposes one task. Only the continuation controller executes it.
 export const PROJECT_PLAN_SCHEMA={type:'object',properties:{status:{type:'string',enum:['continue','complete','blocked']},phase:{type:'string',enum:['BUGFIX','FEATURE','REFACTOR','TEST']},feature_name:{type:'string'},reasoning:{type:'string'},codex_prompt:{type:'string'}},required:['status','phase','feature_name','reasoning','codex_prompt'],additionalProperties:false};
 const fail=message=>Object.assign(new Error(message),{status:400});
-const isLocal=model=>typeof model?.name==='string'&&model.name.trim()&&!model.remote_host&&!model.remote_model&&!/(?:^|[:/-])cloud(?:$|[:/-])/i.test(model.name)&&(!model.provider||model.provider==='ollama');
+const isLocal=model=>typeof model?.name==='string'&&model.name.trim()&&!isOllamaCloudModel(model)&&(!model.provider||model.provider==='ollama');
 const hasFailures=commands=>{const latest=new Map();for(const item of commands||[])latest.set(String(item.command||item.id||'').trim().replace(/\s+/g,' '),item);return [...latest.values()].some(item=>item.status==='failed'||Number.isInteger(item.exitCode)&&item.exitCode!==0);};
 
 export function validProjectPlan(value){

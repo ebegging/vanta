@@ -1,3 +1,4 @@
+import {isOllamaCloudModel as classifyOllamaCloudModel} from './tools/model-classification.mjs';
 import {PROJECT_SOURCE_READ_TOOLS as MISSING_PROJECT_READS,SITE_FILE_ARGUMENT_TOOLS,PROJECT_CONTEXT_READ_TOOLS as PROJECT_CONTEXT_READS,IDENTICAL_RESULT_READ_TOOLS,promptAuthoringReadTools} from './tools/tool-sets.mjs';
 import {analysisRoleFocus,analysisHandoff,analysisResult} from './tools/analysis-handoff.mjs';
 import {explainRun,outcomeText} from './tools/run-outcome.mjs';
@@ -162,7 +163,7 @@ const modelDefault=await createModelDefault({home:root,listModels:()=>ollamaGet(
 },onWarning:message=>console.error(message)});
 const ATOMIC_DEEPSEEK_MODEL = 'hf.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF:IQ1_M';
 const preferredModels = ['vanta-open:14b', 'huihui_ai/qwen3.5-abliterated:9b', 'huihui_ai/qwen3-abliterated:14b', 'huihui_ai/Qwen3.8-abliterated:27b-q4_K_M', 'vanta-action:14b', 'qwen3:14b', 'qwen3.8:27b', 'gemma4:12b-it-q4_K_M', 'qwen3:8b', 'qwen3.5:4b', 'qwen2.5:72b', 'llama3.3:70b', ATOMIC_DEEPSEEK_MODEL, 'deepseek-v4.1-flash:1017-cloud'];
-function isOllamaCloudModel(model){return /(?:^|[-:])cloud$/i.test(String(model||''));}
+function isOllamaCloudModel(model){return classifyOllamaCloudModel(model)||(typeof model==='string'&&classifyOllamaCloudModel(performanceModelTags.get(model)));}
 function isAtomicDeepSeekModel(model){return String(model||'').toLowerCase()===ATOMIC_DEEPSEEK_MODEL.toLowerCase();}
 function supportsThinkingOption(model){return /^(qwen[34]|gemma4|deepseek|vanta-open|vanta-action|huihui_ai\/qwen3)/i.test(model)||isAtomicDeepSeekModel(model);}
 const RESPONSE_STYLE = 'Answer the user’s actual question directly. Omit generic legal or ethical preambles and closings unless requested or necessary to explain a concrete, relevant constraint. State specific limitations briefly in context; avoid stock caveats and do not repeat boilerplate from earlier replies.';
@@ -251,7 +252,7 @@ function rememberPerformanceModels(models){
 function performanceProvider(model,entry=performanceModelTags.get(model)){
   if(String(model).startsWith('basalt::'))return 'basalt';
   if(String(model).startsWith('lmstudio::'))return 'lmstudio';
-  return isAtomicDeepSeekModel(model)||entry?.provider==='strata'?'strata':isOllamaCloudModel(model)||entry?.remote_host||entry?.remote_model?'ollama-cloud':'ollama';
+  return isAtomicDeepSeekModel(model)||entry?.provider==='strata'?'strata':isOllamaCloudModel(model)||isOllamaCloudModel(entry)?'ollama-cloud':'ollama';
 }
 function performanceMetadataKey(model,entry=performanceModelTags.get(model)){return model+'|'+String(entry?.digest||'unknown');}
 function knownPerformanceMetadata(model){const value=performanceMetadataCache.get(performanceMetadataKey(model));return value?.value&&value.expiresAt>Date.now()?value.value:null;}
@@ -1099,7 +1100,7 @@ async function visualAudit(project,url,signal,modelHint='') {
   const file=path.join(folder,new Date().toISOString().replace(/[:.]/g,'-')+'.png');
   const audit=await browserJob('visual',{url,output:file,width:1440,height:900,settleMs:850},signal,55000);
   const models=await ollamaGet('/api/tags').then(v=>v.models||[]).catch(()=>[]);
-  const selected=models.find(v=>v.name===modelHint && (v.capabilities||[]).includes('vision')) || models.find(v=>!isOllamaCloudModel(v.name)&&/gemma4|llava|qwen3\.5/i.test(v.name) && (v.capabilities||[]).includes('vision'));
+  const selected=models.find(v=>v.name===modelHint && (v.capabilities||[]).includes('vision')) || models.find(v=>!isOllamaCloudModel(v)&&/gemma4|llava|qwen3\.5/i.test(v.name) && (v.capabilities||[]).includes('vision'));
   let vision={status:'skipped',reason:'No installed Ollama vision-capable model; DOM audit still available.'};
   if(selected){
     try {
@@ -1974,7 +1975,7 @@ async function knowledgeServices(){return knowledgePromise??=import('./tools/kno
 async function resolveCodingModel(model){
   if(/^(?:lmstudio|basalt)::/.test(String(model))){const selected=await(await compatibleLocalProvider(model)).resolveModel(model);return {model:selected.apiModel,baseUrl:selected.baseUrl.replace(/\/$/,'')+'/v1'};}
   const models=await ollamaGet('/api/tags'),selected=(models.models||[]).find(item=>item.name===model);
-  if(!selected||isOllamaCloudModel(model)||selected.remote_host||selected.remote_model)throw Error('Delegated agents require an installed local model. Select a local Ollama, Basalt or LM Studio model.');
+  if(!selected||isOllamaCloudModel(selected))throw Error('Delegated agents require an installed local model. Select a local Ollama, Basalt or LM Studio model.');
   const endpoint=new URL(ollamaBase);if(!['127.0.0.1','localhost','[::1]'].includes(endpoint.hostname))throw Error('Delegated coding uses the local machine model server only.');
   if(endpoint.hostname==='localhost')endpoint.hostname='127.0.0.1';
   return {model,baseUrl:endpoint.origin+'/v1'};
@@ -6450,7 +6451,7 @@ async function createTeamTask(body,origin=null) {
   const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : models.length?defaultModel(models):'qwen3:14b';
   if(isAtomicDeepSeekModel(model)&&!['sol','astra'].includes(cloudMode))try{await configuredLocalBackend(model);}catch(error){throw Object.assign(error,{status:503});}
   if (!models.length&&!cloudAvailable) throw Object.assign(new Error('No Ollama or configured local backend models are available.'), { status: 503 });
-  if(isOllamaCloudModel(model)&&(cloudMode==='local'||localOnlyIntent(objective)))throw Object.assign(new Error('The selected model runs in Ollama Cloud. Choose a local model for a local-only team task.'),{status:400});
+  if((isOllamaCloudModel(model)||isOllamaCloudModel(models.find(item=>item.name===model)))&&(cloudMode==='local'||localOnlyIntent(objective)))throw Object.assign(new Error('The selected model runs in Ollama Cloud. Choose a local model for a local-only team task.'),{status:400});
   const selectedBackend=localStatus.backends.find(item=>item.name.toLowerCase()===model.toLowerCase());
   if(selectedBackend&&!selectedBackend.backendOnline&&!['sol','astra'].includes(cloudMode))throw Object.assign(Error(selectedBackend.backendError),{status:503});
   if (!models.some(item => item.name === model)&&!cloudAvailable) throw Object.assign(new Error('Select an installed Ollama model or a registered local backend model.'), { status: 400 });
@@ -7687,7 +7688,7 @@ async function initializeIntegrationSetup(){
         const endpoint=new URL(config.embedding?.baseUrl),model=config.embedding?.model;
         if(endpoint.protocol!=='http:'||endpoint.hostname!=='127.0.0.1'||endpoint.username||endpoint.password||endpoint.pathname!=='/'||endpoint.search||endpoint.hash)throw Error('Knowledge embeddings require a plain local Ollama endpoint.');
         const request=async(route,body,timeout=10000)=>{const response=await fetch(endpoint.origin+route,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.any([ctx.signal,AbortSignal.timeout(timeout)])});if(!response.ok)throw Error('Ollama embedding setup returned HTTP '+response.status+'.');return response;};
-        const tags=await(await request('/api/tags')).json();const installed=tags.models?.find(item=>item.name===model&&!item.remote_model&&!item.remote_host);
+        const tags=await(await request('/api/tags')).json();const installed=tags.models?.find(item=>item.name===model&&!isOllamaCloudModel(item));
         if(!installed){if(model!=='nomic-embed-text:latest')return {ready:false,message:'The configured custom embedding model is missing. Install it in Ollama; its setting was preserved.'};ctx.emit({type:'status',message:'Installing the local nomic-embed-text dependency for document search.'});const response=await request('/api/pull',{model,stream:true},1800000);let pending='',completed=false;for await(const chunk of response.body){pending+=new TextDecoder().decode(chunk);let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end);pending=pending.slice(end+1);if(!line.trim())continue;const row=JSON.parse(line);if(row.error)throw Error(row.error);if(row.status==='success')completed=true;}}if(pending.trim()){const row=JSON.parse(pending);if(row.error)throw Error(row.error);completed=row.status==='success'||completed;}if(!completed)throw Error('The embedding model download did not report completion.');}
         const result=await(await request('/api/embed',{model,input:'Vanta local knowledge setup check.',keep_alive:0},120000)).json();if(!result.embeddings?.[0]?.length||result.embeddings[0].some(value=>!Number.isFinite(value)))throw Error('The local embedding dependency returned no valid vector.');return {ready:true,message:'Local embedding dependency installed and inference verified.'};
       }
