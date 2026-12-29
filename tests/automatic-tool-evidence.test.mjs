@@ -5,12 +5,12 @@ import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
 import {randomUUID} from 'node:crypto';
+import {PROJECT_SOURCE_READ_TOOLS as MISSING_PROJECT_READS} from '../tools/tool-sets.mjs';
 
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source=await readFile(path.join(root,'server.mjs'),'utf8');
 function actualFunction(start,end){const from=source.indexOf(start),to=source.indexOf(end,from);assert.ok(from>=0&&to>from,'The production controller function is available.');return source.slice(from,to);}
 const functions=[
- actualFunction('const MISSING_PROJECT_READS=', '\nfunction readableProjectInventory('),
  actualFunction('function pythonBuildActionFields(', '\nfunction pythonPipelineAction('),
  actualFunction('async function executeAgentToolRaw(', '\n\nawait mkdir(dataDir'),
  actualFunction('function teamActionRecord(', '\nfunction teamSuppliesRequiredInput('),
@@ -24,7 +24,7 @@ function receipt({verified=false,failure=false,buildId='original-build'}={}){
 
 function controller(commandResult){
  const workflowRuntime=new WeakMap(),calls=[];
- const context=vm.createContext({path,projectsDir:'E:\\Originals',teamJobs:new Map(),localEditInstance:null,BUILD_COMMANDS:new Set(['site_task','site_install','site_dev_start','python_project','python_environment','python_dependencies','python_build','python_smoke','python_benchmark','git_repository']),BUILD_MUTATIONS:new Set(['site_write','site_patch','python_ci_generate']),PYTHON_PIPELINE_NAMES:new Set(['python_project','python_environment','python_dependencies','python_build','python_smoke','python_benchmark','git_repository']),workflowRuntime,parseToolArguments:value=>value,projectCliArguments:value=>value||[],siteSlug:value=>value,projectCommand:async(...args)=>{calls.push(args);return commandResult;},projectCommandFailure:value=>'Project command failed: '+(value||'No diagnostic output was captured.'),computerActionFields:()=>({}),addWorkflowBlocker:(workflow,code,message)=>workflow.blockers.push({code,message})});
+ const context=vm.createContext({MISSING_PROJECT_READS,path,projectsDir:'E:\\Originals',teamJobs:new Map(),localEditInstance:null,BUILD_COMMANDS:new Set(['site_task','site_install','site_dev_start','python_project','python_environment','python_dependencies','python_build','python_smoke','python_benchmark','git_repository']),BUILD_MUTATIONS:new Set(['site_write','site_patch','python_ci_generate']),PYTHON_PIPELINE_NAMES:new Set(['python_project','python_environment','python_dependencies','python_build','python_smoke','python_benchmark','git_repository']),workflowRuntime,parseToolArguments:value=>value,projectCliArguments:value=>value||[],siteSlug:value=>value,projectCommand:async(...args)=>{calls.push(args);return commandResult;},projectCommandFailure:value=>'Project command failed: '+(value||'No diagnostic output was captured.'),computerActionFields:()=>({}),addWorkflowBlocker:(workflow,code,message)=>workflow.blockers.push({code,message})});
  vm.runInContext(functions.join('\n'),context,{filename:'actual-vanta-controller-boundaries.mjs'});
  context.randomUUID=randomUUID;context.LOCAL_PATH_TOOL_NAMES=new Set();
  return {context,calls,workflowRuntime};

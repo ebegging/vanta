@@ -1,6 +1,6 @@
+import {PROJECT_SOURCE_READ_TOOLS as MISSING_READ_TOOLS,FAILED_CALL_READ_ONLY_TOOLS as READ_ONLY_TOOLS} from './tool-sets.mjs';
 import {createHash} from 'node:crypto';
 
-const MISSING_READ_TOOLS=new Set(['site_read','site_excerpt','site_grep']);
 
 /** Negative observations are task-local and revision-bound. The caller must
  * freshly validate path safety and absence before check(), including paths
@@ -48,13 +48,6 @@ export function createMissingFileReadGuard(){
 }
 
 const PATH_KEYS=new Set(['file','path','folder','directory']);
-const READ_ONLY_TOOLS=new Set([
-  'site_list','site_files','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status','site_archive_list',
-  'local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find',
-  'local_fs_list','local_fs_open','file_list','file_read',
-  'desktop_windows','desktop_snapshot','desktop_inspect','browser_screen','browser_recall',
-  'search_web','read_web_page','research_lookup','research_read','codex_status','noca_status','noca_schema','integration_status','knowledge_collections','knowledge_search'
-]);
 const STATE_CHANGING_TOOLS=new Set([
   'site_create','site_write','site_patch','site_clone','site_import_source','site_install','site_task','site_dev_start','site_package',
   'file_write','local_file_write','local_file_patch','local_file_data_import','local_file_android',

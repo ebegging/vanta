@@ -1,3 +1,4 @@
+import {PROJECT_SOURCE_READ_TOOLS} from './tool-sets.mjs';
 import path from 'node:path';
 import {lstat,readdir,realpath} from 'node:fs/promises';
 import {createHash,randomUUID} from 'node:crypto';
@@ -33,7 +34,7 @@ export function successfulInspection(result){
 // Inventories, runtime status, archives and generated paths need their own
 // dependency fingerprint rather than borrowing the source revision.
 export function sourceInspectionKey(name,args,state){
- if(!['site_read','site_excerpt','site_grep'].includes(name)||!state?.projectId||!state.revision||args.project!==state.project)return null;
+ if(!PROJECT_SOURCE_READ_TOOLS.has(name)||!state?.projectId||!state.revision||args.project!==state.project)return null;
  const file=String(args.file??'').replaceAll('\\','/').replace(/^\.\//,'');
  if(!file||file.split('/').some(part=>!part||part==='.'||part==='..')||!state.files?.some(item=>item.path===file))return null;
  return {tool:name,args,projectId:state.projectId,projectType:state.projectType,revision:state.revision};

@@ -1,7 +1,7 @@
+import {LOCAL_WORK_INSPECTION_TOOLS as INSPECTIONS} from './tool-sets.mjs';
 import {createHash} from 'node:crypto';
 import {archiveLocalRecoveryMetadata,compactLocalRecoveryContextMessage} from './local-tool-recovery.mjs';
 
-const INSPECTIONS=new Set(['site_list','site_files','site_path_status','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status','local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read','local_fs_list','local_fs_open']);
 const MUTATIONS=new Set(['site_create','site_write','site_patch','local_file_write','local_file_patch','file_write']);
 const ORIGINAL_TEXT_TOOLS=new Set(['local_file_read','local_file_write','local_file_patch']);
 const ORIGINAL_TOOLS=new Set([...ORIGINAL_TEXT_TOOLS,'local_file_open','local_file_list','local_file_inspect','local_file_archive_list','local_file_archive_find']);

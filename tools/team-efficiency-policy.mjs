@@ -1,9 +1,8 @@
+import {INSPECTION_ROLE_READ_TOOLS as reads} from './tool-sets.mjs';
 // Inspection roles hand execution to the implementation/testing stages. This
 // scopes advertised tools and the dispatch check; it never expands task consent.
 export const inspectionRole=role=>['orchestrator','researcher','reviewer'].includes(role);
-const reads=new Set(['task_requirements','team_review','site_list','site_files','site_path_status','site_read','site_grep','site_excerpt','site_inspect','site_search','site_command_logs','site_status','site_dev_status','site_archive_list','codex_status','file_list','file_read','local_file_list','local_file_open','local_file_inspect','local_file_archive_list','local_file_archive_find','local_fs_list','local_fs_open','desktop_windows','desktop_snapshot','desktop_inspect','browser_screen','search_web','read_web_page','research_scrape','research_read','research_lookup','knowledge_search','knowledge_read','coding_agent_status','cloudflare_status','cloudflare_dns_list','cloudflare_zone_status']);
 const actions={python_project:['inspect'],python_environment:['status'],git_repository:['status','diff','log'],local_file_android:['inspect'],local_file_data_import:['inspect']};
-for(const name of ['research_inspect','research_tables','research_changes','integration_status','knowledge_collections','noca_schema','cloudflare_projects','cloudflare_dns_inspect','cloudflare_migration_status','cloudflare_registrar_check','cloudflare_registrar_status','cloudflare_dns_records','cloudflare_preflight','cloudflare_deployment_status','cloudflare_domain_status'])reads.add(name);
 export function scopeRoleTools(tools,role){
  if(!inspectionRole(role))return tools;
  return tools.filter(tool=>reads.has(tool.function.name)||actions[tool.function.name]).map(tool=>{

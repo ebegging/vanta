@@ -1,6 +1,7 @@
+export {PARALLEL_READ_TOOLS} from './tool-sets.mjs';
+import {PARALLEL_READ_TOOLS} from './tool-sets.mjs';
 // Concurrent observations, ordered consumption. Anything not explicitly listed
 // is a barrier: commands, edits and shared browser/desktop sessions stay ordered.
-export const PARALLEL_READ_TOOLS=new Set(['site_files','site_read','site_grep','site_excerpt','local_file_list','local_file_open','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read','search_web','read_web_page']);
 function targetKey(call){
  let args=call.function.arguments;try{if(typeof args==='string')args=JSON.parse(args);}catch{return JSON.stringify(call.function);}
  if(!args||typeof args!=='object')return JSON.stringify(call.function);

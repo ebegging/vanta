@@ -1,3 +1,4 @@
+import {PROJECT_SOURCE_READ_TOOLS as MISSING_PROJECT_READS,SITE_FILE_ARGUMENT_TOOLS,PROJECT_CONTEXT_READ_TOOLS as PROJECT_CONTEXT_READS,IDENTICAL_RESULT_READ_TOOLS,promptAuthoringReadTools} from './tools/tool-sets.mjs';
 import {analysisRoleFocus,analysisHandoff,analysisResult} from './tools/analysis-handoff.mjs';
 import {explainRun,outcomeText} from './tools/run-outcome.mjs';
 import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tools/resource-feasibility.mjs';
@@ -233,8 +234,7 @@ function selectAdaptiveContext(needed,tiers,previous,floor=0){
   return smallerCount>=2?{context:desired,smallerCount:0,decision:'released-unused-context'}:{context:Math.min(prior.context,tiers.at(-1)),smallerCount,decision:'preserve-prompt-cache'};
 }
 function referenceIdenticalRead(messages,message){
-  const reads=new Set(['site_archive_list','site_inspect','site_search','site_command_logs','site_files','site_path_status','site_read','site_grep','site_excerpt','local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read']);
-  if(!reads.has(message.tool_name)||message.images?.length||typeof message.content!=='string'||message.content.length<1024)return message;
+  if(!IDENTICAL_RESULT_READ_TOOLS.has(message.tool_name)||message.images?.length||typeof message.content!=='string'||message.content.length<1024)return message;
   let value;try{value=JSON.parse(message.content);}catch{return message;}
   if(value?.success===false||value?.error||value?.recoverable)return message;
   const index=messages.findIndex(prior=>prior.role==='tool'&&prior.tool_name===message.tool_name&&prior.content===message.content&&!prior.images?.length);
@@ -2051,8 +2051,6 @@ function siteSlug(value) {
   if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9-]{0,49}$/.test(value)) throw new Error('Project must be a lowercase slug (letters, digits, hyphens).');
   return value;
 }
-const SITE_FILE_ARGUMENT_TOOLS=new Set(['site_archive_list','site_read','site_write','site_patch','site_grep','site_excerpt']);
-const PROJECT_CONTEXT_READS=new Set(['site_archive_list','site_files','site_path_status','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status']);
 const PROJECT_CREATION_TOOLS=new Set(['site_create','site_clone','site_import_source']);
 const PROJECT_EXAMPLE_NAMES=new Set(['my-app','my-website','example-project']);
 const projectSlugPattern=/^[a-z0-9][a-z0-9-]{0,49}$/;
@@ -3868,7 +3866,6 @@ async function managedProjectStart(project,script,signal,cliArgs=[]){
 let projectPolicyInstance;
 const projectInspectionReuse=createInspectionReuse();
 const missingFileReads=createMissingFileReadGuard();
-const MISSING_PROJECT_READS=new Set(['site_read','site_excerpt','site_grep']);
 function readableProjectInventory(state){
  const paths=state.files.map(item=>item.path).filter(file=>{
   try{safeRelativeFile(file);assertProjectTextPath(file);return !file.split('/').some(part=>isCredentialFileName(part)||['node_modules','dist','build','coverage','backups','venv','__pycache__'].includes(part.toLowerCase()));}catch{return false;}
@@ -4974,7 +4971,7 @@ function promptAuthoringRequest(content){
   return true;
 }
 function promptAuthoringTools(tools){
-  const reads=new Set(['codex_status','site_list','site_files','site_archive_list','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status','local_file_list','local_file_open','local_file_read','local_file_inspect','local_file_archive_list','local_file_archive_find','file_list','file_read',...LOCAL_PATH_TOOL_NAMES,...LOCAL_INTEGRATION_READ_NAMES,'noca_status','search_web','read_web_page','research_lookup','research_read',...RESEARCH_EVIDENCE_NAMES]);
+  const reads=promptAuthoringReadTools(LOCAL_PATH_TOOL_NAMES,LOCAL_INTEGRATION_READ_NAMES,RESEARCH_EVIDENCE_NAMES);
   const actions={git_repository:['status','diff','log'],python_environment:['status'],python_project:['inspect'],local_file_android:['inspect'],local_file_data_import:['inspect']};
   return (tools||[]).flatMap(tool=>reads.has(tool.function.name)?[tool]:actions[tool.function.name]?[{...tool,function:{...tool.function,parameters:{...tool.function.parameters,properties:{...tool.function.parameters.properties,action:{type:'string',enum:actions[tool.function.name]}}}}}]:[]);
 }

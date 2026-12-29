@@ -1,9 +1,9 @@
+import {PROJECT_SOURCE_READ_TOOLS as sourceReadTools} from './tool-sets.mjs';
 import {randomUUID} from 'node:crypto';
 import {SOURCE_EVIDENCE_CATEGORIES} from './project-execution-policy.mjs';
 import {auditRequirements} from './task-requirements.mjs';
 
 const labels={source_syntax:'Source and syntax',pure_function_tests:'Pure-function tests',browser_rendering:'Browser rendering and console',application_behavior:'Application behavior',package_verification:'Package verification'};
-const sourceReadTools=new Set(['site_read','site_excerpt','site_grep']);
 const nativePackageRequested=text=>/\b(?:exe|executables?|pyinstaller|cx[_ -]?freeze|nuitka)\b/i.test(text)&&!/\b(?:no|without|do not|don't)\s+(?:(?:build|create|generate)\s+|an?\s+)?(?:exe|executables?)\b/i.test(text);
 export function sourceArchiveRequested(text){
  const input=String(text||'');
