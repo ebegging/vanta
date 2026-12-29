@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const PROTOCOL='vanta-local-instance-v1';
 const SHA=/^[a-f0-9]{64}$/i,BUILD=/^[a-f0-9]{20}$/i,UUID=/^[a-f0-9-]{36}$/i;
-export const SELF_UPDATE_PUBLIC_FILES=Object.freeze(['public/index.html','public/app.js','public/styles.css','public/activity.js','public/activity.css','public/change-reports.js','public/change-reports.css','public/project-hub.js','public/project-hub.css','public/codex-continuation.js','public/codex-continuation.css','public/teams.js','public/research.js','public/favicon.svg']);
+export const SELF_UPDATE_PUBLIC_FILES=Object.freeze(['public/index.html','public/app.js','public/styles.css','public/activity.js','public/activity.css','public/change-reports.js','public/change-reports.css','public/project-hub.js','public/project-hub.css','public/codex-continuation.js','public/codex-continuation.css','public/teams.js','public/local-performance-benchmark.js','public/research.js','public/favicon.svg']);
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const alive=pid=>{try{process.kill(pid,0);return true;}catch(error){return error.code==='EPERM';}};

@@ -3904,6 +3904,19 @@ async function originalBehavior(task,args,signal){
  const resolved=await(await localFileRegistry()).resolve(item.id,'',{directory:true});
  return await receiptOperation(task,'local_behavior_test',args,()=>verifyBehaviorContract({folder:resolved.full,url:args.url,contract:args.contract,signal}));
 }
+let localPerformanceBenchmarkPromise,localPerformanceBenchmarkInstance;
+async function localPerformanceBenchmarks(){
+ return localPerformanceBenchmarkPromise??=import('./tools/local-performance-benchmark.mjs').then(({createLocalPerformanceBenchmark})=>localPerformanceBenchmarkInstance=createLocalPerformanceBenchmark({
+  dataDir,ollamaBase,
+  isBusy:()=>{
+   const {performanceBenchmarks,requests,...work}=instanceBusy(),gpu=gpuHandoffInstance?.status();
+   return Object.values(work).some(Boolean)||requests>1||activeInference>0||inferenceQueue.length>0||Boolean(gpu?.active||gpu?.queued||gpu?.preparing);
+  },
+  acquire:(signal,model)=>acquireLocalInference({provider:'ollama',model},signal),
+  hardware:async()=>{const gpu=await gpuStatus(),hardware=detectedHardware(gpu);return {buildId:instance.buildId,nodeVersion:process.version,hardware,hardwareFingerprint:createHash('sha256').update(JSON.stringify(hardware)).digest('hex')};},
+  sampleResources:async()=>({systemRamUsedBytes:os.totalmem()-os.freemem(),systemRamTotalBytes:os.totalmem(),appRssBytes:process.memoryUsage().rss,gpu:await gpuStatus()})
+ }));
+}
 let workflowEvaluationInstance;
 async function workflowEvaluations(){
  if(workflowEvaluationInstance)return workflowEvaluationInstance;
@@ -4114,10 +4127,10 @@ async function status(res) {
     performance: {
       configuredHardware:detectedHardware(gpu.status === 'fulfilled' ? gpu.value : null),
       detected:detectedHardware(gpu.status === 'fulfilled' ? gpu.value : null),
-      profiles:PERFORMANCE_PROFILES, defaultProfile:DEFAULT_PROFILE,defaultMode:'auto',defaultContextMode:'max',hardwareFingerprint:performanceHardwareFingerprint,tuning:measuredModelTuning,automatic:{enabledByDefault:true,models:Object.fromEntries(models.map(model=>[model.name,automaticPerformanceFor(model.name,model)]))},
+      profiles:PERFORMANCE_PROFILES, defaultProfile:DEFAULT_PROFILE,defaultMode:'auto',defaultContextMode:'adaptive',hardwareFingerprint:performanceHardwareFingerprint,tuning:measuredModelTuning,automatic:{enabledByDefault:true,models:Object.fromEntries(models.map(model=>[model.name,automaticPerformanceFor(model.name,model)]))},
       inference:{active:activeInference,waiting:inferenceQueue.length,max:MAX_INFERENCE,localIdleTimeoutMs:MODEL_IDLE_TIMEOUT_MS??DEFAULT_LOCAL_MODEL_IDLE_TIMEOUT_MS,localWaitPolicy:MODEL_IDLE_TIMEOUT_MS===null?'checkpoint-timeout':MODEL_IDLE_TIMEOUT_MS?'configured-timeout':'wait-until-stop',idleReportMs:MODEL_IDLE_REPORT_MS},
       teamParallel:MAX_TEAM_JOBS,buildWorkers:BUILD_WORKERS,
-      ollamaInstructions:'Chat and team context defaults to the model-reported maximum when available. Auto fit and manual sizes remain selectable. Maximum context can use substantially more RAM/VRAM; actual allocation and speed depend on the runtime. One Vanta inference slot remains the default. Ollama service changes require restarting Ollama.'
+      ollamaInstructions:'Chat and team context defaults to adaptive sizing for the current request, within the model-reported limit. Maximum context, Auto fit and manual sizes remain selectable. Larger contexts can use substantially more RAM/VRAM; actual allocation and speed depend on the runtime. One Vanta inference slot remains the default. Ollama service changes require restarting Ollama.'
     },
     upgrades: {visualAudit:'bundled Chromium + local Ollama vision',documentationCrawler:'public JS-rendered documentation; local Markdown + embeddings',speculative:configuredSpeculativeState()},
     web: { available: true, provider: process.env.BRAVE_SEARCH_API_KEY?.trim() ? 'Brave Search (fallback: public search)' : 'Public search (no API key)' },
@@ -6151,6 +6164,7 @@ TEAM_SOURCE_FILES.push('tools/project-execution-policy.mjs','tools/project-compl
 TEAM_SOURCE_FILES.push('tools/analysis-handoff.mjs','tools/resource-feasibility.mjs','tools/run-outcome.mjs','tools/run-control.mjs','tools/generation-progress.mjs','tools/failed-call-guard.mjs','tools/preference-tool-schemas.mjs');
 TEAM_SOURCE_FILES.push('tools/preference-context-store.mjs','tools/team-efficiency-policy.mjs','tools/poll-response.mjs');
 TEAM_SOURCE_FILES.push('tools/adaptive-simple-task.mjs','tools/inspection-reuse.mjs');
+TEAM_SOURCE_FILES.push('tools/local-performance-benchmark.mjs','public/local-performance-benchmark.js');
 const TEAM_FILE = path.join(dataDir, 'agent-teams.json');
 const TEAM_MEMORY_FILE = path.join(dataDir, 'agent-memory.json');
 const TEAM_BACKUPS = path.join(dataDir, 'upgrade-backups');
@@ -7532,7 +7546,7 @@ async function researchLab(){
   return captchaLabPromise;
 }
 let integrationSetupInstance;
-function instanceBusy(){return {modelEvaluations:workflowEvaluationInstance?.active?1:0,setup:integrationSetupInstance?.busy()||0,codingAgents:codingHarnessInstance?.busy?.()||0,knowledge:knowledgeInstance?.busy?.()||0,noca:nocaInstance?.busy?.()||0,codex:codexContinuationService?.busy()||codexChatRelayService?.busy()?1:0,pythonBuilds:[...pythonPipelineJobs.values()].filter(job=>job.status==='running').length,chats:active.size,teams:teamJobs.size,queued:teamStore.tasks.filter(task=>task.status==='queued').length,updates:sourceUpdateJob?1:0,research:captchaLab?.busy()||0,requests:activeApiMutations,pickers:nativePickerInstance?.nativePickerStatus().active?1:0,browserHandoffs:interactiveBrowsers.get(MANAGED_BROWSER_KEY)?.authCheckpoint?.required?1:0,visibleBrowsers:interactiveBrowsers.has(MANAGED_BROWSER_KEY)?1:0};}
+function instanceBusy(){return {modelEvaluations:workflowEvaluationInstance?.active?1:0,performanceBenchmarks:localPerformanceBenchmarkInstance?.active?1:0,setup:integrationSetupInstance?.busy()||0,codingAgents:codingHarnessInstance?.busy?.()||0,knowledge:knowledgeInstance?.busy?.()||0,noca:nocaInstance?.busy?.()||0,codex:codexContinuationService?.busy()||codexChatRelayService?.busy()?1:0,pythonBuilds:[...pythonPipelineJobs.values()].filter(job=>job.status==='running').length,chats:active.size,teams:teamJobs.size,queued:teamStore.tasks.filter(task=>task.status==='queued').length,updates:sourceUpdateJob?1:0,research:captchaLab?.busy()||0,requests:activeApiMutations,pickers:nativePickerInstance?.nativePickerStatus().active?1:0,browserHandoffs:interactiveBrowsers.get(MANAGED_BROWSER_KEY)?.authCheckpoint?.required?1:0,visibleBrowsers:interactiveBrowsers.has(MANAGED_BROWSER_KEY)?1:0};}
 async function initializeIntegrationSetup(){
   const {createIntegrationSetup}=await import('./tools/integration-setup.mjs'),{createSetupInventory}=await import('./tools/integration-setup-inventory.mjs');
   const inspectComponents=createSetupInventory({home:root,sourceRoot,nodeBinary,npmCli:process.env.VANTA_NPM_CLI,codingStatus:async()=> (await codingHarnesses()).status(),knowledgeStatus:async()=> (await knowledgeServices()).status({signal:AbortSignal.timeout(10000)}),nocaStatus:async()=> (await nocaController()).status()});
@@ -7572,6 +7586,7 @@ const staticFiles = {
   '/codex-continuation.js': ['codex-continuation.js', 'text/javascript; charset=utf-8'],
   '/codex-continuation.css': ['codex-continuation.css', 'text/css; charset=utf-8'],
   '/teams.js': ['teams.js', 'text/javascript; charset=utf-8'],
+  '/local-performance-benchmark.js': ['local-performance-benchmark.js', 'text/javascript; charset=utf-8'],
   '/research.js': ['research.js', 'text/javascript; charset=utf-8'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml']
 };
@@ -7594,7 +7609,7 @@ async function serveStatic(res, pathname) {
   } catch { fail(res, 404, 'Not found.'); }
 }
 
-function shutdownPower(){captchaLab?.shutdown();for(const key of [...interactiveBrowsers.keys()])closeInteractiveBrowser(key);void stopSpeculative();unpublishAllSites();for(const item of devServers.values())killChildTree(item.child);const picker=nativePickerInstance?.nativePickerStatus();return Promise.all([integrationSetupInstance?.shutdown(),codingHarnessInstance?.shutdown(),knowledgeInstance?.shutdown(),nocaInstance?.stop({force:true}),codexContinuationService?.shutdown(),codexChatRelayService?.shutdown(),picker?.active?nativePickerInstance.cancelNativePicker(picker.requestId):undefined]);}
+function shutdownPower(){captchaLab?.shutdown();for(const key of [...interactiveBrowsers.keys()])closeInteractiveBrowser(key);void stopSpeculative();unpublishAllSites();for(const item of devServers.values())killChildTree(item.child);const picker=nativePickerInstance?.nativePickerStatus();return Promise.all([localPerformanceBenchmarkInstance?.shutdown(),integrationSetupInstance?.shutdown(),codingHarnessInstance?.shutdown(),knowledgeInstance?.shutdown(),nocaInstance?.stop({force:true}),codexContinuationService?.shutdown(),codexChatRelayService?.shutdown(),picker?.active?nativePickerInstance.cancelNativePicker(picker.requestId):undefined]);}
 shutdownHook=shutdownPower;
 integrationSetupInstance=await initializeIntegrationSetup();
 if(process.send&&!process.connected)stopInstance();
@@ -7619,6 +7634,7 @@ server.on('request',async (req, res) => {
 
   try {
     if(req.method==='GET'&&pathname==='/api/instance')return json(res,200,{...instance,busy:instanceBusy()});
+    if(mutation&&localPerformanceBenchmarkInstance?.active&&!/^\/api\/performance-benchmarks\/[a-f0-9-]{36}\/stop$/i.test(pathname))return fail(res,409,'A controlled local benchmark is running. Finish or cancel it before starting other work or changing settings.');
     if((mutation||pathname==='/api/local-integrations/knowledge/collections')&&integrationSetupInstance.busy()&&!/^\/api\/local-integrations\/setup(?:\/jobs\/[a-f0-9-]+\/cancel)?$/.test(pathname))return fail(res,409,'Local integration setup is active. Finish or cancel it before starting other work or changing configuration.');
     if(req.method==='POST'&&pathname==='/api/instance/shutdown'){
       if(req.headers.authorization!=='Bearer '+instanceControlToken)return fail(res,403,'Updater authentication failed.');
@@ -7812,6 +7828,19 @@ server.on('request',async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/speculative/stop') return json(res,200,await stopSpeculative());
     if (req.method === 'GET' && pathname === '/api/projects') return json(res, 200, await listSites());
 
+    if(pathname==='/api/performance-benchmarks'){
+      const service=await localPerformanceBenchmarks();
+      if(req.method==='GET')return json(res,200,{runs:await service.list()});
+      if(req.method==='POST'){
+        if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return fail(res,415,'Benchmark controls require a JSON request.');
+        return json(res,201,{run:await service.start(await bodyJson(req))});
+      }
+    }
+    const benchmarkStop=pathname.match(/^\/api\/performance-benchmarks\/([a-f0-9-]{36})\/stop$/i);
+    if(req.method==='POST'&&benchmarkStop){
+      if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return fail(res,415,'Benchmark controls require a JSON request.');
+      await bodyJson(req);return json(res,200,await(await localPerformanceBenchmarks()).stop(benchmarkStop[1]));
+    }
     if(pathname==='/api/workflow-evaluations'){
       const service=await workflowEvaluations();
       if(req.method==='GET')return json(res,200,{runs:await service.list()});

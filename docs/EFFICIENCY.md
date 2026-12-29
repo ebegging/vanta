@@ -26,4 +26,6 @@ Unchanged team-list polls reuse serialized response bytes and their ETag. Saves,
 
 These reduce avoidable orchestration, serialization and display work. They do not establish a particular model speedup. Model comparisons require controlled cold/warm runs on the same hardware, context settings and correctness checks.
 
+Agent Teams includes a [local inference benchmark](LOCAL-PERFORMANCE-BENCHMARK.md) with paired cold/warm trials, exact fixture checks, response timing and sampled RAM/VRAM. Reports retain failed trials and the measured model/settings. This measures fixed inference workloads; it does not establish full agent-workflow performance or automatically change saved tuning.
+
 GitHub distributes source changes. Existing installations need a rebuilt and verified executable to run them.

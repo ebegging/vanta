@@ -143,6 +143,21 @@
               <button id="team-submit" class="team-start" type="submit"><svg><use href="#i-spark"/></svg> Start six-agent workflow</button>
             </form>
             <section class="team-memory-panel"><h2>Local model evaluation</h2><p class="team-help">Run three isolated tasks with the selected local model: Node repair, Python repair and form persistence. Real six-role decisions, independent checks, 16K context, thinking off and a ten-minute deadline per case. Your existing projects and normal model settings stay unchanged.</p><button id="evaluation-start" type="button" class="team-action">Evaluate selected local model</button><button id="evaluation-refresh" type="button" class="team-action">Refresh results</button><div id="evaluation-results" aria-live="polite"></div></section>
+            <section id="performance-benchmark-panel" class="team-memory-panel" aria-labelledby="performance-benchmark-heading">
+              <h2 id="performance-benchmark-heading">Local inference benchmark</h2>
+              <p class="team-help">Measure the selected local Ollama model on three fixed, checked fixtures, with separate cold and warm trials. These results describe these fixtures, not reliability on arbitrary tasks. Normal model settings stay unchanged. Reports stay on this PC.</p>
+              <p id="performance-benchmark-model" class="team-help">Select a local Ollama model.</p>
+              <label for="performance-benchmark-context">Benchmark context capacity</label>
+              <select id="performance-benchmark-context" class="team-field"><option value="4096">4K</option><option value="8192">8K</option><option value="16384" selected>16K</option><option value="32768">32K</option></select>
+              <p class="team-help">Sets context capacity; fixed prompts do not fill it or measure full-task speed.</p>
+              <label for="performance-benchmark-repetitions">Repetitions per fixture and phase</label>
+              <select id="performance-benchmark-repetitions" class="team-field"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option></select>
+              <div class="team-actions"><button id="performance-benchmark-start" type="button" class="team-action">Benchmark selected local model</button><button id="performance-benchmark-refresh" type="button" class="team-action">Refresh benchmarks</button><button id="performance-benchmark-stop" type="button" class="team-action" hidden>Cancel benchmark</button></div>
+              <p class="team-help">Run while other inference is idle. Cold trials unload the selected model from Ollama; operating-system file caches remain. Warm trials reuse the loaded model. This can change which model is loaded. Cancellation stops the current inference request.</p>
+              <p id="performance-benchmark-status" role="status" aria-live="polite" aria-atomic="true">No benchmark loaded.</p>
+              <p id="performance-benchmark-error" role="alert" hidden></p>
+              <div id="performance-benchmark-results"></div>
+            </section>
             <section class="team-list-section"><div class="teams-panel-heading"><h2>Team tasks</h2><span id="team-workspace-status">No tasks</span></div><div id="teams-task-list" class="teams-task-list"></div></section>
           </div>
           <div class="teams-right"><section id="teams-detail" class="teams-detail"><div class="team-empty">Select a team task to inspect its workflow.</div></section><details class="team-memory-panel"><summary id="team-memory-heading">Persistent project memory</summary><div id="team-memory"></div></details></div>
@@ -396,6 +411,7 @@
   <script src="/change-reports.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/teams.js" defer></script>
+  <script src="/local-performance-benchmark.js" defer></script>
   <script src="/research.js" defer></script>
   <dialog id="project-hub-dialog" class="project-hub-dialog" aria-labelledby="project-hub-title"></dialog>
   <script src="/project-hub.js" defer></script>
