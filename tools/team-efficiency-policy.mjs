@@ -24,7 +24,7 @@ export function roleSkipReason(task,role,current){
  if(task.type!=='project'||role!=='improver'||!current?.revision||!task.review||task.review.projectId!==current.projectId||task.review.revision!==current.revision||!Array.isArray(task.review.findings)||task.review.findings.length!==0)return null;
  const audit=task.projectEvidence;
  if(task.validation?.passed!==true||task.validation.sourceRevision!==current.revision||task.validation.sourceStable!==true||task.validation.failures?.length||task.validation.skipped?.length||!audit?.requirementsMet||audit.sourceRevision!==current.revision||audit.projectId!==current.projectId||!audit.categories?.some(item=>item.required&&item.status==='verified'))return null;
- if((task.actions||[]).some(action=>(action.success===false||action.error||action.recoverable)&&action.recovery?.status!=='recovered'))return null;
+ if((task.actions||[]).some(action=>(action.success===false||action.error||action.recoverable)&&action.recovery?.status!=='recovered'&&!(action.code==='TEAM_ROLE_HANDOFF'&&action.handoff?.pending===false)))return null;
  return 'Reviewer explicitly recorded zero findings; required checks have current source and artifact evidence. No additional implementation stage was run. Final verification still follows.';
 }
 export function currentEvidenceHandoff(task,current,artifactHashes={}){

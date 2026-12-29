@@ -382,6 +382,49 @@ async function retryFixtureTask(f,project){
 }
 const latestRetryResult=body=>JSON.parse(body.messages.findLast(item=>item.role==='tool').content);
 
+for(const writer of ['file_write','site_write'])test('write argument recovery and current check reuse finish the team without unnecessary improvement using '+writer,async t=>{
+ const content='value = 3\n',observed=[];
+ const f=await fixture(t,({role,roleAttempt,project,body,finish})=>{
+  const call=(name,args)=>finish('',[{function:{name,arguments:args}}]);
+  if(role==='Orchestrator'&&roleAttempt===1)return call('file_write',{file:'main.py',content});
+  if(role==='Researcher'&&roleAttempt===1)return call('file_write',{file:content});
+  if(role==='Researcher'&&roleAttempt===2){const r=latestRetryResult(body);assert.equal(r.code,'FILE_WRITE_ARGUMENTS');assert.equal(r.handoff,undefined);observed.push(r);}
+  if(role==='Coding agent'){
+   if(roleAttempt===1)return call('file_write',{file:content});
+   if(roleAttempt===2){assert.equal(latestRetryResult(body).code,'FILE_WRITE_ARGUMENTS');return call(writer,{project,file:'main.py',content});}
+  }
+  if(role==='Testing agent'&&roleAttempt===1)return call('site_task',{project,script:'test'});
+  if(role==='Review agent'){
+   if(roleAttempt===1)return call('file_list',{path:'.'});
+   if(roleAttempt===2){assert.ok(!latestRetryResult(body).error,JSON.stringify(latestRetryResult(body)));return call('site_task',{project,script:'test'});}
+   if(roleAttempt===3){const r=latestRetryResult(body);assert.equal(r.status,'evidence_reused');assert.equal(r.executed,false);observed.push(r);return call('team_review',{findings:[]});}
+  }
+  finish(role+': retain the actual execution evidence.');
+ });
+ const project='write-recovery',folder=path.join(f.root,'projects',project);await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 2\n');await writeFile(path.join(folder,'test_value.py'),'import unittest\nfrom main import value\nclass ValueTest(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(value, 3)\n');
+ const result=await f.chat({content:'Use six agents to fix the existing Python project write-recovery. Correct main.py value to 3, run the existing unit tests and review the result.',systemInstructions:'Use six agents.',computer:true,run:true,web:false});
+ assert.ok(result.saved.team?.id,result.response.text);const task=(await f.api('/api/teams/'+result.saved.team.id)).data.task;
+ assert.equal(task.status,'completed',task.error||JSON.stringify(task.validation));assert.equal(observed.length,2);assert.equal(task.steps.find(step=>step.id==='improver').status,'skipped');assert.ok(!f.calls.some(call=>call.role==='Improvement agent'));
+ const invalid=task.actions.filter(a=>a.code==='FILE_WRITE_ARGUMENTS');assert.equal(invalid.length,2);for(const a of invalid){assert.equal(a.success,false);assert.equal(a.file,null);assert.equal(a.recovery.classification,'corrected_write_arguments');}
+ const handoff=task.actions.find(a=>a.code==='TEAM_ROLE_HANDOFF');assert.equal(handoff.handoff.pending,false);assert.equal(handoff.success,false);
+ // Vanta also performs mandatory source/final checks. The reviewer itself must
+ // only read one existing receipt, with no fabricated execution or extra turn.
+ const reviewChecks=task.actions.filter(a=>a.tool==='site_task'&&a.agentRole==='reviewer');assert.equal(reviewChecks.length,1);assert.equal(reviewChecks[0].executed,false);assert.equal(reviewChecks[0].executionEvidence,undefined);assert.ok(task.actions.some(a=>a.executionEvidence?.executed&&a.executionEvidence.id===reviewChecks[0].evidenceReuse.receiptId));
+ assert.equal(await readFile(path.join(folder,'main.py'),'utf8'),content);assert.equal(task.pendingToolActions.length,0);assert.equal(task.validation.passed,true);assert.equal(f.cloudCalls.length,0);
+});
+
+test('review cannot reuse a test receipt after source changes and hands off a real recheck',async t=>{
+ let folder;const f=await fixture(t,async({role,roleAttempt,project,finish})=>{
+  if(role==='Testing agent'&&roleAttempt===1)return finish('',[{function:{name:'site_task',arguments:{project,script:'test'}}}]);
+  if(role==='Review agent'&&roleAttempt===1){await writeFile(path.join(folder,'main.py'),'value = 4\n');return finish('',[{function:{name:'site_task',arguments:{project,script:'test'}}}]);}
+  if(role==='Improvement agent'&&roleAttempt===1)return finish('',[{function:{name:'site_task',arguments:{project,script:'test'}}}]);
+  finish(role+': report actual evidence only.');
+ });
+ const project='changed-check';folder=path.join(f.root,'projects',project);await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 3\n');await writeFile(path.join(folder,'test_value.py'),'import unittest\nfrom main import value\nclass ValueTest(unittest.TestCase):\n def test_value(self):\n  self.assertIsInstance(value, int)\n');
+ const task=await retryFixtureTask(f,project);const review=task.actions.find(a=>a.agentRole==='reviewer'&&a.tool==='site_task');assert.equal(review.code,'TEAM_ROLE_HANDOFF');assert.equal(review.evidenceReuse,undefined);assert.equal(review.executed,false);assert.ok(task.actions.some(a=>a.agentRole==='improver'&&a.tool==='site_task'&&a.executionEvidence?.executed));
+ assert.notEqual(task.steps.find(s=>s.id==='improver').status,'skipped');assert.equal(f.cloudCalls.length,0);
+});
+
 for(const {external,parent} of [{external:false,parent:false},{external:true,parent:true},{external:false,parent:true}])test('Git prerequisite retries block until '+(external?'external git init resolves needs_context':parent?'the agent initializes its nested project':'the agent initializes a non-git project'),async t=>{
  let folder;const results=[];
  const f=await fixture(t,async({role,roleAttempt,body,project,finish})=>{

@@ -3,6 +3,7 @@ import {explainRun,outcomeText} from './tools/run-outcome.mjs';
 import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tools/resource-feasibility.mjs';
 import {createGenerationProgress} from './tools/generation-progress.mjs';
 import {createFailedCallGuard,createMissingFileReadGuard,teamFailedCheckHandoff} from './tools/failed-call-guard.mjs';
+import {fileWriteArgumentProblem,reusableProjectCheck} from './tools/project-tool-recovery.mjs';
 import {createPreferenceSchemaStore} from './tools/preference-tool-schemas.mjs';
 import {scopeRoleTools,inspectionRole,roleCallAllowed,roleSkipReason,currentEvidenceHandoff} from './tools/team-efficiency-policy.mjs';
 import {chooseSimpleEditRoute,simpleEditRoleSkipReason,simpleEditHandoff} from './tools/adaptive-simple-task.mjs';
@@ -2229,6 +2230,7 @@ async function siteProjectFile(project, file, { forWrite = false } = {}) {
 }
 const COMPUTER_BLOCKED_NAMES = new Set(['.env','.npmrc','.pypirc','.netrc','id_rsa','id_dsa','id_ecdsa','id_ed25519','credentials.json']);
 function computerRelativePath(value, {allowEmpty=false,defaultProjects=false,directory=false}={}) {
+  if(directory&&allowEmpty&&(value==='.'||value==='./'))return [];
   if(typeof value==='string'&&(path.isAbsolute(value)||path.win32.isAbsolute(value)))throw Error('Use the workspace-relative file path returned by file_list, not an absolute savedTo display path. site_read/site_write take the actual project slug and its project-relative file path.');
   if(typeof value!=='string'||value.length>350||/[\x00-\x1f]/.test(value)||value.includes('\\'))throw Error('Computer workspace paths must be safe workspace-relative paths with forward slashes. Use a canonical path returned by file_list.');
   if(process.platform==='win32'&&/[. ]$/.test(value))throw Error('Computer workspace path is unsafe.');
@@ -2648,6 +2650,7 @@ async function browserToolObservation(result,shot,visionCapable,mode,entry){
 }
 async function executeComputerTool(call,{workspace,signal,sessionId,nocaSessionId=sessionId,researchRequested=false,researchLocalOnly=false,teamTaskId=null,teamProject=null,visionCapable=false,runEnabled=false,readOnly=false,model=null,localFiles=[],integrationProject=null,knowledgeIndexRequested=false,onStatus=()=>{}}){
   const name=call?.function?.name,args=parseToolArguments(call?.function?.arguments);
+  const argumentProblem=fileWriteArgumentProblem(name,args);if(argumentProblem)return argumentProblem;
   if(LOCAL_INTEGRATION_TOOL_NAMES.has(name))return(await localIntegrations()).execute(name,args,{computerEnabled:true,runEnabled,readOnly,knowledgeIndexRequested,model,localFiles,project:teamProject||integrationProject,ownerId:nocaSessionId,signal,onEvent:event=>onStatus(event.message||event.summary||event.status||event.type||'Coding agent progress')});
   if(NOCA_TOOL_NAMES.has(name)){
     const client=await nocaController();
@@ -3981,6 +3984,7 @@ async function rejectPythonRoute(name,args,context={}){
 }
 async function executeAgentTool(call,context={}){
  const name=call?.function?.name,args=parseToolArguments(call?.function?.arguments),task=context.teamTaskId?teamJobs.get(context.teamTaskId)?.task:null;
+ const argumentProblem=fileWriteArgumentProblem(name,args);if(argumentProblem)return argumentProblem;
  if(!args.project||['site_create','site_clone','site_import_source'].includes(name))return await executeAgentToolRaw(call,context);
  const before=await projectPolicy().snapshot(args.project),mismatch=projectPolicy().bind(before,task?.projectIdentity);
  let plan=null,result,error,observedAfter=null;
@@ -4215,7 +4219,7 @@ function activityEnd(context,event,{status='completed',error,path:targetPath,sum
   if(!event||!context?.owner?.activity)return;
   Object.assign(event,{status,endedAt:new Date().toISOString(),durationMs:Math.max(0,Date.now()-Date.parse(event.at))},...(targetPath?[{path:String(targetPath)}]:[]),...(error?[{error:redactCloudSecrets(String(error)).slice(0,1500)}]:[]),...(summary?[{summary:String(summary).slice(0,400)}]:[]));publishActivity(context);
 }
-function activityToolPath(args={},value={}){return value.savedTo||value.path||value.artifacts?.[0]?.savedTo||(value.project||args.project?`projects/${value.project||args.project}${value.projectFile||value.file||args.file?'/'+(value.projectFile||value.file||args.file):''}`:value.file||args.file||args.path||null);}
+function activityToolPath(args={},value={}){if(value.argumentIssue||typeof args.file==='string'&&(args.file.length>350||/[\x00-\x1f]/.test(args.file)))return null;return value.savedTo||value.path||value.artifacts?.[0]?.savedTo||(value.project||args.project?`projects/${value.project||args.project}${value.projectFile||value.file||args.file?'/'+(value.projectFile||value.file||args.file):''}`:value.file||args.file||args.path||null);}
 function activityToolLabel(name,args={}){
   const names={site_package:'Packaging verified ZIP',site_archive_list:'Inspecting archive entries',site_create:'Creating project',site_inspect:'Inspecting project setup',site_search:'Searching project source',site_command_logs:'Reading saved command logs',site_path_status:'Inspecting project path',site_files:'Inspecting project files',site_read:'Reading source',site_write:'Writing source',site_patch:'Patching source',site_check:'Checking project',site_install:'Installing dependencies',site_preview:'Opening preview',site_publish:'Creating public link',site_clone:'Copying requested site',site_import_source:'Importing source',local_file_list:'Inspecting originals',local_file_open:'Opening original by format',local_file_read:'Reading original',local_file_inspect:'Identifying original format',local_file_archive_list:'Inspecting archive inventory',local_file_archive_find:'Locating archive entry',local_file_write:'Saving original',local_file_patch:'Patching original',local_file_android:'Android source workflow',local_file_data_import:'Importing local data',local_fs_list:'Browsing local folder',local_fs_open:'Opening local path',file_list:'Inspecting files',file_read:'Reading file',file_write:'Writing file',python_run:'Running Python',browser_open:'Opening browser',browser_automate:'Controlling browser',browser_screen:'Observing browser',browser_connect:'Connecting browser',desktop_snapshot:'Observing app',desktop_inspect:'Inspecting app controls',desktop_click:'Clicking app control',desktop_type:'Typing in app',desktop_key:'Sending shortcut',search_web:'Searching the web',read_web_page:'Reading web page',vision_audit:'Auditing layout'};
   return name==='local_file_archive_find'?'Locating archive entry · '+String(args.entry||'').slice(0,120):name==='site_task'?'Running command'+(args.script?' · '+String(args.script).slice(0,70):''):names[name]||name.replaceAll('_',' ');
@@ -4223,8 +4227,9 @@ function activityToolLabel(name,args={}){
 function activityToolResult(context,event,args,value={},error=null){
   const pending=value.recoverable===true&&value.code!=='PROJECT_FILE_NOT_FOUND';
   const cancelled=context?.signal?.aborted&&(error||value.success===false||value.error);
-  const recordedStatus=['rate_limited','needs_snapshot'].includes(value.status)?value.status:null;
-  activityEnd(context,event,{status:cancelled?'stopped':recordedStatus||(error?'failed':pending?'needs_context':value.success===false||value.passed===false?'failed':'completed'),path:activityToolPath(args,value),error:error?.message||value.error||(value.success===false&&!pending?(value.failures||[]).join('\n'):null),summary:value.pathCorrection?.kind==='nested_project_directory'?value.pathCorrection.message:pending?value.whatHappened||value.message||value.guidance||value.status:value.resultType?value.resultType==='directory_inventory'?'Folder inventory only; no file contents read.':value.resultType==='archive_inventory'?'Archive inventory only; no member contents decoded.':value.resultType==='file_metadata'?'File format metadata only; no text content read.':value.resultType==='missing'?'Path does not exist.':value.resultType==='text'?'Opened source text.':value.message||'Path inspection returned context.':value.inventoryOnly===true&&typeof value.entry==='string'?value.message:null});
+  const recordedStatus=['rate_limited','needs_snapshot','needs_handoff','needs_correction'].includes(value.status)?value.status:value.evidenceReuse?'recorded':null;
+  if(event&&value.evidenceReuse)event.label='Reading saved check · '+String(args.script||'check');
+  activityEnd(context,event,{status:cancelled?'stopped':recordedStatus||(error?'failed':pending?'needs_context':value.success===false||value.passed===false?'failed':'completed'),path:activityToolPath(args,value),error:error?.message||value.error||(value.success===false&&!pending?(value.failures||[]).join('\n'):null),summary:value.evidenceReuse?value.message:value.pathCorrection?.kind==='nested_project_directory'?value.pathCorrection.message:pending?value.whatHappened||value.message||value.guidance||value.status:value.resultType?value.resultType==='directory_inventory'?'Folder inventory only; no file contents read.':value.resultType==='archive_inventory'?'Archive inventory only; no member contents decoded.':value.resultType==='file_metadata'?'File format metadata only; no text content read.':value.resultType==='missing'?'Path does not exist.':value.resultType==='text'?'Opened source text.':value.message||'Path inspection returned context.':value.inventoryOnly===true&&typeof value.entry==='string'?value.message:null});
   if(event&&recordedStatus){for(const key of ['retryAt','rateLimitSource','lastHttpStatus','waitMs','automaticRetryScheduled','networkRequested','completedSteps','screenshotCaptured','screenshotError'])if(value[key]!==undefined)event[key]=value[key];publishActivity(context);}
   if(event&&value.inspectionReuse?.reused){event.inspectionReuse=value.inspectionReuse;event.summary=value.inspectionReuse.message;publishActivity(context);}
   if(event&&value.missingReadReuse?.reused){event.missingReadReuse=value.missingReadReuse;event.summary='Reused confirmed missing-file observation; source revision and path absence rechecked. No successful read or new file.';publishActivity(context);}
@@ -6068,6 +6073,7 @@ async function generate(req, res, session, regenerate) {
               if(name==='site_check')Object.assign(action,{status:value.status||(!value.passed?'failed':'passed'),checks:value.checks||[],failures:value.failures||[],skipped:value.skipped||[],requiredUnavailable:value.requiredUnavailable||[],functionalityVerified:false,...(!value.passed?{error:[...(value.failures||[]),...(value.requiredUnavailable||[])].join('\n')||value.message||'Required project validation did not complete.'}:{})});
               if(value.testReport)action.testReport=value.testReport;if(value.buildJobId)action.buildJobId=value.buildJobId;Object.assign(action,pythonBuildActionFields(value));
               if(value.argumentCorrection)action.argumentCorrection=value.argumentCorrection;
+              if(value.argumentIssue)Object.assign(action,{argumentIssue:value.argumentIssue,code:value.code,file:null,executed:false});
               if(value.browserAudit)action.browserAudit=value.browserAudit;
               if(value.warnings?.length)action.warnings=value.warnings;
               for(const key of ['commandLogId','logsAvailable','logWarning'])if(value[key]!==undefined)action[key]=value[key];
@@ -6087,6 +6093,7 @@ async function generate(req, res, session, regenerate) {
               if(name==='python_run')Object.assign(action,pythonExecutionFields(value,args.code));
               assistant.actions.push(action);
               Object.assign(action,computerActionFields(value));
+              if(value.argumentIssue)Object.assign(action,{argumentIssue:value.argumentIssue,file:null,executed:false});
               if(['coding_agent_start','coding_agent_status','coding_agent_resume'].includes(name))await captureCodingJobEvidence(assistant,value,{ownerId:session.id,localFiles:localItems});
               if(name==='file_write')action.workspace=value.workspace;
               streamEvent(res,{type:'agent_actions',actions:assistant.actions});
@@ -6748,7 +6755,7 @@ function teamComputerToolDefinition(tool,project){
   const name=tool.function.name;
   if(!['file_list','file_read','file_write'].includes(name))return tool;
   const scope=`The workspace already is the assigned project "${project}". Use project-relative paths without projects/ or the project name, for example "src/main.js". `;
-  const description=scope+(name==='file_list'?'List a project folder; empty path lists its root. Use returned entry.path values. Missing folders return exists:false and the nearest existing directory; inspection never creates files.':name==='file_read'?'Read complete UTF-8 text, or an explicit start/count line range. Use a canonical path from file_list or site_files. Absolute savedTo paths are display values, not tool inputs.':'Write UTF-8 text to a canonical project-relative path. Preserve other files. An ambiguous prefix is returned as needs_context without writing.');
+  const description=scope+(name==='file_list'?'List a project folder; empty path or "." lists its root. Use returned entry.path values. Missing folders return exists:false and the nearest existing directory; inspection never creates files.':name==='file_read'?'Read complete UTF-8 text, or an explicit start/count line range. Use a canonical path from file_list or site_files. Absolute savedTo paths are display values, not tool inputs.':'Write UTF-8 text using two separate fields: file is the project-relative filename, content is the complete source text. Never put source code in file. Preserve other files. An ambiguous prefix is returned as needs_context without writing.');
   const key=name==='file_list'?'path':'file',parameters=tool.function.parameters;
   return {...tool,function:{...tool.function,description,parameters:{...parameters,properties:{...parameters.properties,[key]:{...parameters.properties[key],description:name==='file_list'?'Folder relative to the assigned project; empty lists the project root.':'File relative to the assigned project, e.g. src/main.js. Do not include projects/ or the project name.'}}}}};
 }
@@ -6819,6 +6826,8 @@ function teamActionRecord(task,role,name,args,result){
   if(name==='site_package')Object.assign(action,{kind:'write',verified:result?.verified===true,verification:result?.verification||null,sha256:result?.sha256||null,fileCount:result?.fileCount??null});
   for(const key of ['requestedTool','resolvedTool','requestedReadCompleted','read','textRead','exists','optionalRuntimeFile','artifactResolution','code','operationIdentity','commandLogId','logsAvailable','logWarning','status','recoverable','noOp','patched','buildJobId','error','exitCode','diagnostics','guidance','artifacts','launchManaged','launched','running','completed','functionalityVerified','previewReady','informational','inputSatisfied','requiredArguments','browserSessionId','snapshotId','documentId','screenshotUrl','failedStep','sessionReset','controls','steps','passed','checks','failures','skipped','requiredUnavailable','startedAt','endedAt','pid','workspace','stdout','stderr','output','logs','argumentCorrection','browserAudit','warnings'])if(result?.[key]!==undefined)action[key]=result[key];
   Object.assign(action,computerActionFields(result),pythonBuildActionFields(result));
+  if(result?.argumentIssue){action.argumentIssue=result.argumentIssue;action.file=null;action.executed=false;}
+  if(result?.evidenceReuse){action.evidenceReuse=result.evidenceReuse;action.executed=false;action.kind='read';}
   if(LOCAL_PATH_TOOL_NAMES.has(name))Object.assign(action,{kind:'read',project:null,file:result?.path||args.path,path:result?.path||args.path});
   if(result?.message||result?.failedStep?.message)action.detail=result.message||result.failedStep.message;
   if(result?.testReport)action.testReport=result.testReport;
@@ -6893,7 +6902,7 @@ function unresolvedTeamActions(task,{historical=false}={}){
         const completed=action.path&&path.isAbsolute(action.path)&&later.find(candidate=>sameProject(candidate)&&['local_file_write','local_file_patch'].includes(candidate.tool)&&candidate.selectionId===action.selectionId&&candidate.path&&path.isAbsolute(candidate.path)&&teamActionFile(candidate)===file&&succeeded(candidate)&&!candidate.noOp&&(candidate.written===true||candidate.patched===true));
         resolved=Boolean(completed);
         if(action.handoff)action.handoff={...action.handoff,pending:!resolved,...(completed?{resolvedByActionIndex:actions.indexOf(completed)}:{})};
-      }else resolved=Boolean(file)&&later.some(candidate=>sameProject(candidate)&&['site_write','site_patch','file_write','local_file_write','local_file_patch'].includes(candidate.tool)&&teamActionFile(candidate)===file&&succeeded(candidate)&&!candidate.noOp&&candidate.patched!==false);
+      }else resolved=Boolean(file)&&later.some(candidate=>sameProject(candidate)&&['site_write','site_patch','file_write','local_file_write','local_file_patch'].includes(candidate.tool)&&teamActionFile(candidate)===file&&succeeded(candidate)&&!candidate.noOp&&candidate.patched!==false&&(action.code!=='TEAM_ROLE_HANDOFF'||task.projectAuditVersion!==2||candidate.executionEvidence?.projectId===task.projectState?.projectId&&candidate.executionEvidence.sourceWrite&&task.projectState.files.some(item=>item.path===candidate.executionEvidence.sourceWrite.file&&item.sha256===candidate.executionEvidence.sourceWrite.sha256)));
     }else if(action.tool==='site_package'){
       relevant=true;resolved=later.some(candidate=>sameProject(candidate)&&candidate.tool==='site_package'&&succeeded(candidate)&&candidate.verified===true&&(!action.file||candidate.file===action.file));
     }else if(BUILD_COMMANDS.has(action.tool)){
@@ -7116,14 +7125,21 @@ async function agentRole(task, role, stageNotes) {
       await parallelReads.start(call);
       const activityEvent=parallelReads.event(call)||activityBegin(context,{tool:name,label:activityToolLabel(name,args),path:activityToolPath(args),phase:['site_check','vision_audit'].includes(name)?'verifying':'tool'});
       try {
-        if (!roleCallAllowed(tools,name,args)) {
+        const argumentProblem=fileWriteArgumentProblem(name,args);let suppliedEvidence=null;
+        if(argumentProblem)result=await receiptOperation(task,name,args,async()=>argumentProblem);
+        else if(inspectionRole(role.id)&&name==='site_task'&&task.type==='project'&&args.project===task.project&&['test','check'].includes(args.script)){
+          const current=await refreshProjectIdentity(task),plan=current.projectType==='python'?pythonCommandPlan(current,args.script,args.args||[]):commandPlan(current,args.script,args.args||[]);
+          if(plan.allowed)suppliedEvidence=reusableProjectCheck(task,args,current,plan.operationIdentity?.key);
+          if(suppliedEvidence)result=suppliedEvidence;
+        }
+        if (!argumentProblem&&!suppliedEvidence&&!roleCallAllowed(tools,name,args)) {
           roleHandoff=await localRoleEditHandoff(task,role,name,args,signal);
           if(!roleHandoff&&inspectionRole(role.id)&&!task.readOnly&&roleCallAllowed(unboundRoleTools(task,'coder'),name,args)){const toRole=role.id==='reviewer'?'improver':'coder';roleHandoff={success:false,recoverable:true,status:'needs_handoff',executed:false,code:'TEAM_ROLE_HANDOFF',handoff:{fromRole:role.id,toRole,pending:true,executed:false,tool:name,requested:Object.fromEntries(['project','selectionId','id','file','action','script','buildId'].filter(key=>typeof args[key]==='string').map(key=>[key,args[key]]))},message:role.name+' handed this operation to '+toRole+'; no operation was executed.',guidance:'Inspect the prior proposal and current source, then choose the appropriate authorized operation. A handoff is not a completed action.'};}
           if(!roleHandoff){const denied=PYTHON_PIPELINE_NAMES.has(name)?await rejectPythonRoute(name,args,{task}):null;if(denied)throw Object.assign(Error(denied.message),{commandResult:denied});throw new Error('This tool is not exposed to this role.');}
           result=roleHandoff;
         }
         toolCalls++;
-        if(!roleHandoff){
+        if(!roleHandoff&&!argumentProblem&&!suppliedEvidence){
         const projectArguments=name.startsWith('site_')?await resolveSiteFileArguments(name,args,{assignedProject:task.project}):null;
         if(projectArguments)args=projectArguments.args;
         await changeReportToolScope(task,name,args);
@@ -7150,7 +7166,8 @@ async function agentRole(task, role, stageNotes) {
           }else if(args.project&&args.project!==task.project)throw Error('Only the assigned local project may be deployed by this team.');
           result=await executeCloudflareTool(call,{signal,publishEnabled:task.publish===true&&!task.readOnly,runEnabled:task.run,workspace:task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project),objective:task.objective});
         } else if(COMPUTER_TOOL_NAMES.has(name)||name==='captcha_research') {
-          result=await parallelReads.run(call,async()=>executeComputerTool(call,{workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project)):null,signal,sessionId:'team:'+task.id,nocaSessionId:task.sourceChat?.sessionId||'team:'+task.id,teamTaskId:task.id,teamProject:task.type==='project'?task.project:null,researchRequested:task.web&&captchaResearchIntent(task.objective),researchLocalOnly:task.cloudMode==='local'||localOnlyIntent(task.objective),runEnabled:task.run,readOnly:task.readOnly,model:task.model,localFiles:task.localFiles||[],knowledgeIndexRequested:knowledgeIndexIntent(task.objective),onStatus:text=>teamEvent(task,text,role.id,{progress:true}),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(task.model)}));
+          const execute=()=>parallelReads.run(call,async()=>executeComputerTool(call,{workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project)):null,signal,sessionId:'team:'+task.id,nocaSessionId:task.sourceChat?.sessionId||'team:'+task.id,teamTaskId:task.id,teamProject:task.type==='project'?task.project:null,researchRequested:task.web&&captchaResearchIntent(task.objective),researchLocalOnly:task.cloudMode==='local'||localOnlyIntent(task.objective),runEnabled:task.run,readOnly:task.readOnly,model:task.model,localFiles:task.localFiles||[],knowledgeIndexRequested:knowledgeIndexIntent(task.objective),onStatus:text=>teamEvent(task,text,role.id,{progress:true}),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(task.model)}));
+          result=name==='file_write'?await receiptOperation(task,name,args,execute):await execute();
           await teamEvent(task,`${name}: ${result.message||result.status||'completed'}`,role.id,{progress:true});
         } else if(RESEARCH_TOOL_NAMES.has(name)||name==='vision_audit') {
           if(args.project !== task.project) throw Error('Research and visual tools are project-scoped.');
@@ -7164,7 +7181,7 @@ async function agentRole(task, role, stageNotes) {
         } else throw new Error('Tool not authorized for this role.');
         if(projectArguments?.correction)result.argumentCorrection=projectArguments.correction;
         }
-        await teamEvent(task, `${name} ${result?.recoverable===true?result.status==='needs_setup'?'needs setup':result.status==='needs_correction'?'needs correction':'needs current context':result?.success===false?'did not complete':'succeeded'}${args.file ? `: ${String(result?.file||args.file).slice(0,80)}` : ''}`, role.id,{progress:true});
+        await teamEvent(task, `${name} ${result?.recoverable===true?result.status==='needs_handoff'?'handed to next role':result.status==='needs_setup'?'needs setup':result.status==='needs_correction'?'needs correction':'needs current context':result?.evidenceReuse?'returned saved check evidence':result?.success===false?'did not complete':'succeeded'}${args.file&&!result?.argumentIssue ? `: ${String(result?.file||args.file).slice(0,80)}` : ''}`, role.id,{progress:true});
       } catch (error) {
         result = {...(error.commandResult||{}),success:false,error: String(error.message).slice(0, 1500)};
         await teamEvent(task, `${name} error: ${result.error}`, role.id,{progress:true});
@@ -7315,6 +7332,7 @@ async function runTeam(task) {
         await teamEvent(task,'Source changed before focused routing completed; Planning and Research will run against the current source.');
         roleIndex=-1;continue;
       }
+      if(role.id==='improver'&&task.projectAuditVersion===2&&task.validation)reconcileTeamValidation(task);
       const skip=simpleSkip||roleSkipReason(task,role.id,current);
       if(skip){const step=task.steps.find(item=>item.id===role.id);Object.assign(step,{status:'skipped',output:skip,calls:0,endedAt:new Date().toISOString(),skipReason:skip,reason:skip});await teamEvent(task,role.name+' skipped: '+skip,role.id);continue;}
       task.activity.agentRole=role.id;

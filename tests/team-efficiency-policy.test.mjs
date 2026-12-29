@@ -39,6 +39,13 @@ test('check handoffs carry compact revision and build summaries, never stale or 
  const large={...receipt,artifact:undefined,evidence:[{category:'source_syntax',passed:true,details:{checks:Array(1000).fill('x'.repeat(1000)),scope:'s'.repeat(1000)}}]};
  const compact=currentEvidenceHandoff({evidenceReceipts:[large]},current)[0];assert.equal(compact.buildId,null);assert.equal(compact.checks[0].checks.length,8);assert.equal(compact.checks[0].checksTruncated,true);assert.equal(compact.checks[0].scope.length,400);assert.ok(JSON.stringify(compact).length<3000);
 });
+
+test('resolved edit handoffs do not force improvement after clean current review; pending handoffs still do',()=>{
+ const action={success:false,recoverable:true,code:'TEAM_ROLE_HANDOFF',handoff:{pending:false}};
+ assert.ok(roleSkipReason({...good(),actions:[action]},'improver',current));
+ for(const handoff of [{pending:true},{},undefined])assert.equal(roleSkipReason({...good(),actions:[{...action,handoff}]},'improver',current),null);
+ assert.equal(roleSkipReason({...good(),review:null,actions:[action]},'improver',current),null);
+});
 test('handoffs reuse only exact current source and artifact receipts without synthesizing execution',()=>{
  const receipt={id:'receipt',at:'date',tool:'python_project',executed:true,success:true,stable:true,...current,sourceRevision:'r1',afterRevision:'r1',artifact:{file:'fixture.exe',sha256:'hash'},evidence:[{category:'application_behavior',passed:true,details:{checks:10}}]},task={evidenceReceipts:[receipt]};
  const results=currentEvidenceHandoff(task,current,{'fixture.exe':'hash'});assert.equal(results.length,1);assert.equal(results[0].previousExecution,true);assert.equal(results[0].receiptId,'receipt');assert.equal(results[0].checks[0].checks,10);assert.equal(currentEvidenceHandoff(task,current,{}).length,0);assert.equal(currentEvidenceHandoff(task,{...current,revision:'r2'},{'fixture.exe':'hash'}).length,0);assert.equal(task.evidenceReceipts.length,1);

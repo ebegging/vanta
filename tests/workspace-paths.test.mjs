@@ -99,6 +99,26 @@ test('mixed project and Computer tools share one project directory for displayed
   assert.ok(result.results.filter(item => item.name === 'file_read').every(item => item.value.content === code));
 });
 
+test('Computer directory root aliases round-trip without accepting traversal or dot as a file',async t=>{
+ const f=await fixture(t);await mkdir(f.projectFile('root-alias',''),{recursive:true});await writeFile(f.projectFile('root-alias','main.py'),'value = 3\n');
+ for(const workspace of [undefined,f.projectFile('root-alias','')]){
+  const result=await f.chat(['','.','./'].map(value=>call('file_list',{path:value})),workspace?{computerWorkspace:workspace}:{});
+  for(const item of result.results)assert.ok(item.value.success!==false&&!item.value.error,JSON.stringify(item.value));
+  assert.equal(result.results.length,3);assert.deepEqual(result.results[0].value.entries,result.results[1].value.entries);assert.deepEqual(result.results[1].value.entries,result.results[2].value.entries);
+  const returned=await f.chat([call('file_list',{path:result.results[0].value.path})],workspace?{computerWorkspace:workspace}:{});assert.ok(!returned.results[0].value.error);
+ }
+ const bad=await f.chat([...[ '../','./../','folder/..','.\\','folder.','folder '].map(value=>call('file_list',{path:value})),call('file_read',{file:'.'}),call('file_write',{file:'.',content:'invalid'})]);
+ assert.equal(bad.results.length,8);for(const item of bad.results)assert.ok(item.value.error||item.value.success===false,JSON.stringify(item.value));
+});
+
+test('malformed Computer writes return a correctable argument error and a later explicit write succeeds',async t=>{
+ const f=await fixture(t),content='value = 3\n';await mkdir(f.projectFile('write-args',''),{recursive:true});
+ const result=await f.chat([call('file_write',{file:content}),call('file_write',{file:'write-args/main.py',content})]);
+ assert.equal(result.results[0].value.code,'FILE_WRITE_ARGUMENTS');assert.equal(result.results[0].value.written,false);assert.equal(result.results[1].value.written,true);assert.equal(await readFile(f.projectFile('write-args','main.py'),'utf8'),content);
+ assert.equal(result.message.actions[0].file,null);assert.equal(result.message.actions[0].executed,false);assert.equal(result.message.actions[0].argumentIssue.fields.length,2);
+ assert.deepEqual(await readdir(f.projectFile('write-args','')),['main.py']);
+});
+
 test('site file arguments recover a CSS path only after the current chat verifies its project',async t=>{
   const f=await fixture(t),css='body { color: rebeccapurple; }\n';
   const result=await f.chat([

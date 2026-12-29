@@ -45,6 +45,11 @@ test('recoverable requests for context remain separate from actual failed comman
  const result=derive({actions:[{tool:'local_file_patch',success:false,recoverable:true,status:'needs_context',file:'main.js',message:'Inspect exact text.'},{tool:'site_task',success:false,error:'The test assertion failed.'}]});
  assert.equal(result.counts.needsContext,1);assert.equal(result.counts.failed,1);assert.equal(result.counts.completed,0);assert.equal(result.timeline[0].status,'needs_context');assert.equal(result.timeline[1].status,'failed');
 });
+test('handoffs and argument corrections retain their actual status; saved check reads are not new executions',()=>{
+ const result=derive({actions:[{tool:'file_write',success:false,status:'needs_handoff',recoverable:true},{tool:'file_write',success:false,status:'needs_correction',recoverable:true},{tool:'site_task',script:'test',success:true,executed:false,evidenceReuse:{receiptId:'saved'},message:'No command was rerun.'}]});
+ assert.deepEqual(plain(result.timeline.map(item=>item.status)),['needs_handoff','needs_correction','recorded']);
+ assert.equal(result.timeline[2].label,'Reading saved check · test');assert.equal(result.timeline[2].summary,'No command was rerun.');assert.equal(result.counts.completed,0);
+});
 test('tool/model events are updated by stable operation identity rather than counted as repeated actions',()=>{
  const result=derive({active:true,phase:'model',waiting:{status:'waiting'},events:[{id:'tool-1',type:'tool',status:'started',label:'Writing source'},{id:'tool-1',type:'tool',status:'completed',label:'Writing source'},{id:'model-2',type:'model',status:'started',label:'Requesting model response'}]});
  assert.equal(result.timeline.length,2);assert.equal(result.counts.tools,1);assert.equal(result.counts.completed,1);assert.equal(result.phase,'model','The current phase overrides stale waiting metadata.');
