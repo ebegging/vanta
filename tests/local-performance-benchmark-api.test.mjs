@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,mkdir,cp,writeFile,readFile,rm,lstat} from 'node:fs/promises';
 
 const source=process.env.VANTA_CANDIDATE_ROOT||path.dirname(import.meta.dirname);
-const MODEL='fixture-benchmark:local',REMOTE='fixture-benchmark:cloud',ROUTE='/api/performance-benchmarks';
+const MODEL='fixture-benchmark:local',SECOND='fixture-benchmark-second:local',REMOTE='fixture-benchmark:cloud',ROUTE='/api/performance-benchmarks';
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const hash=value=>createHash('sha256').update(value).digest('hex');
 async function eventually(check,message,timeout=30000){const deadline=Date.now()+timeout;while(Date.now()<deadline){const value=await check();if(value)return value;await wait(30);}assert.fail(typeof message==='function'?message():message);}
@@ -24,20 +24,25 @@ async function fixture(t){
  await mkdir(path.join(home,'data'),{recursive:true});
  const preferences=JSON.stringify({schema:1,models:{},fixture:'retained'});
  await writeFile(path.join(home,'data/model-tuning.json'),preferences);
- const requests=[],pending=new Set(),errors=[];let mode='hold',loaded=false;
+ const requests=[],pending=new Set(),errors=[];let mode='hold',loaded=false,loadedModel=MODEL;
  const model=http.createServer(async(req,res)=>{try{
   let raw='';for await(const chunk of req)raw+=chunk;const body=raw?JSON.parse(raw):{};
   requests.push({route:req.url,body});res.setHeader('content-type','application/json');
   const json=value=>res.end(JSON.stringify(value));
-  if(req.url==='/api/tags')return json({models:[{name:MODEL,model:MODEL,digest:'a'.repeat(64),size:1000000,capabilities:['completion','tools']},{name:REMOTE,model:REMOTE,digest:'b'.repeat(64),remote_host:'https://example.invalid',remote_model:'fixture-remote'}]});
+  if(req.url==='/api/tags')return json({models:[...[MODEL,SECOND].map(name=>({name,model:name,digest:'a'.repeat(64),size:1000000,capabilities:['completion','tools']})),{name:REMOTE,model:REMOTE,digest:'b'.repeat(64),remote_host:'https://example.invalid',remote_model:'fixture-remote'}]});
   if(req.url==='/api/show')return json({capabilities:['completion','tools'],model_info:{'general.architecture':'qwen3','qwen3.context_length':32768},details:{family:'qwen3',quantization_level:'Q4_K_M'}});
   if(req.url==='/api/version')return json({version:'0.0.0-fixture'});
-  if(req.url==='/api/ps')return json({models:loaded?[{name:MODEL,model:MODEL,digest:'a'.repeat(64),size:1000000,size_vram:1000000,context_length:4096}]:[]});
+  if(req.url==='/api/ps')return json({models:loaded?[{name:loadedModel,model:loadedModel,digest:'a'.repeat(64),size:1000000,size_vram:1000000,context_length:4096}]:[]});
   if(req.url==='/api/generate'&&body.keep_alive===0&&!body.prompt){loaded=false;return json({model:MODEL,done:true});}
   if(['/api/chat','/api/generate'].includes(req.url)){
-   assert.equal(body.model,MODEL,'Only the fixture local model may receive inference');loaded=true;
+   assert.ok([MODEL,SECOND].includes(body.model),'Only fixture local models may receive inference');loaded=true;loadedModel=body.model;
    res.setHeader('content-type','application/x-ndjson');
    if(mode==='hold'){pending.add(res);res.on('close',()=>pending.delete(res));res.flushHeaders();return;}
+   if(mode==='benchmark'){
+    const user=body.messages?.find(item=>item.role==='user')?.content||'';
+    const message=user.includes('warehouse north')?{role:'assistant',content:'',tool_calls:[{function:{name:'lookup_inventory',arguments:{sku:'LAMP-17',warehouse:'north'}}}]}:user.includes('Order A-104')?{role:'assistant',content:JSON.stringify({orderId:'A-104',customer:'Mira Vale',quantity:3,unitPriceCents:1250,expedited:true})}:{role:'assistant',content:JSON.stringify({find:'return cents + quantity;',replace:'return cents * quantity;'})};
+    return res.end(JSON.stringify({model:body.model,message,done:true,done_reason:'stop',prompt_eval_count:24,prompt_eval_duration:2000000,eval_count:16,eval_duration:4000000,total_duration:7000000,load_duration:500000})+'\n');
+   }
    return res.end(JSON.stringify({model:MODEL,message:{role:'assistant',content:'BENCHMARK_QUEUE_RELEASED'},response:'BENCHMARK_QUEUE_RELEASED',done:true,done_reason:'stop',prompt_eval_count:10,prompt_eval_duration:1000000,eval_count:4,eval_duration:1000000,total_duration:3000000,load_duration:100000})+'\n');
   }
   res.statusCode=404;json({error:'Unsupported synthetic runtime endpoint'});
@@ -115,5 +120,34 @@ test('benchmark HTTP controls use the real local inference lease, enforce idle o
   const reply=await f.api('/api/sessions/'+created.data.session.id+'/messages',{method:'POST',body:{content:'Reply with BENCHMARK_QUEUE_RELEASED.',model:MODEL,agent:false,web:false,run:false,computer:false,publish:false,cloudMode:'local',options:{num_ctx:4096,think:false}}});assert.equal(reply.status,200,reply.text);
   const events=reply.text.trim().split('\n').map(JSON.parse);assert.ok(events.some(event=>event.type==='done'),reply.text);assert.equal(events.some(event=>event.type==='error'),false,reply.text);assert.match(reply.text,/BENCHMARK_QUEUE_RELEASED/);
   assert.equal(f.inferences().length,prior+1);assert.deepEqual(f.errors,[]);
+ });
+ await t.test('explicit save-tuning writes a passing run to data/model-tuning.json and rejects cancelled or corrupt saves',async()=>{
+  const before=await f.api(ROUTE);const cancelled=before.data.runs.find(run=>run.status==='cancelled');assert.ok(cancelled);
+  assert.equal((await f.api(ROUTE+'/'+cancelled.id+'/save-tuning',{method:'POST',body:{}})).status,400);
+  assert.equal(await readFile(path.join(f.home,'data/model-tuning.json'),'utf8'),f.preferences);
+  const statusBefore=await f.api('/api/status');const fingerprint=statusBefore.data.performance.hardwareFingerprint;
+  await writeFile(path.join(f.home,'data/model-tuning.json'),JSON.stringify({schema:1,hardwareFingerprint:fingerprint,models:{'other-model:local':{num_thread:4,modelDigest:'c'.repeat(64),measuredAt:'2026-01-01T00:00:00.000Z'}}},null,2));
+  f.mode('benchmark');
+  const started=await f.api(ROUTE,{method:'POST',body:{model:MODEL,contextTokens:4096,repetitions:1,numThread:4,numBatch:256}});assert.equal(started.status,201,started.text);
+  const id=started.data.run.id;
+  await eventually(async()=>{const state=(await f.api(ROUTE)).data;return state.runs.find(run=>run.id===id)?.status==='completed';},()=>f.logs());
+  const saved=await f.api(ROUTE+'/'+id+'/save-tuning',{method:'POST',body:{}});assert.equal(saved.status,200,saved.text);
+  assert.equal(saved.data.saved,true);assert.equal(saved.data.model,MODEL);assert.equal(saved.data.benchmarkId,id);
+  assert.equal(saved.data.entry.num_thread,4);assert.equal(saved.data.entry.num_batch,256);assert.equal(saved.data.entry.modelDigest,'a'.repeat(64));
+  const file=JSON.parse(await readFile(path.join(f.home,'data/model-tuning.json'),'utf8'));
+  assert.equal(file.schema,1);assert.equal(file.hardwareFingerprint,fingerprint);
+  assert.equal(file.models[MODEL].num_thread,4);assert.equal(file.models[MODEL].num_batch,256);assert.equal(file.models[MODEL].benchmarkId,id);
+  assert.equal(file.models['other-model:local'].num_thread,4,'Saving a winning run must preserve other saved models on matching hardware');
+  const after=await f.api(ROUTE);assert.equal(after.data.tuning.hardwareMatched,true);assert.equal(after.data.tuning.models[MODEL].benchmarkId,id);
+  const second=await f.api(ROUTE,{method:'POST',body:{model:SECOND,contextTokens:4096,repetitions:1}});assert.equal(second.status,201,second.text);
+  assert.ok(Number.isInteger(second.data.run.settings.options.num_thread),'The UI default must actually benchmark its saved thread count.');
+  await eventually(async()=>(await f.api(ROUTE)).data.runs.find(run=>run.id===second.data.run.id)?.status==='completed',()=>f.logs());
+  const concurrent=await Promise.all([id,second.data.run.id].map(runId=>f.api(ROUTE+'/'+runId+'/save-tuning',{method:'POST',body:{}})));
+  for(const response of concurrent)assert.equal(response.status,200,response.text);
+  const combined=JSON.parse(await readFile(path.join(f.home,'data/model-tuning.json'),'utf8'));assert.equal(combined.models[MODEL].benchmarkId,id);assert.equal(combined.models[SECOND].benchmarkId,second.data.run.id);assert.equal(combined.models['other-model:local'].num_thread,4);
+  assert.equal((await f.api(ROUTE+'/00000000-0000-4000-8000-000000000000/save-tuning',{method:'POST',body:{}})).status,404);
+  await writeFile(path.join(f.home,'data/model-tuning.json'),'{corrupt');
+  assert.equal((await f.api(ROUTE+'/'+id+'/save-tuning',{method:'POST',body:{}})).status,409);
+  assert.equal(await readFile(path.join(f.home,'data/model-tuning.json'),'utf8'),'{corrupt','Corrupt tuning file must not be overwritten');
  });
 });

@@ -25,11 +25,18 @@ async function fixture(t,{initial=[]}={}){
    if(req.url==='/api/performance-benchmarks'&&req.method==='GET'){
     state.reads++;state.inflight++;state.maxInflight=Math.max(state.maxInflight,state.inflight);
     if(state.listDelay)await wait(state.listDelay);
-    state.inflight--;return json({runs:state.runs,active:state.runs.find(run=>['validating','running','stopping'].includes(run.status))?.id||null});
+    state.inflight--;return json({runs:state.runs,tuning:state.tuning||null,active:state.runs.find(run=>['validating','running','stopping'].includes(run.status))?.id||null});
    }
    if(req.url?.startsWith('/api/performance-benchmarks')&&req.method==='POST'){
     let raw='';for await(const bytes of req)raw+=bytes;const body=JSON.parse(raw||'{}');state.writes.push({url:req.url,body});
     if(req.url.endsWith('/stop')){state.runs[0].status='cancelled';state.runs[0].currentTrial=null;return json({stopping:true,id:ID});}
+    const saveMatch=req.url.match(/^\/api\/performance-benchmarks\/([a-f0-9-]{36})\/save-tuning$/i);
+    if(saveMatch){
+     if(state.rejectSave)return json({error:state.rejectSave},409);
+     const target=state.runs.find(run=>run.id===saveMatch[1]);
+     state.tuning={available:true,hardwareMatched:true,models:{...(state.tuning?.models||{}),[target.model]:{num_thread:8,modelDigest:target.modelDigest,benchmarkId:target.id}}};
+     return json({saved:true,model:target.model,benchmarkId:target.id,tuning:state.tuning});
+    }
     if(state.rejectStart)return json({error:state.rejectStart},409);
     const run={...report(),...body};state.runs=[run];return json({run},202);
    }
@@ -111,5 +118,25 @@ test('cloud selection is blocked and a rejected start remains an honest visible 
  state.rejectStart='Local inference is busy. Wait for it to finish.';
  await page.locator('#performance-benchmark-start').click();await page.locator('#performance-benchmark-error').waitFor();
  assert.equal(await page.locator('#performance-benchmark-error').textContent(),state.rejectStart);assert.equal(await page.locator('#performance-benchmark-start').isDisabled(),false);assert.equal(await page.locator('#performance-benchmark-results details').count(),0);
+ assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
+});
+
+test('winning benchmark runs offer explicit Save to model tuning while failed runs do not',options,async t=>{
+ const WIN_FAST='88888888-8888-4888-8888-888888888888',WIN_SLOW='99999999-9999-4999-8999-999999999999';
+ const winning=(id,tps,wallMs)=>({schema:1,id,settings:{options:{num_thread:8}},status:'completed',model:MODEL,modelDigest:'fixture-digest',startedAt:'2026-01-01T12:00:00.000Z',endedAt:'2026-01-01T12:01:00.000Z',contextTokens:16384,repetitions:1,plannedTrials:6,currentTrial:null,trials:[],summary:{completedTrials:6,passedTrials:6,failedTrials:0,phases:{cold:{total:3,passed:3,medians:{...blankMetrics,wallMs:wallMs+100,tokensPerSecond:tps-2}},warm:{total:3,passed:3,medians:{...blankMetrics,wallMs,tokensPerSecond:tps}}}}});
+ const failing={...report(),status:'completed'};
+ const f=await fixture(t,{initial:[winning(WIN_FAST,48.5,600),winning(WIN_SLOW,32.0,900),failing]}),{page,state}=f;
+ await f.enter();
+ assert.equal(await page.locator(`details[data-benchmark-key="${ID}"] button[data-save-tuning-id]`).count(),0,'Failed run must not expose Save to model tuning');
+ const fastReport=page.locator(`details[data-benchmark-key="${WIN_FAST}"]`);
+ assert.match(await fastReport.locator('summary').first().textContent(),/Fastest passing run/);
+ await fastReport.locator('summary').first().click();
+ const saveButton=fastReport.locator(`button[data-save-tuning-id="${WIN_FAST}"]`);
+ assert.equal(await saveButton.textContent(),'Save to model tuning');
+ await saveButton.click();
+ await page.waitForFunction(id=>document.querySelector(`button[data-save-tuning-id="${id}"]`)?.textContent==='Saved to model tuning',WIN_FAST);
+ assert.deepEqual(state.writes,[{url:`/api/performance-benchmarks/${WIN_FAST}/save-tuning`,body:{}}]);
+ assert.match(await fastReport.locator('summary').first().textContent(),/Saved tuning/);
+ assert.match(await page.locator('#performance-benchmark-status').textContent(),/Saved .* to data\/model-tuning\.json/);
  assert.deepEqual(f.errors,[]);assert.deepEqual(f.external,[]);
 });

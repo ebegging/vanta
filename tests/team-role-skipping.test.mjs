@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import {fileURLToPath} from 'node:url';
 import {roleSkipReason,currentEvidenceHandoff} from '../tools/team-efficiency-policy.mjs';
 import {executionReceipt,auditProjectEvidence} from '../tools/project-completion-audit.mjs';
+import {createMissingFileReadGuard} from '../tools/failed-call-guard.mjs';
 
 const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source=await readFile(path.join(root,'server.mjs'),'utf8');
@@ -30,7 +31,7 @@ function fixture({readOnly=false,workflowMode='full',review=[],changed=false,fai
    return role.id+' observations';
   },
   reconcileTeamValidation:task=>{task.pendingToolActions=[];},wantsPackagedOutput:()=>false,evidenceSummary:()=>'',agentMemory:{projects:{}},saveAgentMemory:noop,
-  closeInteractiveBrowser:()=>{},projectInspectionReuse:{forget:()=>{}},pythonPipelinePromise:null,saveTeams:noop
+  closeInteractiveBrowser:()=>{},projectInspectionReuse:{forget:()=>{}},missingFileReads:createMissingFileReadGuard(),pythonPipelinePromise:null,saveTeams:noop
  });
  vm.runInContext([actual('async function checkProjectFiles(task)', '\nasync function boundedProjectChecks'),actual('async function refreshTeamEvidence(task,signal)', '\nasync function runTeam'),actual('async function runTeam(task)', '\nconst teamJobs')].join('\n'),context);
  return {task,calls,events,receipts,state,context,checks:()=>checks,run:()=>context.runTeam(task)};

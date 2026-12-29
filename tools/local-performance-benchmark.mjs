@@ -164,7 +164,65 @@ async function boundedBody(response, limit, signal) {
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 
-export function createLocalPerformanceBenchmark({dataDir, ollamaBase, isBusy = () => false, acquire = async () => () => {}, hardware = () => null, sampleResources = async () => null, fetchImpl = fetch}) {
+const MODEL_NAME_PATTERN = /^[A-Za-z0-9_.:/-]{1,200}$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isWinningBenchmarkRun(run) {
+  if (!run || typeof run !== 'object' || run.status !== 'completed') return false;
+  const summary = run.summary;
+  if (!Number.isInteger(run.plannedTrials) || run.plannedTrials < 1) return false;
+  if (!summary || summary.completedTrials !== run.plannedTrials || summary.passedTrials !== run.plannedTrials || summary.failedTrials !== 0) return false;
+  if (!Array.isArray(run.trials) || run.trials.length !== run.plannedTrials || run.trials.some(trial => trial.status !== 'passed' || trial.correct !== true || trial.complete !== true)) return false;
+  if (typeof run.model !== 'string' || !MODEL_NAME_PATTERN.test(run.model) || FORBIDDEN_KEYS.has(run.model)) return false;
+  if (typeof run.modelDigest !== 'string' || !run.modelDigest.trim() || run.modelDigest.length > 256) return false;
+  return true;
+}
+
+export function buildModelTuningEntry(run, {maxThreads = 256, numThread, numBatch} = {}) {
+  if (!isWinningBenchmarkRun(run)) throw fail('Only completed benchmarks where every trial passed can be saved to model tuning.', 400);
+  const runThread = run.settings?.options?.num_thread;
+  const runBatch = run.settings?.options?.num_batch;
+  let resolvedThread;
+  if (Number.isInteger(runThread)) {
+    if (runThread < 1 || runThread > maxThreads) throw fail('The benchmark CPU thread setting exceeds this machine’s available threads.', 400);
+    if (numThread !== undefined && numThread !== null && numThread !== runThread) throw fail('Cannot override the CPU thread count that was explicitly measured by this benchmark.', 400);
+    resolvedThread = runThread;
+  } else {
+    throw fail('This run used runtime-auto CPU threads. Rerun with an explicit thread count before saving measured tuning.', 400);
+  }
+  let resolvedBatch;
+  if (Number.isInteger(runBatch)) {
+    if (runBatch < 32 || runBatch > 2048) throw fail('The benchmark batch size is outside the supported 32–2048 range.', 400);
+    if (numBatch !== undefined && numBatch !== null && numBatch !== runBatch) throw fail('Cannot override the batch size that was explicitly measured by this benchmark.', 400);
+    resolvedBatch = runBatch;
+  } else if (numBatch !== undefined && numBatch !== null) {
+    throw fail('Cannot save a batch size that this benchmark did not measure.', 400);
+  }
+  const warm = run.summary?.phases?.warm?.medians || {};
+  const tps = finite(warm.tokensPerSecond);
+  const wall = finite(warm.wallMs);
+  const threadNote = Number.isInteger(runThread) ? `${resolvedThread} threads (measured)` : `${resolvedThread} threads (default)`;
+  const parts = [
+    `Benchmark ${String(run.id || '').slice(0, 8)}`,
+    `${run.summary.passedTrials}/${run.plannedTrials} passed`,
+    `${run.contextTokens} ctx`,
+    threadNote,
+    ...(resolvedBatch !== undefined ? [`batch ${resolvedBatch}`] : []),
+    ...(tps !== null ? [`warm ${tps.toFixed(1)} tok/s`] : []),
+    ...(wall !== null ? [`${(wall / 1000).toFixed(2)}s`] : []),
+  ];
+  return {
+    num_thread: resolvedThread,
+    ...(resolvedBatch !== undefined ? {num_batch: resolvedBatch} : {}),
+    modelDigest: run.modelDigest,
+    measuredAt: typeof run.endedAt === 'string' && run.endedAt ? run.endedAt : (typeof run.startedAt === 'string' && run.startedAt ? run.startedAt : new Date().toISOString()),
+    benchmarkId: run.id,
+    contextTokens: run.contextTokens,
+    summary: parts.join(' · ').slice(0, 400),
+  };
+}
+
+export function createLocalPerformanceBenchmark({dataDir, ollamaBase, maxThreads = 256, defaultThreads = null, isBusy = () => false, acquire = async () => () => {}, hardware = () => null, sampleResources = async () => null, fetchImpl = fetch}) {
   const directory = path.join(dataDir, 'performance-benchmarks');
   const reports = new Map();
   let active = null, controller = null, job = null, writes = Promise.resolve();
@@ -338,13 +396,16 @@ export function createLocalPerformanceBenchmark({dataDir, ollamaBase, isBusy = (
   async function start(input = {}) {
     if (active || isBusy()) throw fail('Finish or stop current work before starting a performance benchmark.', 409);
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail('Supply benchmark settings as an object.');
-    const {model, contextTokens = 16384, repetitions = 2, timeoutSeconds = 180} = input;
+    const {model, contextTokens = 16384, repetitions = 2, timeoutSeconds = 180, numThread = defaultThreads, numBatch = null} = input;
     if (typeof model !== 'string' || !model.trim() || model.length > 200 || /[\x00-\x20]/.test(model)) throw fail('Choose an installed local Ollama model.');
     if (!CONTEXTS.includes(contextTokens)) throw fail('Context must be 4096, 8192, 16384 or 32768 tokens.');
     if (!Number.isInteger(repetitions) || repetitions < 1 || repetitions > 3) throw fail('Choose between one and three paired repetitions.');
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 30 || timeoutSeconds > 600) throw fail('Trial timeout must be between 30 and 600 seconds.');
+    if (numThread !== null && (!Number.isInteger(numThread) || numThread < 1 || numThread > maxThreads)) throw fail(`CPU threads must be an integer between 1 and ${maxThreads}.`);
+    if (numBatch !== null && (!Number.isInteger(numBatch) || numBatch < 32 || numBatch > 2048)) throw fail('Batch size must be an integer between 32 and 2048.');
     const origin = localOrigin(typeof ollamaBase === 'function' ? ollamaBase() : ollamaBase);
-    const run = {schema: 1, id: randomUUID(), model, modelDigest: null, status: 'validating', startedAt: new Date().toISOString(), endedAt: null, contextTokens, repetitions, timeoutSeconds, plannedTrials: PERFORMANCE_BENCHMARK_CASES.length * repetitions * 2, trials: [], currentTrial: null, environment: null, settings: {think: false, keepAlive: '5m', options: {num_ctx: contextTokens, temperature: 0, seed: 42, num_predict: 512}, numThread: 'runtime-auto (not supplied)', numGpu: 'runtime-auto (not supplied)', maxStreamBytes: MAX_STREAM_BYTES, sampleIntervalMs: 1000}, fixtures: PERFORMANCE_BENCHMARK_CASES, scope: 'Fixed public inference fixtures only. Cold means selected Ollama model unloaded and verified absent; OS disk caches are not cleared. Warm requires the same digest and context resident. Whole-system RAM/GPU samples are not per-model allocations. The requested context changes test allocation, not prompt length. No tools execute or automatic tuning is applied; normal saved model settings remain unchanged.'};
+    const options = {num_ctx: contextTokens, temperature: 0, seed: 42, num_predict: 512, ...(numThread !== null ? {num_thread: numThread} : {}), ...(numBatch !== null ? {num_batch: numBatch} : {})};
+    const run = {schema: 1, id: randomUUID(), model, modelDigest: null, status: 'validating', startedAt: new Date().toISOString(), endedAt: null, contextTokens, repetitions, timeoutSeconds, plannedTrials: PERFORMANCE_BENCHMARK_CASES.length * repetitions * 2, trials: [], currentTrial: null, environment: null, settings: {think: false, keepAlive: '5m', options, numThread: numThread !== null ? numThread : 'runtime-auto (not supplied)', ...(numBatch !== null ? {numBatch} : {}), numGpu: 'runtime-auto (not supplied)', maxStreamBytes: MAX_STREAM_BYTES, sampleIntervalMs: 1000}, fixtures: PERFORMANCE_BENCHMARK_CASES, scope: 'Fixed public inference fixtures only. Cold means selected Ollama model unloaded and verified absent; OS disk caches are not cleared. Warm requires the same digest and context resident. Whole-system RAM/GPU samples are not per-model allocations. The requested context changes test allocation, not prompt length. No tools execute or automatic tuning is applied; normal saved model settings remain unchanged unless you explicitly save a passing run.'};
     run.summary = summarize(run);
     // Reserve synchronously, before initialization, metadata lookup, or other awaits.
     active = run; controller = new AbortController();
@@ -407,11 +468,17 @@ export function createLocalPerformanceBenchmark({dataDir, ollamaBase, isBusy = (
     return [...reports.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 30).map(run => structuredClone(active?.id === run.id ? active : run));
   }
 
+  async function get(id) {
+    await ready; await writes;
+    const run = active?.id === id ? active : reports.get(id);
+    return run ? structuredClone(run) : null;
+  }
+
   async function shutdown() {
     if (active && controller) { active.stopRequested = true; controller.abort(new DOMException('Vanta is shutting down.', 'AbortError')); }
     if (job) await job.catch(() => {});
     await writes;
   }
 
-  return {start, stop, list, shutdown, get active() { return active; }};
+  return {start, stop, list, get, shutdown, get active() { return active; }};
 }

@@ -10,7 +10,7 @@
   };
   const endpoint = '/api/performance-benchmarks';
   const activeStatuses = new Set(['validating', 'running', 'stopping']);
-  const state = {runs: [], active: null, pending: false, request: null, pollController: null, timer: null, visible: false, loaded: false, signature: null};
+  const state = {runs: [], tuning: null, notice: '', active: null, pending: false, request: null, pollController: null, timer: null, visible: false, loaded: false, signature: null};
   const metricLabels = [
     ['wallMs', 'Wall time', duration], ['firstOutputMs', 'Time to first output', duration], ['firstAnswerMs', 'Time to first answer', duration],
     ['loadMs', 'Model load', duration], ['promptEvalMs', 'Prompt evaluation', duration], ['evalMs', 'Token generation', duration],
@@ -39,6 +39,30 @@
   function runCounts(run) {
     const summary = run.summary || {};
     return `${count(summary.completedTrials)}/${count(run.plannedTrials)} completed · ${count(summary.passedTrials)} passed · ${count(summary.failedTrials)} failed`;
+  }
+  function isWinningRun(run) {
+    const summary = run?.summary || {};
+    return run?.status === 'completed' && Number.isInteger(run.plannedTrials) && run.plannedTrials > 0 && summary.completedTrials === run.plannedTrials && summary.passedTrials === run.plannedTrials && summary.failedTrials === 0 && Boolean(run.model) && Boolean(run.modelDigest);
+  }
+  function fastestWinningByModel(runs) {
+    const best = new Map();
+    const counts = new Map();
+    for (const run of runs) {
+      if (!isWinningRun(run)) continue;
+      counts.set(run.model, (counts.get(run.model) || 0) + 1);
+      const warm = run.summary?.phases?.warm?.medians || {};
+      const tps = known(warm.tokensPerSecond) ? warm.tokensPerSecond : -1;
+      const wall = known(warm.wallMs) ? warm.wallMs : Infinity;
+      const current = best.get(run.model);
+      if (!current || tps > current.tps || (tps === current.tps && wall < current.wall)) best.set(run.model, {id: run.id, tps, wall});
+    }
+    const winners = new Set();
+    for (const [model, entry] of best) if ((counts.get(model) || 0) > 1) winners.add(entry.id);
+    return winners;
+  }
+  function isSavedTuning(run) {
+    const saved = state.tuning?.hardwareMatched ? state.tuning?.models?.[run.model] : null;
+    return Boolean(saved && saved.benchmarkId === run.id && (!saved.modelDigest || saved.modelDigest === run.modelDigest));
   }
   function selectedModel() { return $('composer-model')?.value || ''; }
   function modelIssue(model) {
@@ -84,12 +108,13 @@
   }
   function render() {
     const active = activeRun(), latest = active || state.runs[0];
-    const status = latest ? `${statusName(latest.status)} · ${runCounts(latest)}${latest.currentTrial ? ' · Current: ' + currentLabel(latest.currentTrial) : ''}` : 'No benchmarks yet. Start a benchmark to measure the selected local model.';
+    const status = latest ? `${statusName(latest.status)} · ${runCounts(latest)}${latest.currentTrial ? ' · Current: ' + currentLabel(latest.currentTrial) : ''}${state.notice ? ' · ' + state.notice : ''}` : (state.notice || 'No benchmarks yet. Start a benchmark to measure the selected local model.');
     if (controls.status.textContent !== status) controls.status.textContent = status;
     syncControls();
-    const signature = JSON.stringify(state.runs);
+    const signature = JSON.stringify({runs: state.runs, tuning: state.tuning, pending: state.pending, active: Boolean(active)});
     if (signature === state.signature) return;
     state.signature = signature;
+    const fastestWinners = fastestWinningByModel(state.runs);
     const expanded = new Map([...controls.results.querySelectorAll('details[data-benchmark-key]')].map(element => [element.dataset.benchmarkKey, element.open]));
     function details(key, title, initiallyOpen = false) {
       const element = node('details');
@@ -102,17 +127,35 @@
     for (const run of state.runs) {
       const wrapper = node('div');
       if (run.error) wrapper.append(node('p', `${statusName(run.status)}: ${run.error}`, 'team-validation warn'));
-      const report = details(run.id, `${run.model || 'Unknown model'} · ${statusName(run.status)} · ${runCounts(run)}`, run.id === active?.id);
+      const winning = isWinningRun(run), savedTuning = winning && isSavedTuning(run), fastest = fastestWinners.has(run.id);
+      const titleBadges = [fastest ? 'Fastest passing run' : '', savedTuning ? 'Saved tuning' : ''].filter(Boolean).join(' · ');
+      const report = details(run.id, `${run.model || 'Unknown model'} · ${statusName(run.status)} · ${runCounts(run)}${titleBadges ? ' · ' + titleBadges : ''}`, run.id === active?.id);
       report.append(node('p', `Context: ${count(run.contextTokens)} tokens · ${count(run.repetitions)} repetitions per fixture and phase · Started: ${run.startedAt || 'n/a'}`));
       if (typeof run.scope === 'string') report.append(node('p', run.scope));
       if (run.currentTrial) report.append(node('p', `Current trial: ${currentLabel(run.currentTrial)}`));
+      const actions = node('div', null, 'team-actions');
       const button = node('button', 'Download report JSON', 'team-action');
       button.type = 'button';
       button.addEventListener('click', () => download(run));
-      report.append(button);
+      actions.append(button);
+      if (winning && Number.isInteger(run.settings?.options?.num_thread)) {
+        const saveButton = node('button', savedTuning ? 'Saved to model tuning' : 'Save to model tuning', 'team-action');
+        saveButton.type = 'button';
+        saveButton.dataset.saveTuningId = run.id;
+        saveButton.disabled = state.pending || Boolean(active);
+        saveButton.addEventListener('click', () => mutate(async () => {
+          const result = await request(`${endpoint}/${encodeURIComponent(run.id)}/save-tuning`, 'POST', {});
+          if (result.tuning) state.tuning = result.tuning;
+          state.notice = `Saved ${run.model} to data/model-tuning.json.`;
+          return result;
+        }));
+        actions.append(saveButton);
+      }
+      if (winning && !Number.isInteger(run.settings?.options?.num_thread)) report.append(node('p', 'Rerun this benchmark to measure an explicit CPU thread setting before saving tuning.'));
+      report.append(actions);
       const metadata = details(`${run.id}:metadata`, 'Runtime, hardware and benchmark settings');
       const environment = run.environment || {}, hardware = environment.hardware || {}, settings = run.settings || {};
-      metadata.append(line('Runtime', [environment.runtime, environment.runtimeVersion].filter(Boolean).join(' ') || 'n/a'), line('Model digest', run.modelDigest || 'n/a'), line('CPU', hardware.cpu || 'n/a'), line('Logical CPU threads', count(hardware.logicalCpuThreads)), line('GPU', hardware.gpu || 'n/a'), line('System RAM capacity · GiB', decimal(hardware.totalRamGb)), line('GPU memory capacity · GiB', decimal(hardware.vramGb)), line('Thinking requested', settings.think === true ? 'On' : settings.think === false ? 'Off' : 'n/a'), line('Temperature', decimal(settings.options?.temperature)), line('Seed', count(settings.options?.seed)), line('Output token limit', count(settings.options?.num_predict)), line('CPU threads requested', settings.numThread || 'n/a'), line('GPU layers requested', settings.numGpu || 'n/a'));
+      metadata.append(line('Runtime', [environment.runtime, environment.runtimeVersion].filter(Boolean).join(' ') || 'n/a'), line('Model digest', run.modelDigest || 'n/a'), line('CPU', hardware.cpu || 'n/a'), line('Logical CPU threads', count(hardware.logicalCpuThreads)), line('GPU', hardware.gpu || 'n/a'), line('System RAM capacity · GiB', decimal(hardware.totalRamGb)), line('GPU memory capacity · GiB', decimal(hardware.vramGb)), line('Thinking requested', settings.think === true ? 'On' : settings.think === false ? 'Off' : 'n/a'), line('Temperature', decimal(settings.options?.temperature)), line('Seed', count(settings.options?.seed)), line('Output token limit', count(settings.options?.num_predict)), line('CPU threads requested', settings.numThread || 'n/a'), ...(settings.numBatch !== undefined ? [line('Batch size requested', count(settings.numBatch))] : []), line('GPU layers requested', settings.numGpu || 'n/a'));
       report.append(metadata);
       for (const phase of ['cold', 'warm']) {
         const summary = run.summary?.phases?.[phase];
@@ -149,6 +192,7 @@
       try {
         const result = await request(endpoint, 'GET', undefined, state.pollController.signal);
         state.runs = Array.isArray(result.runs) ? result.runs : [];
+        if (result.tuning !== undefined) state.tuning = result.tuning;
         state.active = typeof result.active === 'string' ? result.active : result.active?.id || null;
         state.loaded = true;
         showError('');
@@ -173,19 +217,23 @@
     try {
       if (state.request) { state.pollController?.abort(); await state.request.catch(() => {}); }
       const result = await action();
-      if (result.run) {
+      if (result?.run) {
         state.runs = [result.run, ...state.runs.filter(run => run.id !== result.run.id)];
         state.active = activeStatuses.has(result.run.status) ? result.run.id : null;
         render();
+      } else if (result?.tuning) {
+        state.tuning = result.tuning;
+        render();
       }
       await refresh(true);
-    } catch (error) { showError(error); }
-    finally { state.pending = false; syncControls(); schedule(); }
+    } catch (error) { state.notice = ''; showError(error); }
+    finally { state.pending = false; syncControls(); render(); schedule(); }
   }
   controls.start.addEventListener('click', () => {
     const model = selectedModel(), issue = modelIssue(model);
     if (issue) return showError(new Error(issue));
     if (activeRun()) return;
+    state.notice = '';
     const body = {model, contextTokens: Number(controls.context.value), repetitions: Number(controls.repetitions.value)};
     mutate(() => request(endpoint, 'POST', body));
   });

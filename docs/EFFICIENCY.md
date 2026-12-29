@@ -32,6 +32,10 @@ Unchanged team-list polls reuse serialized response bytes and their ETag. Saves,
 
 These reduce avoidable orchestration, serialization and display work. They do not establish a particular model speedup. Model comparisons require controlled cold/warm runs on the same hardware, context settings and correctness checks.
 
-Agent Teams includes a [local inference benchmark](LOCAL-PERFORMANCE-BENCHMARK.md) with paired cold/warm trials, exact fixture checks, response timing and sampled RAM/VRAM. Reports retain failed trials and the measured model/settings. This measures fixed inference workloads; it does not establish full agent-workflow performance or automatically change saved tuning.
+Agent Teams includes a [local inference benchmark](LOCAL-PERFORMANCE-BENCHMARK.md) with paired cold/warm trials, exact fixture checks, response timing and sampled RAM/VRAM. Reports retain failed trials and the measured model/settings. This measures fixed inference workloads; it does not establish full agent-workflow performance or automatically change saved tuning. Completed runs where every trial passed on matching hardware can be explicitly saved into `data/model-tuning.json` from the benchmark panel.
 
 GitHub distributes source changes. Existing installations need a rebuilt and verified executable to run them.
+
+Missing `site_read`, `site_excerpt`, and `site_grep` targets now return an honest failure with up to 25 existing readable source paths, the filtered total, a truncation flag, and the source revision. Sensitive, hidden, generated, and linked paths are excluded from that hint. Optional manifests and declared optional runtime files keep their existing metadata outcomes.
+
+Within a task, identical missing reads reuse the negative observation only after checking the current revision and target absence. Later roles receive a compact missing-path handoff. A created file or changed revision permits a fresh read, including files in generated folders excluded from revision tracking. Reused failures remain failures and do not receive new execution receipts. This avoids repeated directory searches; it does not guarantee a model will choose the correct next action.

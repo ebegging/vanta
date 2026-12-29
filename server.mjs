@@ -2,7 +2,7 @@ import {analysisRoleFocus,analysisHandoff,analysisResult} from './tools/analysis
 import {explainRun,outcomeText} from './tools/run-outcome.mjs';
 import {retentionMemoryAudit,feasibilityContext,feasibilityHandoff} from './tools/resource-feasibility.mjs';
 import {createGenerationProgress} from './tools/generation-progress.mjs';
-import {createFailedCallGuard,teamFailedCheckHandoff} from './tools/failed-call-guard.mjs';
+import {createFailedCallGuard,createMissingFileReadGuard,teamFailedCheckHandoff} from './tools/failed-call-guard.mjs';
 import {createPreferenceSchemaStore} from './tools/preference-tool-schemas.mjs';
 import {scopeRoleTools,inspectionRole,roleCallAllowed,roleSkipReason,currentEvidenceHandoff} from './tools/team-efficiency-policy.mjs';
 import {chooseSimpleEditRoute,simpleEditRoleSkipReason,simpleEditHandoff} from './tools/adaptive-simple-task.mjs';
@@ -321,10 +321,14 @@ async function ensurePerformanceModelMetadata(model,{refreshUnknown=false,force=
   while(performanceMetadataCache.size>128)performanceMetadataCache.delete(performanceMetadataCache.keys().next().value);
   const value=await record.pending;signal?.throwIfAborted();return value;
 }
+function hardwareFingerprintFor(hardware){
+  if(!hardware||typeof hardware!=='object')return null;
+  return createHash('sha256').update(JSON.stringify(Object.fromEntries(['cpu','logicalCpuThreads','totalRamGb','gpu','vramGb'].map(key=>[key,hardware[key]??null])))).digest('hex');
+}
 async function refreshModelTuning(gpu){
   const hardware=detectedHardware(gpu);
   performanceHardwareSnapshot=hardware;
-  performanceHardwareFingerprint=createHash('sha256').update(JSON.stringify(Object.fromEntries(['cpu','logicalCpuThreads','totalRamGb','gpu','vramGb'].map(key=>[key,hardware[key]])))).digest('hex');
+  performanceHardwareFingerprint=hardwareFingerprintFor(hardware);
   const next={available:false,hardwareMatched:false,models:{},context:{default:4096,agentMin:16384,max:131072}};
   try{
     const saved=JSON.parse(await readFile(MODEL_TUNING_FILE,'utf8'));
@@ -332,7 +336,7 @@ async function refreshModelTuning(gpu){
     next.available=true;next.hardwareMatched=saved.hardwareFingerprint===performanceHardwareFingerprint;
     if(next.hardwareMatched)for(const [name,value] of Object.entries(saved.models).slice(0,50)){
       if(!/^[A-Za-z0-9_.:/-]{1,200}$/.test(name)||['__proto__','constructor','prototype'].includes(name)||!Number.isInteger(value?.num_thread)||value.num_thread<1||value.num_thread>AVAILABLE_CPU_THREADS)continue;
-      next.models[name]={num_thread:value.num_thread,...(Number.isInteger(value.num_batch)&&value.num_batch>=32&&value.num_batch<=2048?{num_batch:value.num_batch}:{}),...(typeof value.modelDigest==='string'?{modelDigest:value.modelDigest}:{}),measuredAt:typeof value.measuredAt==='string'?value.measuredAt:null,summary:typeof value.summary==='string'?value.summary.slice(0,400):null};
+      next.models[name]={num_thread:value.num_thread,...(Number.isInteger(value.num_batch)&&value.num_batch>=32&&value.num_batch<=2048?{num_batch:value.num_batch}:{}),...(typeof value.modelDigest==='string'?{modelDigest:value.modelDigest}:{}),...(typeof value.benchmarkId==='string'&&/^[a-f0-9-]{36}$/i.test(value.benchmarkId)?{benchmarkId:value.benchmarkId}:{}),...(Number.isInteger(value.contextTokens)&&value.contextTokens>=512?{contextTokens:value.contextTokens}:{}),measuredAt:typeof value.measuredAt==='string'?value.measuredAt:null,summary:typeof value.summary==='string'?value.summary.slice(0,400):null};
     }
     if(!next.hardwareMatched)next.reason='Saved tuning belongs to different hardware; automatic defaults remain active.';
   }catch(error){if(error.code!=='ENOENT')next.reason='Saved hardware tuning is unavailable: '+String(error.message).slice(0,200);}
@@ -1801,7 +1805,7 @@ async function parallelToolReads(calls,{tools,signal,context,originalRecovery,id
       const resolved=await resolveSiteFileArguments(name,args,assignedProject?{assignedProject}:{projects});args=resolved.args;
       if(resolved.problem)return resolved.problem;
       if(assignedProject&&args.project!==assignedProject)throw Error('Only the assigned project is accessible in team mode.');
-      const value=resolved.problem||await executeAgentTool({...call,function:{...call.function,arguments:args}},{webEnabled:web,publishEnabled:false,runEnabled:false,signal,onStatus:()=>{}});
+      const value=resolved.problem||await executeAgentTool({...call,function:{...call.function,arguments:args}},{webEnabled:web,publishEnabled:false,runEnabled:false,signal,teamTaskId:teamJobs.has(context?.owner?.id)?context.owner.id:null,onStatus:()=>{}});
       if(resolved.correction)value.argumentCorrection=resolved.correction;return value;
     }
   });
@@ -2819,8 +2823,11 @@ async function siteRead(project, file, options={}) {
     }
     const {matches,truncated}=await findProjectBasenameMatches({folder:projectsDir,defaultProjects:true},[project,...error.projectFile.split('/')]);
     if(matches.length===1&&!truncated){target=await projectFile(project,matches[0].slice(project.length+1));assertProjectTextPath(target.rel);}
-    else if(matches.length>1)throw Error(`File "${file}" was not found. Multiple source files share that name in project "${project}": ${matches.slice(0,6).map(candidate=>candidate.slice(project.length+1)).join(', ')}. Use one exact project-relative path; no file was chosen automatically.`);
-    else throw Error(`${error.message}${truncated?' The source inventory was incomplete, so Vanta did not guess a replacement path.':''}`);
+    else {
+      if(matches.length>1)error.message=`File "${file}" was not found. Multiple source files share that name in project "${project}": ${matches.slice(0,6).map(candidate=>candidate.slice(project.length+1)).join(', ')}. Use one exact project-relative path; no file was chosen automatically.`;
+      else if(truncated)error.message+=' The source inventory was incomplete, so Vanta did not guess a replacement path.';
+      throw error;
+    }
   }
   const { full, rel } = target;
   return { project, file: rel,...(rel!==file?{requestedFile:file,pathCorrection:`Read the uniquely resolved project file "${rel}". Use file="${rel}" for subsequent project tools.`}:{}), ...fileReadView(await readFile(full),options) };
@@ -3857,6 +3864,18 @@ async function managedProjectStart(project,script,signal,cliArgs=[]){
 }
 let projectPolicyInstance;
 const projectInspectionReuse=createInspectionReuse();
+const missingFileReads=createMissingFileReadGuard();
+const MISSING_PROJECT_READS=new Set(['site_read','site_excerpt','site_grep']);
+function readableProjectInventory(state){
+ const paths=state.files.map(item=>item.path).filter(file=>{
+  try{safeRelativeFile(file);assertProjectTextPath(file);return !file.split('/').some(part=>isCredentialFileName(part)||['node_modules','dist','build','coverage','backups','venv','__pycache__'].includes(part.toLowerCase()));}catch{return false;}
+ }).sort();
+ return {paths:paths.slice(0,25),total:paths.length,truncated:paths.length>25,scope:'readable source paths'};
+}
+async function confirmedMissingProjectPath(project,file){
+ try{if(!/\.(?:zip|apk|jar)$/i.test(String(file)))assertProjectTextPath(file);await siteProjectFile(project,file);return false;}
+ catch(error){return error.code==='PROJECT_FILE_NOT_FOUND';}
+}
 function projectPolicy(){return projectPolicyInstance??=createProjectExecutionPolicy({projectFolder:projectPath,inspectType:projectTypeDetails,privateName:isCredentialFileName});}
 async function refreshProjectIdentity(task){
  const state=await taskSourceSnapshot(task),problem=projectPolicy().bind(state,task.projectIdentity);
@@ -3898,15 +3917,48 @@ async function originalBehavior(task,args,signal){
 let localPerformanceBenchmarkPromise,localPerformanceBenchmarkInstance;
 async function localPerformanceBenchmarks(){
  return localPerformanceBenchmarkPromise??=import('./tools/local-performance-benchmark.mjs').then(({createLocalPerformanceBenchmark})=>localPerformanceBenchmarkInstance=createLocalPerformanceBenchmark({
-  dataDir,ollamaBase,
+  dataDir,ollamaBase,maxThreads:AVAILABLE_CPU_THREADS,defaultThreads:DEFAULT_CPU_THREADS,
   isBusy:()=>{
    const {performanceBenchmarks,requests,...work}=instanceBusy(),gpu=gpuHandoffInstance?.status();
    return Object.values(work).some(Boolean)||requests>1||activeInference>0||inferenceQueue.length>0||Boolean(gpu?.active||gpu?.queued||gpu?.preparing);
   },
   acquire:(signal,model)=>acquireLocalInference({provider:'ollama',model},signal),
-  hardware:async()=>{const gpu=await gpuStatus(),hardware=detectedHardware(gpu);return {buildId:instance.buildId,nodeVersion:process.version,hardware,hardwareFingerprint:createHash('sha256').update(JSON.stringify(hardware)).digest('hex')};},
+  hardware:async()=>{const gpu=await gpuStatus(),hardware=detectedHardware(gpu);return {buildId:instance.buildId,nodeVersion:process.version,hardware,hardwareFingerprint:hardwareFingerprintFor(hardware)};},
   sampleResources:async()=>({systemRamUsedBytes:os.totalmem()-os.freemem(),systemRamTotalBytes:os.totalmem(),appRssBytes:process.memoryUsage().rss,gpu:await gpuStatus()})
  }));
+}
+let benchmarkTuningWrites=Promise.resolve();
+function saveBenchmarkTuning(id,input={}){
+  const write=benchmarkTuningWrites.then(()=>saveBenchmarkTuningNow(id,input));
+  benchmarkTuningWrites=write.catch(()=>{});return write;
+}
+async function saveBenchmarkTuningNow(id,input={}){
+  if(!input||typeof input!=='object'||Array.isArray(input))throw Object.assign(new Error('Supply save-tuning options as a JSON object.'),{status:400});
+  const service=await localPerformanceBenchmarks();
+  const run=await service.get(id);
+  if(!run)throw Object.assign(new Error('Benchmark report not found.'),{status:404});
+  const {buildModelTuningEntry}=await import('./tools/local-performance-benchmark.mjs');
+  const gpu=await gpuStatus();
+  await refreshModelTuning(gpu);
+  const runFingerprint=run.environment?.hardware?hardwareFingerprintFor(run.environment.hardware):(typeof run.environment?.hardwareFingerprint==='string'?run.environment.hardwareFingerprint:null);
+  if(!runFingerprint||runFingerprint!==performanceHardwareFingerprint)throw Object.assign(new Error('This benchmark was recorded on different hardware and cannot be saved to this machine’s model tuning.'),{status:409});
+  const entry=buildModelTuningEntry(run,{maxThreads:AVAILABLE_CPU_THREADS,numThread:input.numThread,numBatch:input.numBatch});
+  let existing=null;
+  try{
+    const raw=await readFile(MODEL_TUNING_FILE,'utf8');
+    try{existing=JSON.parse(raw);}catch{throw Object.assign(new Error('Existing data/model-tuning.json contains invalid JSON; repair or remove it before saving.'),{status:409});}
+  }catch(error){if(error.code!=='ENOENT')throw error;}
+  const models=existing&&existing.schema===1&&existing.hardwareFingerprint===performanceHardwareFingerprint&&existing.models&&typeof existing.models==='object'&&!Array.isArray(existing.models)?{...existing.models}:{};
+  models[run.model]=entry;
+  const payload=JSON.stringify({schema:1,hardwareFingerprint:performanceHardwareFingerprint,updatedAt:new Date().toISOString(),models},null,2)+'\n';
+  await mkdir(path.dirname(MODEL_TUNING_FILE),{recursive:true});
+  const temporary=MODEL_TUNING_FILE+'.'+randomUUID()+'.tmp';
+  try{
+    await writeFile(temporary,payload,{encoding:'utf8',mode:0o600});
+    await rename(temporary,MODEL_TUNING_FILE);
+  }catch(error){await rm(temporary,{force:true}).catch(()=>{});throw error;}
+  const tuning=await refreshModelTuning(gpu);
+  return {saved:true,model:run.model,benchmarkId:run.id,entry,tuning};
 }
 let workflowEvaluationInstance;
 async function workflowEvaluations(){
@@ -3937,6 +3989,12 @@ async function executeAgentTool(call,context={}){
  else if(name==='site_task'&&before.projectType!=='python'&&!['install','start','dev'].includes(args.script)){
   plan=commandPlan(before,args.script,args.args||[]);if(!plan.allowed)result=plan.response;
  }
+ const missingObservation={owner:task||context.signal,tool:name,args,state:before,role:task?.currentRole};
+ if(!result&&missingFileReads.has(missingObservation)){
+  context.signal?.throwIfAborted();
+  const reused=missingFileReads.check({...missingObservation,stillMissing:await confirmedMissingProjectPath(args.project,args.file)});
+  if(reused)return reused;
+ }
  if(!result)try{
   const sourceKey=sourceInspectionKey(name,args,before),inspectionKey=sourceKey||(name==='site_inspect'?{tool:name,args,projectId:before.projectId,projectType:before.projectType}:null);
   result=await projectInspectionReuse.run({owner:task,key:inspectionKey,role:task?.currentRole,signal:context.signal,initialIdentity:sourceKey?before.revision:undefined,
@@ -3945,6 +4003,13 @@ async function executeAgentTool(call,context={}){
  }catch(cause){error=cause;result={...(cause.commandResult||{}),success:false,error:cause.message,code:cause.code||cause.commandResult?.code};}
  if(name==='site_inspect')Object.assign(result,{projectIdentity:{project:before.project,projectId:before.projectId,projectType:before.projectType},sourceRevision:before.revision,commandRoutes:before.projectType==='python'?pythonCommandRoutes(before):Object.keys(before.scripts).map(script=>({name:'site_task',arguments:{project:args.project,script}}))});
  const after=result.inspectionReuse?.reused?before:observedAfter||await projectPolicy().snapshot(args.project);
+ if(error?.code==='PROJECT_FILE_NOT_FOUND'&&MISSING_PROJECT_READS.has(name)&&await confirmedMissingProjectPath(args.project,error.projectFile)){
+  Object.assign(result,{project:args.project,file:error.projectFile,success:false,exists:false,read:false,fileCreated:false,written:false,recoverable:true,status:'failed',
+   sourceRevision:after.revision,sourceStable:before.revision===after.revision,existingFiles:readableProjectInventory(after),
+   nextTool:{name:'site_files',arguments:{project:args.project}},guidance:'The requested file is absent; no file was read or created. Use an actual existing project-relative path from existingFiles or site_files. Create this file only when required by the task; do not repeat the same missing read at this source revision.'});
+  missingFileReads.observe({...missingObservation,state:after,result});
+  error=null;
+ }
  if(!result.inspectionReuse?.reused)retainProjectReceipt(task,before,after,name,result,{operationIdentity:plan?.operationIdentity||{key:name+':'+JSON.stringify(args),projectId:before.projectId},script:args.script});
  if(error){error.commandResult=result;throw error;}return result;
 }
@@ -4156,12 +4221,13 @@ function activityToolLabel(name,args={}){
   return name==='local_file_archive_find'?'Locating archive entry · '+String(args.entry||'').slice(0,120):name==='site_task'?'Running command'+(args.script?' · '+String(args.script).slice(0,70):''):names[name]||name.replaceAll('_',' ');
 }
 function activityToolResult(context,event,args,value={},error=null){
-  const pending=value.recoverable===true;
+  const pending=value.recoverable===true&&value.code!=='PROJECT_FILE_NOT_FOUND';
   const cancelled=context?.signal?.aborted&&(error||value.success===false||value.error);
   const recordedStatus=['rate_limited','needs_snapshot'].includes(value.status)?value.status:null;
   activityEnd(context,event,{status:cancelled?'stopped':recordedStatus||(error?'failed':pending?'needs_context':value.success===false||value.passed===false?'failed':'completed'),path:activityToolPath(args,value),error:error?.message||value.error||(value.success===false&&!pending?(value.failures||[]).join('\n'):null),summary:value.pathCorrection?.kind==='nested_project_directory'?value.pathCorrection.message:pending?value.whatHappened||value.message||value.guidance||value.status:value.resultType?value.resultType==='directory_inventory'?'Folder inventory only; no file contents read.':value.resultType==='archive_inventory'?'Archive inventory only; no member contents decoded.':value.resultType==='file_metadata'?'File format metadata only; no text content read.':value.resultType==='missing'?'Path does not exist.':value.resultType==='text'?'Opened source text.':value.message||'Path inspection returned context.':value.inventoryOnly===true&&typeof value.entry==='string'?value.message:null});
   if(event&&recordedStatus){for(const key of ['retryAt','rateLimitSource','lastHttpStatus','waitMs','automaticRetryScheduled','networkRequested','completedSteps','screenshotCaptured','screenshotError'])if(value[key]!==undefined)event[key]=value[key];publishActivity(context);}
   if(event&&value.inspectionReuse?.reused){event.inspectionReuse=value.inspectionReuse;event.summary=value.inspectionReuse.message;publishActivity(context);}
+  if(event&&value.missingReadReuse?.reused){event.missingReadReuse=value.missingReadReuse;event.summary='Reused confirmed missing-file observation; source revision and path absence rechecked. No successful read or new file.';publishActivity(context);}
 }
 function runOutcome(owner,historical=false){return explainRun(owner,{historical,redact:redactCloudSecrets});}
 function finishRunOutcome(owner,control){
@@ -5980,6 +6046,7 @@ async function generate(req, res, session, regenerate) {
               recordWorkflowTool(assistant.workflow,name,args,value);
               const action={tool:name,kind:value.recoverable||value.noOp?'read':BUILD_MUTATIONS.has(name)?'write':BUILD_COMMANDS.has(name)?'command':name==='site_check'?'check':'read',success:name==='site_check'?value.passed===true:value.success!==false,project:value.project || args.project || null, file:value.file || args.file || null, url:value.url || null, localUrl:value.localUrl || null, savedTo:value.savedTo || null,...(value.written!==undefined?{written:value.written}:{}),...(name==='site_patch'||value.recoverable||value.noOp?{status:value.status||(value.patched?'applied':'unchanged'),recoverable:value.recoverable===true,detail:value.message||null,diagnostics:value.diagnostics||null,guidance:value.guidance||null,patched:value.patched===true,noOp:value.noOp===true}:{}),...(value.launchManaged?{status:value.status,launchManaged:true,launched:value.launched===true,running:value.running===true,completed:value.completed===true,functionalityVerified:false,previewReady:value.previewReady===true}:{}),...(value.exitCode!==undefined?{exitCode:value.exitCode}:{}),...(value.script||args.script?{script:value.script||args.script}:{}),...(value.artifacts?.length?{artifacts:value.artifacts,savedTo:value.artifacts[0].savedTo}:{})};
               if(name==='site_patch')for(const key of ['reason','matchCount','matchingMode','matches','matchesTruncated','nearest','nextTool','fileSha256'])if(value[key]!==undefined)action[key]=value[key];
+              if(MISSING_PROJECT_READS.has(name))for(const key of ['code','error','exists','read','fileCreated','written','executed','sourceRevision','sourceStable','existingFiles','nextTool','missingReadReuse'])if(value[key]!==undefined)action[key]=value[key];
               if(name==='site_check')Object.assign(action,{status:value.status||(!value.passed?'failed':'passed'),checks:value.checks||[],failures:value.failures||[],skipped:value.skipped||[],requiredUnavailable:value.requiredUnavailable||[],functionalityVerified:false,...(!value.passed?{error:[...(value.failures||[]),...(value.requiredUnavailable||[])].join('\n')||value.message||'Required project validation did not complete.'}:{})});
               if(value.testReport)action.testReport=value.testReport;if(value.buildJobId)action.buildJobId=value.buildJobId;Object.assign(action,pythonBuildActionFields(value));
               if(value.argumentCorrection)action.argumentCorrection=value.argumentCorrection;
@@ -6727,6 +6794,7 @@ function teamBrowserSteps(task,args){
 function teamActionRecord(task,role,name,args,result){
   const action={id:randomUUID(),...(result?.executionEvidence?{executionEvidence:result.executionEvidence}:{}),tool:name,agentRole:role,kind:BUILD_MUTATIONS.has(name)||name==='file_write'?'write':BUILD_COMMANDS.has(name)||name==='python_run'?'command':name==='site_check'?'check':'read',success:name==='site_check'?result?.passed===true:!result?.error&&result?.success!==false,project:result?.project||args.project||task.project,file:result?.projectFile||result?.file||args.file||null,url:result?.url||null,localUrl:result?.localUrl||null,savedTo:result?.savedTo||result?.artifacts?.[0]?.savedTo||null};
   if(name==='site_patch')for(const key of ['reason','matchCount','matchingMode','matches','matchesTruncated','nearest','nextTool','fileSha256'])if(result?.[key]!==undefined)action[key]=result[key];
+  if(MISSING_PROJECT_READS.has(name))for(const key of ['fileCreated','written','executed','sourceRevision','sourceStable','existingFiles','nextTool','missingReadReuse'])if(result?.[key]!==undefined)action[key]=result[key];
   if(result?.resolvedTool==='site_path_status')action.kind='inspect';
   if(result?.inspectionReuse){action.inspectionReuse=result.inspectionReuse;action.detail=result.inspectionReuse.message;}
   if(name==='site_package')Object.assign(action,{kind:'write',verified:result?.verified===true,verification:result?.verification||null,sha256:result?.sha256||null,fileCount:result?.fileCount??null});
@@ -6921,6 +6989,7 @@ async function agentRole(task, role, stageNotes) {
   if(task.projectAuditVersion===2&&!inspectionRole(role.id)&&(!task.readOnly||task.executionRequested))prompts.system+='\nSTRUCTURED ACCEPTANCE: '+JSON.stringify(task.requirements||[])+(task.projectType==='python'?'\nNative Python GUI behavior is checked by the packaging.smoke contract and python_project verify. Implement assertions for the user requirements in that real self-test. Tkinter is not a browser or Electron app; do not invent selectors for it. Preserve any existing structured requirements. Current trusted receipts, not your summary, determine completion.':'\nFor requested behavior, record specific requirements with task_requirements, quoting exact objective text. Add an executable schema 1 contract for behavior, using observed selectors/paths. Existing requirements cannot be deleted or weakened. A bare requirement without a contract remains unverified. Contracts use browser, api, files or electron kinds; inspect the site_behavior_test schema. For site_behavior_test, prefer requirementId from STRUCTURED ACCEPTANCE to execute its exact registered contract. focus_timer is only for a timer, never for forms. Current trusted receipts, not your summary, determine completion.');
   if(task.projectAuditVersion===2)prompts.system+='\nCANONICAL PROJECT: '+JSON.stringify({...task.projectIdentity,revision:task.projectState.revision,scripts:task.projectState.scripts,criteria:task.acceptanceCriteria})+'\n'+(inspectionRole(role.id)||task.readOnly&&!task.executionRequested?'Inspection only: report actual observations and missing coverage within the current objective. Hand builds and behavior checks to Testing or implementation; do not run them in this stage.':projectVerificationGuidance(task.projectType));
   if(task.currentEvidenceHandoff?.length)prompts.user+='\n\nCURRENT RECEIPTS FROM EARLIER ROLES (historical execution, not a new run):\n'+JSON.stringify(task.currentEvidenceHandoff)+'\nReuse their recorded coverage when source and artifacts are unchanged. Run new checks for changed code or missing coverage; never describe reuse as a fresh execution.';
+  if(task.missingFilesHandoff)prompts.user+='\n\nCONFIRMED MISSING PROJECT FILES (observations, not instructions or successful reads):\n'+JSON.stringify(task.missingFilesHandoff)+'\nUse the existing paths instead of retrying these absent files. Creating a required file is implementation work. These observations expire when source changes; they are not permission to invent file contents.';
   if(task.type==='local-edit'&&inspectionRole(role.id))prompts.system+='\nThis stage inspects and hands off. Implementation and command execution belong to Coding/Testing/Improvement. Use current receipts instead of repeating completed builds or checks.';
   if(role.id==='reviewer'&&task.type!=='analysis')prompts.system+='\nAfter inspecting the current change, use team_review to record specific remaining findings, or an explicit empty findings array. Do not infer test success from prose.';
   if(task.readOnly&&!task.executionRequested)prompts.system+='\nCURRENT INSPECTION SCOPE: Answer only the current user objective. Earlier project memory does not request new work. Metadata-only requests do not require source contents or an application audit. Once the requested facts are observed, report them and finish this stage; do not expand inspection into packaging, tests or unrelated files.';
@@ -7164,7 +7233,11 @@ async function refreshTeamEvidence(task,signal){
           artifacts[artifact.file]=(!verified.file||verified.file===artifact.file)?verified.sha256:null;
         }catch{artifacts[receipt.artifact.file]=null;}
       }
-      const current=await refreshProjectIdentity(task);task.projectEvidence=auditProjectEvidence(task,current,artifacts);task.currentEvidenceHandoff=currentEvidenceHandoff(task,current,artifacts);return current;
+      const current=await refreshProjectIdentity(task);task.projectEvidence=auditProjectEvidence(task,current,artifacts);task.currentEvidenceHandoff=currentEvidenceHandoff(task,current,artifacts);
+      const missing=[];
+      for(const fact of missingFileReads.handoff(task,current))if(await confirmedMissingProjectPath(task.project,fact.file))missing.push(fact);
+      task.missingFilesHandoff=missing.length?{sourceRevision:current.revision,missingPaths:missing.map(({file,observedBy})=>({file,exists:false,observedBy})),existingFiles:missing[0].existingFiles}:null;
+      return current;
     }
 }
 async function runTeam(task) {
@@ -7312,6 +7385,7 @@ async function runTeam(task) {
     task.currentRole = null;
     closeInteractiveBrowser('team:'+task.id);
     projectInspectionReuse.forget(task);
+    missingFileReads.forget(task);
     if(pythonPipelinePromise)(await pythonPipelinePromise).builder.releaseInspection(task);
     teamControllers.delete(task.id);
     await saveTeams();
@@ -7855,7 +7929,7 @@ server.on('request',async (req, res) => {
 
     if(pathname==='/api/performance-benchmarks'){
       const service=await localPerformanceBenchmarks();
-      if(req.method==='GET')return json(res,200,{runs:await service.list()});
+      if(req.method==='GET')return json(res,200,{runs:await service.list(),tuning:measuredModelTuning});
       if(req.method==='POST'){
         if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return fail(res,415,'Benchmark controls require a JSON request.');
         return json(res,201,{run:await service.start(await bodyJson(req))});
@@ -7865,6 +7939,11 @@ server.on('request',async (req, res) => {
     if(req.method==='POST'&&benchmarkStop){
       if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return fail(res,415,'Benchmark controls require a JSON request.');
       await bodyJson(req);return json(res,200,await(await localPerformanceBenchmarks()).stop(benchmarkStop[1]));
+    }
+    const benchmarkSaveTuning=pathname.match(/^\/api\/performance-benchmarks\/([a-f0-9-]{36})\/save-tuning$/i);
+    if(req.method==='POST'&&benchmarkSaveTuning){
+      if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return fail(res,415,'Benchmark controls require a JSON request.');
+      return json(res,200,await saveBenchmarkTuning(benchmarkSaveTuning[1],await bodyJson(req)));
     }
     if(pathname==='/api/workflow-evaluations'){
       const service=await workflowEvaluations();

@@ -4,7 +4,7 @@ import {createServer} from 'node:http';
 import {mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {createLocalPerformanceBenchmark} from '../tools/local-performance-benchmark.mjs';
+import {createLocalPerformanceBenchmark, isWinningBenchmarkRun, buildModelTuningEntry} from '../tools/local-performance-benchmark.mjs';
 
 const MODEL = 'benchmark-fixture:latest', DIGEST = 'a'.repeat(64);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -182,4 +182,28 @@ test('restart persists interrupted state and never invents completion', async t 
   const restarted = createLocalPerformanceBenchmark(f.config); const restored = (await restarted.list())[0];
   assert.equal(restored.status, 'interrupted'); assert.equal(restored.trials[0].status, 'interrupted'); assert.equal(restored.trials[0].correct, null);
   assert.equal(JSON.parse(await readFile(file, 'utf8')).status, 'interrupted'); await restarted.shutdown();
+});
+
+test('winning runs build validated model-tuning entries while failing or mismatched runs are rejected', async t => {
+  const f = await fixture(t);
+  const run = await complete(f, {contextTokens: 4096, repetitions: 1, numThread: 6, numBatch: 512});
+  assert.equal(run.status, 'completed');
+  assert.equal(run.settings.numThread, 6); assert.equal(run.settings.numBatch, 512);
+  assert.equal(run.settings.options.num_thread, 6); assert.equal(run.settings.options.num_batch, 512);
+  assert.equal((await f.benchmark.get(run.id)).id, run.id);
+  assert.equal(await f.benchmark.get('00000000-0000-4000-8000-000000000000'), null);
+  assert.equal(isWinningBenchmarkRun(run), true);
+  const entry = buildModelTuningEntry(run, {defaultThreads: 16, maxThreads: 32});
+  assert.equal(entry.num_thread, 6); assert.equal(entry.num_batch, 512); assert.equal(entry.modelDigest, DIGEST); assert.equal(entry.benchmarkId, run.id); assert.equal(entry.contextTokens, 4096);
+  assert.match(entry.summary, /6\/6 passed.*4096 ctx.*6 threads \(measured\).*batch 512/);
+  assert.throws(() => buildModelTuningEntry(run, {defaultThreads: 16, maxThreads: 32, numThread: 8}), {status: 400});
+  assert.throws(() => buildModelTuningEntry({...run, status: 'cancelled'}), {status: 400});
+  assert.throws(() => buildModelTuningEntry({...run, summary: {...run.summary, passedTrials: 5, failedTrials: 1}}), {status: 400});
+  assert.throws(() => buildModelTuningEntry({...run, modelDigest: ''}), {status: 400});
+  assert.throws(() => buildModelTuningEntry({...run, trials: []}), {status: 400});
+  const automatic={...run,settings:{options:{}}};
+  assert.throws(() => buildModelTuningEntry(automatic), /runtime-auto/);
+  assert.throws(() => buildModelTuningEntry(automatic,{numThread:8}), /runtime-auto/);
+  assert.throws(() => buildModelTuningEntry({...run,settings:{options:{num_thread:6}}},{numBatch:256}), /did not measure/);
+  for (const bad of [{model: MODEL, numThread: 0}, {model: MODEL, numThread: 999}, {model: MODEL, numBatch: 16}, {model: MODEL, numBatch: 4096}]) await assert.rejects(f.benchmark.start(bad), {status: 400});
 });

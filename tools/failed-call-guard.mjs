@@ -1,5 +1,52 @@
 import {createHash} from 'node:crypto';
 
+const MISSING_READ_TOOLS=new Set(['site_read','site_excerpt','site_grep']);
+
+/** Negative observations are task-local and revision-bound. The caller must
+ * freshly validate path safety and absence before check(), including paths
+ * excluded from source revisions. Reuse never represents a successful read.
+ */
+export function createMissingFileReadGuard(){
+  const owners=new WeakMap();
+  function records(owner){
+    if(!owner||(typeof owner!=='object'&&typeof owner!=='function'))return null;
+    let entries=owners.get(owner);if(!entries){entries=new Map();owners.set(owner,entries);}return entries;
+  }
+  function identity(tool,args,state){
+    return MISSING_READ_TOOLS.has(tool)&&state?.projectId&&state?.revision
+      ?callSignature(tool,{...args,projectId:state.projectId,sourceRevision:state.revision}):null;
+  }
+  return {
+    has({owner,tool,args,state}){const key=identity(tool,args,state);return Boolean(key&&records(owner)?.has(key));},
+    check({owner,tool,args,state,role,stillMissing=false}){
+      const key=identity(tool,args,state),entries=records(owner),prior=key&&entries?.get(key);
+      if(!prior)return null;
+      if(!stillMissing){entries.delete(key);return null;}
+      prior.reuses++;
+      return {...structuredClone(prior.result),executed:false,missingReadReuse:{reused:true,fromRole:prior.role,toRole:role||'chat',observedAt:prior.at,sourceRevision:state.revision,count:prior.reuses},
+        guidance:'This exact missing-file observation was already recorded at the unchanged source revision. Use an actual existing path from existingFiles or site_files; create the requested file only if the task requires it. No read succeeded and no file was created.'};
+    },
+    observe({owner,tool,args,state,role,result}){
+      const key=identity(tool,args,state),entries=records(owner);
+      if(!key||!entries||result?.code!=='PROJECT_FILE_NOT_FOUND'||result.success!==false||result.exists!==false||result.sourceStable!==true||result.sourceRevision!==state.revision||result.missingReadReuse||!result.existingFiles)return false;
+      // Discard older revisions of this project, but retain other project facts.
+      for(const [id,entry] of entries)if(entry.projectId===state.projectId&&entry.result.sourceRevision!==state.revision)entries.delete(id);
+      const saved=structuredClone(result);delete saved.executionEvidence;
+      entries.set(key,{projectId:state.projectId,role:role||'chat',at:new Date().toISOString(),reuses:0,result:saved});
+      while(entries.size>64)entries.delete(entries.keys().next().value);
+      return true;
+    },
+    handoff(owner,state){
+      const unique=new Map();
+      for(const entry of records(owner)?.values()||[])if(entry.projectId===state?.projectId&&entry.result.sourceRevision===state?.revision){
+        const result=entry.result;unique.set(result.file,{file:result.file,exists:false,sourceRevision:result.sourceRevision,observedBy:entry.role,existingFiles:structuredClone(result.existingFiles)});
+      }
+      return [...unique.values()].slice(-8);
+    },
+    forget(owner){if(owner&&(typeof owner==='object'||typeof owner==='function'))owners.delete(owner);}
+  };
+}
+
 const PATH_KEYS=new Set(['file','path','folder','directory']);
 const READ_ONLY_TOOLS=new Set([
   'site_list','site_files','site_inspect','site_search','site_command_logs','site_read','site_grep','site_excerpt','site_status','site_dev_status','site_archive_list',

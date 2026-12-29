@@ -10,6 +10,7 @@ const root=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLTo
 const source=await readFile(path.join(root,'server.mjs'),'utf8');
 function actualFunction(start,end){const from=source.indexOf(start),to=source.indexOf(end,from);assert.ok(from>=0&&to>from,'The production controller function is available.');return source.slice(from,to);}
 const functions=[
+ actualFunction('const MISSING_PROJECT_READS=', '\nfunction readableProjectInventory('),
  actualFunction('function pythonBuildActionFields(', '\nfunction pythonPipelineAction('),
  actualFunction('async function executeAgentToolRaw(', '\n\nawait mkdir(dataDir'),
  actualFunction('function teamActionRecord(', '\nfunction teamSuppliesRequiredInput('),
