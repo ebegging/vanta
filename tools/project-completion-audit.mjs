@@ -3,6 +3,7 @@ import {SOURCE_EVIDENCE_CATEGORIES} from './project-execution-policy.mjs';
 import {auditRequirements} from './task-requirements.mjs';
 
 const labels={source_syntax:'Source and syntax',pure_function_tests:'Pure-function tests',browser_rendering:'Browser rendering and console',application_behavior:'Application behavior',package_verification:'Package verification'};
+const sourceReadTools=new Set(['site_read','site_excerpt','site_grep']);
 const nativePackageRequested=text=>/\b(?:exe|executables?|pyinstaller|cx[_ -]?freeze|nuitka)\b/i.test(text)&&!/\b(?:no|without|do not|don't)\s+(?:(?:build|create|generate)\s+|an?\s+)?(?:exe|executables?)\b/i.test(text);
 export function sourceArchiveRequested(text){
  const input=String(text||'');
@@ -40,6 +41,10 @@ export function nodeTestEvidence(output){
 export function executionReceipt(before,after,tool,result,{operationIdentity=null,script=null}={}){
  const stable=before.revision===after.revision,ok=result?.success!==false&&!result?.error&&result?.passed!==false;
  const evidence=[];
+ const readHash=result.fullFileSha256||result.sha256;
+ const hasReadResult=tool==='site_read'?typeof result.content==='string':tool==='site_excerpt'?typeof result.lines==='string':tool==='site_grep'?Array.isArray(result.matches)&&typeof result.query==='string':false;
+ const sourceRead=sourceReadTools.has(tool)&&ok&&stable&&hasReadResult&&result.executed!==false&&result.textRead!==false&&result.requestedReadCompleted!==false&&result.exists!==false&&(!result.resolvedTool||result.resolvedTool===tool)&&/^[a-f0-9]{64}$/.test(readHash||'')&&after.files?.some(file=>file.path===result.file&&file.sha256===readHash)
+  ?{file:result.file,sha256:readHash,scope:'Actual requested source observation; no application or command execution claim.'}:null;
  if(tool==='site_task'&&result.exitCode===0){const tests=nodeTestEvidence(result.output);if(tests.tests!==null)evidence.push({category:'pure_function_tests',passed:tests.passedAll,details:tests});}
  for(const report of [...(result.testReports||[]),...(result.testReport?[result.testReport]:[])]){
   const totals=report.counts||report.totals||report;
@@ -58,7 +63,7 @@ export function executionReceipt(before,after,tool,result,{operationIdentity=nul
   evidence.push({category:'package_verification',passed,details:{kind:'native',buildId:native.buildId,file:native.file,sha256:native.sha256,scope:'Registered executable and bundle integrity; current source fingerprint.'}});
   evidence.push({category:'application_behavior',passed,details:{kind:'native',buildId:native.buildId,checks:smoke.checks,report:smoke.report,reportFile:smoke.reportFile,scope:smoke.coverage}});
  }
- return {schema:2,id:randomUUID(),at:new Date().toISOString(),project:before.project,projectId:before.projectId,projectType:before.projectType,sourceRevision:before.revision,afterRevision:after.revision,artifactRevision:before.operationRevision,stable,tool,script,operationIdentity,executed:result.executed!==false&&(Boolean(native&&smoke.commandResult)||result.exitCode!==undefined||tool==='site_check'||tool==='site_package_verify'||tool==='site_behavior_test'||tool==='local_behavior_test'||tool==='final_source_check'),success:ok,status:result.status||null,code:result.code||null,evidence:evidence.map(item=>({...item,passed:item.passed&&stable})),...(native?{artifact:native}:tool==='site_package_verify'&&result.verified?{artifact:{file:result.file,sha256:result.sha256,includeGenerated:result.includeGenerated===true}}:{})};
+ return {schema:2,id:randomUUID(),at:new Date().toISOString(),project:before.project,projectId:before.projectId,projectType:before.projectType,sourceRevision:before.revision,afterRevision:after.revision,artifactRevision:before.operationRevision,stable,tool,script,operationIdentity,...(sourceRead?{sourceRead}:{}),executed:result.executed!==false&&(Boolean(native&&smoke.commandResult)||result.exitCode!==undefined||tool==='site_check'||tool==='site_package_verify'||tool==='site_behavior_test'||tool==='local_behavior_test'||tool==='final_source_check'),success:ok,status:result.status||null,code:result.code||null,evidence:evidence.map(item=>({...item,passed:item.passed&&stable})),...(native?{artifact:native}:tool==='site_package_verify'&&result.verified?{artifact:{file:result.file,sha256:result.sha256,includeGenerated:result.includeGenerated===true}}:{})};
 }
 export function auditProjectEvidence(task,current,artifactHashes={}){
  const receipts=task.evidenceReceipts||[],criteria=task.acceptanceCriteria||acceptanceCriteria(task.objective,{readOnly:task.readOnly,projectType:current.projectType});
@@ -75,7 +80,11 @@ export function auditProjectEvidence(task,current,artifactHashes={}){
  for(const [index,action] of (task.actions||[]).entries()){
   const receipt=action.executionEvidence;if(!receipt||action.success!==false&&!action.error)continue;
   let recovery=null;
-  if(receipt.code==='PROJECT_TOOL_INELIGIBLE'&&requirementsMet){recovery={status:'recovered',classification:'irrelevant_route',byReceiptIds:categories.flatMap(x=>x.receiptIds),reason:'This rejected language route was not a user requirement; the required work has current verification evidence.'};}
+  if(sourceReadTools.has(action.tool)&&receipt.operationIdentity?.key){
+   const next=receipt.projectId===current.projectId&&receipt.projectType===current.projectType&&(task.actions||[]).slice(index+1).find(candidate=>{const r=candidate.executionEvidence;return candidate.tool===action.tool&&candidate.file===action.file&&candidate.project===action.project&&candidate.success===true&&!candidate.recoverable&&!candidate.error&&r?.success&&r.tool===action.tool&&fresh(r)&&r.sourceRead&&r.sourceRead.file===action.file&&r.operationIdentity?.key===receipt.operationIdentity.key&&current.files?.some(file=>file.path===r.sourceRead.file&&file.sha256===r.sourceRead.sha256);});
+   if(next)recovery={status:'recovered',classification:'same_source_read',byActionId:next.id,byReceiptIds:[next.executionEvidence.id],verifiedRevision:current.revision,reason:'The exact requested source observation subsequently succeeded and its file hash still matches the current source. The earlier failure remains recorded; no runtime check was inferred.'};
+  }
+  else if(receipt.code==='PROJECT_TOOL_INELIGIBLE'&&requirementsMet){recovery={status:'recovered',classification:'irrelevant_route',byReceiptIds:categories.flatMap(x=>x.receiptIds),reason:'This rejected language route was not a user requirement; the required work has current verification evidence.'};}
   else if(action.tool==='site_task'&&receipt.status==='needs_input'&&current.projectType==='python'){
    const next=(task.actions||[]).slice(index+1).find(candidate=>candidate.tool==='site_task'&&candidate.project===action.project&&candidate.script===action.script&&candidate.args?.length>(action.args?.length||0)&&candidate.inputSatisfied===true&&!candidate.informational&&candidate.success===true&&!candidate.recoverable&&candidate.exitCode===0&&candidate.executionEvidence?.executed&&candidate.executionEvidence?.projectId===current.projectId&&candidate.executionEvidence?.afterRevision===current.revision);
    if(next)recovery={status:'recovered',classification:'supplied_required_input',byActionId:next.id,byReceiptIds:[next.executionEvidence.id],verifiedRevision:current.revision,reason:'The same Python script actually exited successfully after additional input arguments were supplied. Behavior coverage remains separate.'};

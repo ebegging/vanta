@@ -36,6 +36,17 @@ test('Git mutations require Run and cannot widen paths or silently operate on a 
  const child=path.join(folder,'child');await mkdir(child);const result=await agent.execute('git_repository',{action:'status'},{folder:child,runEnabled:false});assert.equal(result.success,false);assert.equal(result.status,'needs_context');
 });
 
+test('explicit nested project initialization preserves the parent repository and its staged files',{skip:!gitAvailable},async t=>{
+ const parent=await fixture(t),agent=createGitAgent({home:parent});await agent.execute('git_repository',{action:'init'},{folder:parent,runEnabled:true});
+ await writeFile(path.join(parent,'keep.txt'),'parent source\n');git(parent,'add','keep.txt');const staged=git(parent,'ls-files','--stage'),config=await readFile(path.join(parent,'.git/config'));
+ const folder=path.join(parent,'projects/child');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ const denied=await agent.execute('git_repository',{action:'status'},{folder,runEnabled:true});assert.equal(denied.success,false);assert.equal(denied.executed,false);assert.equal(denied.code,'GIT_PARENT_REPOSITORY');assert.equal(denied.nextTool.arguments.action,'init');
+ assert.equal((await agent.execute('git_repository',{action:'init'},{folder,runEnabled:false})).success,false);assert.equal(await lstat(path.join(folder,'.git')).catch(()=>null),null);
+ const initialized=await agent.execute('git_repository',{action:'init'},{folder,runEnabled:true});assert.equal(initialized.success,true,initialized.error);assert.equal((await agent.status(folder)).atRepositoryRoot,true);
+ assert.equal(git(parent,'ls-files','--stage'),staged);assert.deepEqual(await readFile(path.join(parent,'.git/config')),config);
+ assert.equal((await agent.execute('git_repository',{action:'status'},{folder,runEnabled:false})).success,true);
+});
+
 test('Python CI generation preserves original source and conflicting configuration, appends ignores, and emits real helper code',async t=>{
  const folder=await fixture(t);await writeFile(path.join(folder,'main.py'),'print("source stays original")\n');await writeFile(path.join(folder,'requirements.txt'),'requests==2.32.5\n');await writeFile(path.join(folder,'.gitignore'),'custom-existing/\n');
  const original=await readFile(path.join(folder,'main.py')),generator=createPythonProjectTemplates(),generated=await generator.generate({folder,name:'FixtureApp'});assert.equal(generated.success,true);assert.equal(generated.ciReady,false);assert.equal(generated.requiresSetup.length,2);

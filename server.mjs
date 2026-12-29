@@ -2892,7 +2892,7 @@ async function siteWrite(project, file, content) {
 async function siteGrep(project,file,query){
   if(typeof query !== 'string'||!query.length)throw Error('Provide a non-empty search string.');
   const read=await siteRead(project,file);
-  if(read.success===false)return read;
+  if(read.success===false||typeof read.content!=='string')return {...read,requestedTool:'site_grep',requestedReadCompleted:false};
   const {content,file:canonicalFile}=read;
   const matches=[];
   const lines=content.split('\n');
@@ -2900,17 +2900,17 @@ async function siteGrep(project,file,query){
   for(let i=0;i<lines.length;i++)if(lines[i].toLowerCase().includes(query.toLowerCase())){
     matches.push({line:i+1,text:lines[i]});
   }
-  return {project,file:canonicalFile,query,totalLines:lines.length,matches,truncated:false};
+  return {project,file:canonicalFile,query,totalLines:lines.length,matches,truncated:false,fullFileSha256:read.fullFileSha256};
 }
 async function siteExcerpt(project,file,start=1,count=60){
   const read=await siteRead(project,file);
-  if(read.success===false)return read;
+  if(read.success===false||typeof read.content!=='string')return {...read,requestedTool:'site_excerpt',requestedReadCompleted:false};
   const {content,file:canonicalFile}=read;
   const lines=content.split('\n');
   if(lines.at(-1)==='')lines.pop();
   if(!Number.isSafeInteger(start)||start<1||!Number.isSafeInteger(count)||count<1)throw Error('Excerpt start and count must be positive whole line numbers. There is no maximum line count.');
   const selected=lines.slice(start-1,start-1+count),to=selected.length?start+selected.length-1:null,hasMore=to!==null&&to<lines.length;
-  return {project,file:canonicalFile,totalLines:lines.length,from:start,to,lines:selected.map((text,i)=>`${start+i}: ${text}`).join('\n'),truncated:false,complete:start===1&&(lines.length===0||to===lines.length),hasMore,nextStart:hasMore?to+1:null};
+  return {project,file:canonicalFile,totalLines:lines.length,from:start,to,lines:selected.map((text,i)=>`${start+i}: ${text}`).join('\n'),truncated:false,complete:start===1&&(lines.length===0||to===lines.length),hasMore,nextStart:hasMore?to+1:null,fullFileSha256:read.fullFileSha256};
 }
 const appliedProjectPatches=new Map();
 function patchContext(content,search){
@@ -4007,10 +4007,10 @@ async function executeAgentTool(call,context={}){
   Object.assign(result,{project:args.project,file:error.projectFile,success:false,exists:false,read:false,fileCreated:false,written:false,recoverable:true,status:'failed',
    sourceRevision:after.revision,sourceStable:before.revision===after.revision,existingFiles:readableProjectInventory(after),
    nextTool:{name:'site_files',arguments:{project:args.project}},guidance:'The requested file is absent; no file was read or created. Use an actual existing project-relative path from existingFiles or site_files. Create this file only when required by the task; do not repeat the same missing read at this source revision.'});
-  missingFileReads.observe({...missingObservation,state:after,result});
   error=null;
  }
- if(!result.inspectionReuse?.reused)retainProjectReceipt(task,before,after,name,result,{operationIdentity:plan?.operationIdentity||{key:name+':'+JSON.stringify(args),projectId:before.projectId},script:args.script});
+ if(!result.inspectionReuse?.reused)retainProjectReceipt(task,before,after,name,result,{operationIdentity:plan?.operationIdentity||{key:name+':'+JSON.stringify(args,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)?Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])):item),projectId:before.projectId},script:args.script});
+ missingFileReads.observe({...missingObservation,state:after,result});
  if(error){error.commandResult=result;throw error;}return result;
 }
 async function executeAgentToolRaw(call, { webEnabled, publishEnabled, runEnabled, signal, onStatus, defaultProjectType, objective,teamTaskId=null }) {
@@ -6868,6 +6868,13 @@ function unresolvedTeamActions(task,{historical=false}={}){
   const actions=task.actions||[],pending=[];
   for(const [index,action] of actions.entries()){
     if(action.success!==false&&!action.error&&!(CLOUDFLARE_TOOL_NAMES.has(action.tool)&&['pending','uncertain'].includes(action.status)))continue;
+    if(task.projectAuditVersion===2&&action.missingReadReuse?.reused){
+      const original=actions.slice(0,index).find(item=>item.executionEvidence?.id&&item.executionEvidence.id===action.missingReadReuse.failureReceiptId&&item.code==='PROJECT_FILE_NOT_FOUND'&&item.tool===action.tool&&item.project===action.project&&item.file===action.file&&item.executionEvidence.sourceRevision===action.missingReadReuse.sourceRevision);
+      const recovered=original?.recovery?.status==='recovered'&&original.recovery.classification==='same_source_read';
+      action.recovery=recovered?{...original.recovery,classification:'same_missing_observation',failureReceiptId:original.executionEvidence.id}:{status:'open',reason:'No matching current read recovered the original missing-file observation.'};
+      if(!recovered)pending.push({...action,actionIndex:index,message:action.detail||action.error||action.recovery.reason});
+      continue;
+    }
     if(action.code==='REPEATED_FAILED_CALL'&&action.executed===false&&action.originalActionId){
       const original=actions.slice(0,index).find(item=>item.id===action.originalActionId);
       if(original?.recovery?.status!=='recovered')pending.push({...action,actionIndex:index,message:action.message||'The original failed operation has not recovered.'});
@@ -7088,7 +7095,7 @@ async function agentRole(task, role, stageNotes) {
         const blockedEvent=activityBegin(context,{tool:name,label:(blockedRetry.scope==='tool_project'?'Stopped repeated failures: ':'Skipped identical retry: ')+activityToolLabel(name,args),path:activityToolPath(args),phase:'tool'});
         activityEnd(context,blockedEvent,{status:'failed',error:blockedRetry.message});
         messages.push({role:'tool',tool_name:name,...(call.id?{tool_call_id:call.id}:{}),content:JSON.stringify(blockedRetry)});
-        const originalAction=name==='site_task'?task.actions.findLast(action=>action.tool===name&&action.success===false&&action.executionEvidence&&action.project===(args.project||task.project)&&action.script===args.script&&JSON.stringify(action.args||[])===JSON.stringify(args.args||[])):null;
+        const originalAction=blockedRetry.code==='REPEATED_FAILED_CALL'?(task.actions.findLast(action=>action.tool===name&&action.success===false&&action.executionEvidence?.id&&action.executionEvidence.id===blockedRetry.originalFailure?.receiptId)||(name==='site_task'?task.actions.findLast(action=>action.tool===name&&action.success===false&&action.executionEvidence&&action.project===(args.project||task.project)&&action.script===args.script&&JSON.stringify(action.args||[])===JSON.stringify(args.args||[])):null)):null;
         task.actions.push({tool:name,agentRole:role.id,...blockedRetry,...(originalAction?{originalActionId:originalAction.id,project:originalAction.project,script:originalAction.script,args:originalAction.args}:{} )});
         await teamEvent(task,blockedRetry.message,role.id);
         if(blockedRetry.blockedRetries>=2){

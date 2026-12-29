@@ -12,6 +12,7 @@ test('missing reads reuse a task observation across roles, with explicit failure
  const result=guard.check({...o,role:'researcher',stillMissing:true});
  assert.equal(result.success,false);assert.equal(result.exists,false);assert.equal(result.read,false);assert.equal(result.fileCreated,false);assert.equal(result.written,false);assert.equal(result.executed,false);
  assert.equal(result.executionEvidence,undefined);assert.equal(result.missingReadReuse.fromRole,'orchestrator');assert.equal(result.missingReadReuse.toRole,'researcher');assert.equal(result.missingReadReuse.count,1);
+ assert.equal(result.missingReadReuse.failureReceiptId,'old-receipt','Negative reuse links to the original failure without inventing a new execution.');
  assert.deepEqual(guard.handoff(o.owner,state)[0].existingFiles,failure.existingFiles);
  result.existingFiles.paths.push('invented.js');assert.deepEqual(guard.check({...o,stillMissing:true}).existingFiles.paths,['main.js']);
 });

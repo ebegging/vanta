@@ -16,24 +16,26 @@ const call=(name,file,extra={})=>({function:{name,arguments:{project:'missing-fi
 async function freePort(){const socket=net.createServer();await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve));const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));return port;}
 async function until(check,description,timeout=40000){const end=Date.now()+timeout;while(Date.now()<end){if(await check())return;await pause(25);}throw Error(description());}
 
-async function fixture(t,{team=false,scenario='reads',parallel=false}={}){
+async function fixture(t,{team=false,scenario='reads',parallel=false,readTool='site_read'}={}){
  await mkdir(parent,{recursive:true});const root=await mkdtemp(path.join(parent,'case-')),home=path.join(root,'app');await mkdir(home);
  const executable=process.env.VANTA_TEST_EXE;
  if(!executable)for(const item of ['server.mjs','package.json','tools','public'])await cp(path.join(sourceRoot,item),path.join(home,item),{recursive:true});
  const project=path.join(home,'projects/missing-fixture');await mkdir(project,{recursive:true});
  const files={'main.js':'export const ready = true;\n','.env.example':'SAMPLE=\n','.env':'SECRET=private-fixture\n','credentials.json':'{}','secret.pem':'private-fixture','image.png':'binary-fixture','dist/generated.js':'export {};','node_modules/dependency.js':'export {};','.private/hidden.js':'export {};','secrets/hidden.js':'export {};'};
- if(scenario==='optional')files['vanta.project.json']=JSON.stringify({projectType:'application',verification:{optionalRuntimeFiles:['data/cache.json']}});
+ if(scenario.startsWith('optional'))files['vanta.project.json']=JSON.stringify({projectType:'application',verification:{optionalRuntimeFiles:['data/cache.json']}});
  for(let i=0;i<28;i++)files[`lib/item-${String(i).padStart(2,'0')}.js`]='export {};\n';
  for(const [file,content] of Object.entries(files)){await mkdir(path.dirname(path.join(project,file)),{recursive:true});await writeFile(path.join(project,file),content);}
  const outside=path.join(root,'outside');await mkdir(outside);await writeFile(path.join(outside,'excluded.js'),'export {};');await symlink(outside,path.join(project,'linked'),process.platform==='win32'?'junction':'dir');
  const failures=[],requests=[],results=[],turns=new Map(),seenResults=new Map();
  const repeated=['site_read','site_excerpt','site_grep'].flatMap(name=>[call(name,'src/config.js',name==='site_grep'?{query:'value'}:{}),call(name,'src/config.js',name==='site_grep'?{query:'value'}:{})]);
+ const sourceCall=()=>call(readTool,'src/config.js',readTool==='site_grep'?{query:'value'}:{});
  const sequences=team?{
-  Orchestrator:[parallel?[call('site_read','src/config.js'),call('site_read','main.js')]:call('site_read','src/config.js')],
-  Researcher:[call('site_read','src/config.js')],
-  'Coding agent':[call('site_read','src/config.js'),call('site_write','src/config.js',{content:'export const value = 42;\n'}),call('site_read','src/config.js')]
+  Orchestrator:[parallel?[sourceCall(),call('site_read','main.js')]:sourceCall()],
+  Researcher:[sourceCall()],
+  'Coding agent':scenario==='unrepaired'?[sourceCall()]:[sourceCall(),call('site_write','src/config.js',{content:'export const value = 42;\n'}),sourceCall()]
  }:{Direct:scenario==='reads'?[...repeated,call('site_write','src/config.js',{content:'export const value = 42;\n'}),call('site_read','src/config.js')]:scenario==='excluded'?[call('site_read','dist/new.js'),call('site_read','dist/new.js'),call('site_write','dist/new.js',{content:'export const generated = true;\n'}),call('site_read','dist/new.js'),call('site_read','absent.js'),call('site_write','main.js',{content:'export const changed = true;\n'}),call('site_read','absent.js')]:scenario==='optional'?[call('site_read','data/cache.json'),call('site_read','../outside.js'),call('site_read','.env'),call('site_read','credentials.json'),call('site_read','linked/excluded.js')]:[call('site_read','vanta.project.json'),call('site_excerpt','vanta.project.json'),call('site_grep','vanta.project.json',{query:'type'})]};
  if(scenario==='archive')sequences.Direct=[call('site_read','missing.zip'),call('site_read','missing.zip')];
+ if(scenario==='optional-text-tools')sequences.Direct=[call('site_excerpt','data/cache.json'),call('site_grep','data/cache.json',{query:'value'})];
  const model=http.createServer(async(req,res)=>{
   res.setHeader('content-type','application/json');
   if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:'qwen3:14b',capabilities:['completion','tools']}]}));
@@ -69,9 +71,9 @@ async function fixture(t,{team=false,scenario='reads',parallel=false}={}){
  });
  await until(async()=>{if(child.exitCode!==null)throw Error(logs);try{return (await api('/api/teams')).status===200;}catch{return false;}},()=>logs,executable?120000:20000);
  if(process.env.VANTA_TEST_BUILD_ID)assert.equal((await api('/api/instance')).data.buildId,process.env.VANTA_TEST_BUILD_ID);
- const objective='Inspect missing-fixture source files and implement src/config.js if needed. Only edit source; do not run code.';let actions;
+ const objective='Inspect missing-fixture source files and implement src/config.js if needed. Only edit source; do not run code.';let actions,task;
  if(team){
-  const created=await api('/api/teams',{workflowMode:'full',type:'project',project:'missing-fixture',projectType:'application',objective,model:'qwen3:14b',run:false,web:false,publish:false,cloudMode:'local',options:{num_ctx:32768,think:false}});assert.equal(created.status,201,created.text);let task;
+  const created=await api('/api/teams',{workflowMode:'full',type:'project',project:'missing-fixture',projectType:'application',objective,model:'qwen3:14b',run:false,web:false,publish:false,cloudMode:'local',options:{num_ctx:32768,think:false}});assert.equal(created.status,201,created.text);
   await until(async()=>{if(failures.length)throw failures[0];task=(await api('/api/teams/'+created.data.task.id)).data.task;return !['running','queued'].includes(task.status);},()=>logs);actions=task.actions;
  }else{
   const created=await api('/api/sessions',{model:'qwen3:14b'});assert.equal(created.status,201,created.text);const id=created.data.session.id;
@@ -80,7 +82,7 @@ async function fixture(t,{team=false,scenario='reads',parallel=false}={}){
  }
  if(failures.length)throw failures[0];
  assert.equal(results.length,Object.values(sequences).flat(2).length,'Every proposed tool must return an actual result: '+JSON.stringify({turns:[...turns],results,actions}));
- return {results:results.map(item=>item.value),requests,actions,project};
+ return {results:results.map(item=>item.value),requests,actions,project,task};
 }
 
 function missing(value,{reused=false}={}){
@@ -105,6 +107,23 @@ test('real team hands missing observations from Orchestrator to Researcher and C
  assert.equal(f.results[3].written,true);assert.equal(f.results[4].content,'export const value = 42;\n');
  assert.equal(f.actions.filter(item=>item.missingReadReuse?.reused).length,2);assert.equal(f.results[1].missingReadReuse.fromRole,'orchestrator');
  const tester=f.requests.find(item=>item.role==='Testing agent');if(tester)assert.ok(!tester.request.messages[1].content.includes('CONFIRMED MISSING PROJECT FILES'));
+ assert.equal(f.task.pendingToolActions.length,0);assert.equal(f.task.status,'needs_fixes');assert.ok(f.task.validation.failures.some(item=>item.includes('.private/hidden.js')),'The unrelated invalid-source fixture must remain a real validation failure.');
+ const failed=f.actions.filter(item=>item.code==='PROJECT_FILE_NOT_FOUND');assert.ok(failed.every(item=>item.success===false&&item.recovery.status==='recovered'));assert.equal(failed[0].recovery.classification,'same_source_read');assert.equal(failed[1].recovery.classification,'same_missing_observation');assert.equal(failed[1].missingReadReuse.failureReceiptId,failed[0].executionEvidence.id);
+});
+
+for(const readTool of ['site_excerpt','site_grep'])test(readTool+' recovery requires the real requested source result',async t=>{
+ const f=await fixture(t,{team:true,readTool});assert.equal(f.task.pendingToolActions.length,0);assert.equal(f.task.status,'needs_fixes');assert.ok(f.task.validation.failures.some(item=>item.includes('.private/hidden.js')));
+ const passed=f.actions.findLast(item=>item.tool===readTool&&item.success);assert.ok(passed.executionEvidence.sourceRead.sha256);assert.equal(passed.executionEvidence.executed,false);
+ assert.ok(f.actions.filter(item=>item.code==='PROJECT_FILE_NOT_FOUND').every(item=>item.success===false&&item.recovery.status==='recovered'));
+});
+
+test('unrepaired missing observations remain incomplete, including reused failures',async t=>{
+ const f=await fixture(t,{team:true,scenario:'unrepaired'});assert.equal(f.task.status,'needs_fixes');assert.equal(f.task.pendingToolActions.filter(item=>item.code==='PROJECT_FILE_NOT_FOUND').length,3);assert.ok(f.task.pendingToolActions.every(item=>item.recovery.status==='open'));
+});
+
+test('excerpt and grep preserve absent optional-file metadata without treating it as source text',async t=>{
+ const f=await fixture(t,{scenario:'optional-text-tools'});assert.equal(f.results.length,2);
+ for(const result of f.results){assert.equal(result.exists,false);assert.equal(result.textRead,false);assert.equal(result.requestedReadCompleted,false);assert.equal(result.resolvedTool,'site_path_status');assert.equal(result.executionEvidence.sourceRead,undefined);assert.equal(result.error,undefined);}
 });
 
 test('creation outside revision tracking and unrelated source changes invalidate missing observations',async t=>{

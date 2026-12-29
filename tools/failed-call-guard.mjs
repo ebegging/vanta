@@ -23,7 +23,7 @@ export function createMissingFileReadGuard(){
       if(!prior)return null;
       if(!stillMissing){entries.delete(key);return null;}
       prior.reuses++;
-      return {...structuredClone(prior.result),executed:false,missingReadReuse:{reused:true,fromRole:prior.role,toRole:role||'chat',observedAt:prior.at,sourceRevision:state.revision,count:prior.reuses},
+      return {...structuredClone(prior.result),executed:false,missingReadReuse:{reused:true,fromRole:prior.role,toRole:role||'chat',observedAt:prior.at,sourceRevision:state.revision,count:prior.reuses,...(prior.receiptId?{failureReceiptId:prior.receiptId}:{})},
         guidance:'This exact missing-file observation was already recorded at the unchanged source revision. Use an actual existing path from existingFiles or site_files; create the requested file only if the task requires it. No read succeeded and no file was created.'};
     },
     observe({owner,tool,args,state,role,result}){
@@ -32,7 +32,7 @@ export function createMissingFileReadGuard(){
       // Discard older revisions of this project, but retain other project facts.
       for(const [id,entry] of entries)if(entry.projectId===state.projectId&&entry.result.sourceRevision!==state.revision)entries.delete(id);
       const saved=structuredClone(result);delete saved.executionEvidence;
-      entries.set(key,{projectId:state.projectId,role:role||'chat',at:new Date().toISOString(),reuses:0,result:saved});
+      entries.set(key,{projectId:state.projectId,role:role||'chat',at:new Date().toISOString(),reuses:0,result:saved,receiptId:result.executionEvidence?.id});
       while(entries.size>64)entries.delete(entries.keys().next().value);
       return true;
     },
@@ -183,6 +183,7 @@ export function createFailedCallGuard({project=null}={}){
           status:prior.status,
           error:prior.error,
           at:prior.at,
+          ...(prior.receiptId?{receiptId:prior.receiptId}:{}),
           ...(prior.patchRecovery?structuredClone(prior.patchRecovery):{})
         },
         ...(prior.patchRecovery?structuredClone(prior.patchRecovery):{}),
@@ -220,6 +221,7 @@ export function createFailedCallGuard({project=null}={}){
             error:String(result.error||result.message||result.detail||'Tool call failed.').slice(0,500),
             at:new Date().toISOString(),
             blockedCount:0,
+            receiptId:result.executionEvidence?.id,
             patchRecovery:patchRecoveryHint(tool,result)
           });
         }

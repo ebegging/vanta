@@ -382,7 +382,7 @@ async function retryFixtureTask(f,project){
 }
 const latestRetryResult=body=>JSON.parse(body.messages.findLast(item=>item.role==='tool').content);
 
-for(const external of [false,true])test('Git prerequisite retries block until '+(external?'external git init resolves needs_context':'the agent initializes a non-git project'),async t=>{
+for(const {external,parent} of [{external:false,parent:false},{external:true,parent:true},{external:false,parent:true}])test('Git prerequisite retries block until '+(external?'external git init resolves needs_context':parent?'the agent initializes its nested project':'the agent initializes a non-git project'),async t=>{
  let folder;const results=[];
  const f=await fixture(t,async({role,roleAttempt,body,project,finish})=>{
   if(role!=='Coding agent')return finish(role+': retain actual evidence.');
@@ -395,12 +395,13 @@ for(const external of [false,true])test('Git prerequisite retries block until '+
   finish('The status command now succeeded after repository initialization. This is not proof of application functionality.');
  });
  // A parent repository causes the actual needs_context prerequisite rejection.
- if(external)await initFixtureGit(f.root);folder=path.join(f.root,'projects/git-retry');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
+ if(parent)await initFixtureGit(f.root);folder=path.join(f.root,'projects/git-retry');await mkdir(folder,{recursive:true});await writeFile(path.join(folder,'main.py'),'value = 1\n');
  const task=await retryFixtureTask(f,'git-retry');assert.notEqual(task.status,'failed',task.error);
- assert.equal(results[0].success,false);assert.equal(results[0].status,external?'needs_context':'needs_setup');assert.match(results[0].message,external?/repository root/:/not a Git repository/);
+ assert.equal(results[0].success,false);assert.equal(results[0].status,parent?'needs_context':'needs_setup');assert.match(results[0].message,parent?/repository root/:/not a Git repository/);
  assert.equal(results[1].code,'REPEATED_FAILED_CALL');assert.equal(results[1].executed,false);
  assert.equal(results.at(-1).success,true);assert.equal(results.at(-1).action,'status');assert.equal(results.at(-1).repository.toLowerCase(),folder.toLowerCase());
  assert.equal(task.actions.filter(action=>action.tool==='git_repository'&&action.code==='REPEATED_FAILED_CALL').length,1);
+ const original=task.actions.find(action=>action.tool==='git_repository'&&action.success===false&&action.executionEvidence),blocked=task.actions.find(action=>action.tool==='git_repository'&&action.code==='REPEATED_FAILED_CALL');assert.equal(blocked.originalActionId,original.id);assert.equal(blocked.originalFailure.receiptId,original.executionEvidence.id);assert.equal(original.recovery.status,'recovered');assert.equal((task.pendingToolActions||[]).filter(action=>action.tool==='git_repository').length,0);
  assert.equal(f.calls.filter(call=>call.role==='Coding agent').length,external?4:5);assert.equal(f.cloudCalls.length,0);
 });
 

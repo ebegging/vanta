@@ -10,7 +10,8 @@ test('blocks identical failed non-read calls while preserving original failure d
     success:false,
     code:'PATCH_TARGET_NOT_FOUND',
     status:'failed',
-    error:'Exact match not found in src/app.js'
+    error:'Exact match not found in src/app.js',
+    executionEvidence:{id:'actual-failed-patch-receipt'}
   });
   assert.equal(recorded.recorded,true);
 
@@ -23,6 +24,8 @@ test('blocks identical failed non-read calls while preserving original failure d
   assert.equal(blocked.blockedRetries,1);
   assert.equal(blocked.originalFailure.tool,'site_patch');
   assert.equal(blocked.originalFailure.code,'PATCH_TARGET_NOT_FOUND');
+  assert.equal(blocked.originalFailure.receiptId,'actual-failed-patch-receipt');
+  assert.equal(blocked.executionEvidence,undefined,'A suppressed retry must not invent a new execution receipt.');
   assert.match(blocked.originalFailure.error,/Exact match not found/);
 
   // Different arguments remain allowed.

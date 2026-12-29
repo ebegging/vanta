@@ -38,3 +38,22 @@ test('an irrelevant language failure is classified only after the required crite
  const rejected={id:'wrong-language',success:false,executionEvidence:executionReceipt(base,base,'python_build',{success:false,executed:false,code:'PROJECT_TOOL_INELIGIBLE'})},task={objective:'Review source',actions:[rejected],evidenceReceipts:[]};assert.equal(auditProjectEvidence(task,base).recoveries.length,0);
  task.evidenceReceipts.push(executionReceipt(base,base,'final_source_check',{passed:true}));assert.equal(auditProjectEvidence(task,base).recoveries[0].classification,'irrelevant_route');assert.equal(rejected.success,false);
 });
+
+test('exact source reads recover failed observations only with current matching file evidence',()=>{
+ const hash='a'.repeat(64),state={...base,files:[{path:'config.json',sha256:hash}]};
+ for(const tool of ['site_read','site_excerpt','site_grep']){
+  const operationIdentity={key:tool+':exact-request',projectId:state.projectId},make=(id,result)=>({id,tool,file:'config.json',project:state.project,success:result.success!==false,executionEvidence:executionReceipt(state,state,tool,result,{operationIdentity:{...operationIdentity}})});
+  const failed=make('failed',{success:false,error:'Missing file',code:'PROJECT_FILE_NOT_FOUND'}),result={file:'config.json',fullFileSha256:hash,...(tool==='site_read'?{content:'{}'}:tool==='site_excerpt'?{lines:'1: {}'}:{query:'value',matches:[]})},passed=make('passed',result);
+  const task={acceptanceCriteria:[],actions:[failed,passed],evidenceReceipts:[]};
+  assert.equal(passed.executionEvidence.executed,false,'A source read is not a command execution.');assert.ok(passed.executionEvidence.sourceRead);
+  const audit=auditProjectEvidence(task,state);assert.equal(audit.recoveries.length,1);assert.equal(failed.recovery.classification,'same_source_read');assert.equal(failed.recovery.byActionId,'passed');assert.equal(failed.success,false);assert.equal(audit.functionalityVerified,false);
+  for(const change of [
+   {projectId:'another'}, {revision:'changed'}, {files:[{path:'config.json',sha256:'b'.repeat(64)}]}
+  ]){const copy=structuredClone(task);assert.equal(auditProjectEvidence(copy,{...state,...change}).recoveries.length,0);}
+  for(const modify of [a=>a.success=false,a=>a.file='other.json',a=>a.executionEvidence.tool='site_archive_list',a=>a.executionEvidence.stable=false,a=>a.executionEvidence.operationIdentity.key='different-request',a=>delete a.executionEvidence.sourceRead]){
+   const copy=structuredClone(task);modify(copy.actions[1]);assert.equal(auditProjectEvidence(copy,state).recoveries.length,0);
+  }
+  const foreign=structuredClone(task);foreign.actions[0].executionEvidence.projectId='other';assert.equal(auditProjectEvidence(foreign,state).recoveries.length,0);
+  for(const update of [{textRead:false},{exists:false},{requestedReadCompleted:false},{executed:false},{resolvedTool:'site_archive_list'},{fullFileSha256:'b'.repeat(64)},{success:false}])assert.equal(executionReceipt(state,state,tool,{...result,...update},{operationIdentity}).sourceRead,undefined);
+ }
+});
