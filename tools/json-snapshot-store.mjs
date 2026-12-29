@@ -12,14 +12,21 @@ async function replaceJson(filename,text){
  * the latest full snapshot. Deferred progress writes are explicitly non-durable
  * until save/flush resolves. Originals remain intact if a write fails.
  */
-export function createJsonSnapshotStore({filename,snapshot,replace=replaceJson,prepare,onDeferredError=()=>{}}){
+export function createJsonSnapshotStore({filename,snapshot,replace=replaceJson,prepare,isPrepared,onDeferredError=()=>{}}){
+  if(isPrepared&&!prepare)throw new TypeError('Snapshot readiness requires a preparation hook.');
   let pending=[],running=false,lastError=null,timer=null;
   const flushWaiters=[];
   async function drain(){
     while(pending.length){
-      const batch=pending;pending=[];
+      let batch;
       try{
-        if(prepare)await prepare();
+        // Preparation may yield while new captures or save requests arrive.
+        // Check the current owners synchronously before freezing any bytes.
+        if(prepare)do{await prepare();}while(isPrepared&&!isPrepared());
+        batch=pending;pending=[];
+        // Progress received during preparation is included in this snapshot.
+        // A timer created during the following disk write still needs a save.
+        if(timer){clearTimeout(timer);timer=null;}
         // Freeze the batch's bytes before yielding, so later mutations belong
         // to a later save and cannot change an in-flight disk write.
         const text=JSON.stringify(snapshot());
@@ -29,6 +36,7 @@ export function createJsonSnapshotStore({filename,snapshot,replace=replaceJson,p
         for(const waiter of batch)waiter.resolve();
       }catch(error){
         lastError=error;
+        if(!batch){batch=pending;pending=[];}
         for(const waiter of batch)waiter.reject(error);
       }
     }

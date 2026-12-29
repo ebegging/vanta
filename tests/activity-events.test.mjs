@@ -82,9 +82,9 @@ test('real HTTP context overflow grows the adaptive request and retains the comp
 
 for(const team of [false,true])test((team?'team':'chat')+' stops repeated failed proposals without executing them or declaring success',async t=>{
  const f=await fixture(t,{plan:async({res,role,index,body})=>{
-  if(team&&role!=='researcher')return finish(res,{content:'Fixture analysis handoff.'});
-  // This regression exercises failed patches, not Adaptive's inspection-only
-  // Researcher scope. Full mode retains the mutating tool for this fixture.
+  if(team&&role!=='coder')return finish(res,{content:'Fixture analysis handoff.'});
+  // Exercise real failed edits in Coding. Both Full and Adaptive keep
+  // Researcher inspection-only; a role handoff is a separate regression.
   assert.ok(body.tools.some(item=>item.function.name==='site_patch'));
   assert.ok(index<12,'Repeated failure must not loop indefinitely');
   finish(res,{content:'',calls:[tool('site_patch',{project:'projects/activity-fixture',file:'projects/activity-fixture/index.html',search:'MISSING EXACT TEXT',replacement:'MUST NOT APPEAR'})]});

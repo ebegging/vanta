@@ -62,7 +62,7 @@ function startupFixture(tasks,{missing=false}={}){
  let saves=0;
  const context=vm.createContext({TEAM_FILE:'teams',TEAM_MEMORY_FILE:'memory',teamStore:{tasks:[]},agentMemory:{projects:{}},console,
   readFile:async file=>{if(missing&&file==='teams')throw Object.assign(Error('missing'),{code:'ENOENT'});return JSON.stringify(file==='teams'?{tasks}:{projects:{}});},
-  preferenceContexts:{prepare:async()=>false},teamPreferenceOwners:()=>[],runOutcome:()=>({title:'Interrupted',reason:'Process stopped'}),finishTeamControl:()=>{},
+  teamPollResponse:{invalidate(){}},preferenceContexts:{prepare:async()=>false},teamPreferenceOwners:()=>[],runOutcome:()=>({title:'Interrupted',reason:'Process stopped'}),finishTeamControl:()=>{},
   saveTeams:async()=>{saves++;},auditHistoricalTeamCompletion:task=>{if(task.status==='completed'&&!task.completionAuditVersion)task.completionAuditVersion=1;}});
  vm.runInContext(server.slice(server.indexOf('async function loadTeamFiles()'),server.indexOf('function saveTeams()')),context);
  return {context,load:()=>context.loadTeamFiles(),saves:()=>saves};
@@ -93,7 +93,22 @@ test('flush drains deferred progress and reports persistence failure',async()=>{
 test('preparation precedes durable snapshot and preserves later mutations',async()=>{
  const gate=deferred(),state={value:1},writes=[];let prepared=0;
  const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>state,prepare:async()=>{prepared++;await gate.promise;},replace:async(_,text)=>writes.push(JSON.parse(text))});
- const first=writer.save();await tick();state.value=2;const next=writer.save();gate.resolve();await Promise.all([first,next,writer.flush()]);assert.equal(prepared,2);assert.equal(writes.at(-1).value,2);
+ const first=writer.save();await tick();state.value=2;const next=writer.save();gate.resolve();await Promise.all([first,next,writer.flush()]);assert.equal(prepared,1);assert.equal(writes.length,1);assert.equal(writes.at(-1).value,2);
+});
+
+test('progress received during preparation joins its snapshot without a redundant timer write',async()=>{
+ const gate=deferred(),state={events:[]},writes=[];
+ const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>state,prepare:()=>gate.promise,replace:async(_,text)=>writes.push(JSON.parse(text))});
+ const saving=writer.save();await tick();state.events.push('latest progress');writer.saveDeferred(10);
+ gate.resolve();await saving;await new Promise(resolve=>setTimeout(resolve,30));await writer.flush();
+ assert.deepEqual(writes,[{events:['latest progress']}]);
+});
+
+test('deferred changes after serialization are saved separately and flush keeps the latest state',async()=>{
+ const gate=deferred(),state={version:1},writes=[];
+ const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>state,replace:async(_,text)=>{writes.push(JSON.parse(text));if(writes.length===1)await gate.promise;}});
+ const first=writer.save();await tick();state.version=2;writer.saveDeferred(1000);const flushed=writer.flush();
+ gate.resolve();await Promise.all([first,flushed]);assert.deepEqual(writes,[{version:1},{version:2}]);
 });
 test('continuous progress cannot postpone the first write indefinitely',async()=>{
  const writes=[];let error;const writer=createJsonSnapshotStore({filename:'fixture',snapshot:()=>({progress:true}),onDeferredError:e=>{error=e;},replace:async()=>{writes.push(1);throw Error('disk full');}});

@@ -38,5 +38,11 @@ export function createPreferenceContextStore(directory){
   }
   return changed;
  }
- return {externalize,hydrate,prepare};
+ // Read the current owners immediately before a snapshot. An asynchronous
+ // preparation pass may have raced a newer request or newly added response.
+ function isPrepared(owners){
+  for(const owner of owners){const context=owner?.preferenceContext;if(context&&context.kind!=='preference_context_reference')return false;}
+  return true;
+ }
+ return {externalize,hydrate,prepare,isPrepared};
 }

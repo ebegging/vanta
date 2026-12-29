@@ -83,7 +83,7 @@ let activeApiMutations=0,activeApiRequests=0,shutdownRequested=false;
 const server=http.createServer((req,res)=>{res.writeHead(503,{'Content-Type':'application/json','Retry-After':'1'});res.end(JSON.stringify({error:'Vanta is starting.'}));});
 let shutdownHook=null;
 let instanceStopping=false;
-const stopInstance=async()=>{if(instanceStopping)return;instanceStopping=true;try{await shutdownHook?.();}finally{process.exit(0);}};
+const stopInstance=async()=>{if(instanceStopping)return;instanceStopping=true;let exitCode=0;try{await shutdownHook?.();}catch(error){exitCode=1;console.error('Could not shut down cleanly:',error.message);}finally{process.exit(exitCode);}};
 process.once('SIGINT',stopInstance);process.once('SIGTERM',stopInstance);
 if(process.send){process.on('message',message=>{if(message?.type==='vanta-shutdown')stopInstance();});process.once('disconnect',stopInstance);if(!process.connected)stopInstance();}
 function openDashboard(targetPort){
@@ -1514,7 +1514,7 @@ async function strataChatTurn(backend,request,signal,onPart,preferenceTarget=nul
 const active = new Map();
 let store = { sessions: [] };
 const chatPreferenceOwners=()=>store.sessions.flatMap(session=>session.messages||[]);
-const chatSnapshotStore=createJsonSnapshotStore({filename:dataFile,snapshot:()=>store,prepare:()=>preferenceContexts.prepare(chatPreferenceOwners())});
+const chatSnapshotStore=createJsonSnapshotStore({filename:dataFile,snapshot:()=>store,prepare:()=>preferenceContexts.prepare(chatPreferenceOwners()),isPrepared:()=>preferenceContexts.isPrepared(chatPreferenceOwners())});
 
 // Web access is opt-in on each request. Search requests and opened URLs leave the PC;
 // Ollama inference and saved chat histories remain local.
@@ -6200,7 +6200,7 @@ let teamStore = { tasks: [] };
 const teamPollResponse=createConditionalJsonCache();
 let agentMemory = { projects: {} };
 const teamPreferenceOwners=()=>teamStore.tasks.flatMap(task=>[task,...(task.steps||[])]);
-const teamSnapshotStore=createJsonSnapshotStore({filename:TEAM_FILE,snapshot:()=>teamStore,prepare:()=>preferenceContexts.prepare(teamPreferenceOwners()),onDeferredError:error=>console.error('Could not save team progress:',error.message)});
+const teamSnapshotStore=createJsonSnapshotStore({filename:TEAM_FILE,snapshot:()=>teamStore,prepare:()=>preferenceContexts.prepare(teamPreferenceOwners()),isPrepared:()=>preferenceContexts.isPrepared(teamPreferenceOwners()),onDeferredError:error=>console.error('Could not save team progress:',error.message)});
 const memorySnapshotStore=createJsonSnapshotStore({filename:TEAM_MEMORY_FILE,snapshot:()=>agentMemory});
 let teamRunner = null;
 
@@ -7060,7 +7060,7 @@ async function agentRole(task, role, stageNotes) {
           result=await executeCloudflareTool(call,{signal,publishEnabled:task.publish===true&&!task.readOnly,runEnabled:task.run,workspace:task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project),objective:task.objective});
         } else if(COMPUTER_TOOL_NAMES.has(name)||name==='captcha_research') {
           result=await parallelReads.run(call,async()=>executeComputerTool(call,{workspace:task.computer?(task.type==='local-edit'?localSelectionWorkspace(task.localFiles):path.join(projectsDir,task.project)):null,signal,sessionId:'team:'+task.id,nocaSessionId:task.sourceChat?.sessionId||'team:'+task.id,teamTaskId:task.id,teamProject:task.type==='project'?task.project:null,researchRequested:task.web&&captchaResearchIntent(task.objective),researchLocalOnly:task.cloudMode==='local'||localOnlyIntent(task.objective),runEnabled:task.run,readOnly:task.readOnly,model:task.model,localFiles:task.localFiles||[],knowledgeIndexRequested:knowledgeIndexIntent(task.objective),onStatus:text=>teamEvent(task,text,role.id,{progress:true}),visionCapable:(name==='noca_request'||name.startsWith('desktop_')||['browser_screen','browser_connect','browser_automate'].includes(name))&&await modelHasVision(task.model)}));
-          await teamEvent(task,`${name}: ${result.message||result.status||'completed'}`,role.id);
+          await teamEvent(task,`${name}: ${result.message||result.status||'completed'}`,role.id,{progress:true});
         } else if(RESEARCH_TOOL_NAMES.has(name)||name==='vision_audit') {
           if(args.project !== task.project) throw Error('Research and visual tools are project-scoped.');
           if(name==='research_scrape'&&!task.web)throw Error('Web access is not enabled for this task.');
@@ -7073,10 +7073,10 @@ async function agentRole(task, role, stageNotes) {
         } else throw new Error('Tool not authorized for this role.');
         if(projectArguments?.correction)result.argumentCorrection=projectArguments.correction;
         }
-        await teamEvent(task, `${name} ${result?.recoverable===true?result.status==='needs_setup'?'needs setup':result.status==='needs_correction'?'needs correction':'needs current context':result?.success===false?'did not complete':'succeeded'}${args.file ? `: ${String(result?.file||args.file).slice(0,80)}` : ''}`, role.id);
+        await teamEvent(task, `${name} ${result?.recoverable===true?result.status==='needs_setup'?'needs setup':result.status==='needs_correction'?'needs correction':'needs current context':result?.success===false?'did not complete':'succeeded'}${args.file ? `: ${String(result?.file||args.file).slice(0,80)}` : ''}`, role.id,{progress:true});
       } catch (error) {
         result = {...(error.commandResult||{}),success:false,error: String(error.message).slice(0, 1500)};
-        await teamEvent(task, `${name} error: ${result.error}`, role.id);
+        await teamEvent(task, `${name} error: ${result.error}`, role.id,{progress:true});
       }
       if(RESEARCH_TOOL_NAMES.has(name))result=researchOutcome(name,result);
       if(!parallelReads.has(call))activityToolResult(context,activityEvent,args,result);
@@ -7091,6 +7091,9 @@ async function agentRole(task, role, stageNotes) {
         task.actions??=[];task.actions.push(action);
       }
       if(['coding_agent_start','coding_agent_status','coding_agent_resume'].includes(name))await captureCodingJobEvidence(task,result,{ownerId:task.sourceChat?.sessionId||'team:'+task.id,localFiles:task.localFiles||[],project:task.project,role:role.id});
+      // Persist the result, receipt and activity together before another tool
+      // or model request. Informational events above share this durable save.
+      await saveTeams();
       if(originalRecovery&&!signal.aborted&&localEditDefinitions.some(item=>item.function.name===name)){
         const originalAction=task.actions?.at(-1);
         result=await recoverOriginalTool(originalRecovery,{name,args,value:result,ids:task.localFiles.map(item=>item.id),tools,signal,context,record:async action=>{task.actions??=[];task.actions.push({...action,agentRole:role.id});await teamEvent(task,'Read-only recovery: '+action.tool,role.id);}});
@@ -7620,7 +7623,23 @@ async function serveStatic(res, pathname) {
   } catch { fail(res, 404, 'Not found.'); }
 }
 
-function shutdownPower(){captchaLab?.shutdown();for(const key of [...interactiveBrowsers.keys()])closeInteractiveBrowser(key);void stopSpeculative();unpublishAllSites();for(const item of devServers.values())killChildTree(item.child);const picker=nativePickerInstance?.nativePickerStatus();return Promise.all([localPerformanceBenchmarkInstance?.shutdown(),integrationSetupInstance?.shutdown(),codingHarnessInstance?.shutdown(),knowledgeInstance?.shutdown(),nocaInstance?.stop({force:true}),codexContinuationService?.shutdown(),codexChatRelayService?.shutdown(),picker?.active?nativePickerInstance.cancelNativePicker(picker.requestId):undefined]);}
+async function flushSnapshotStores(){
+  const results=await Promise.allSettled([chatSnapshotStore.flush(),teamSnapshotStore.flush(),memorySnapshotStore.flush(),preferenceWriteQueue,feedbackWriteQueue,captchaLab?.flush()]);
+  const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason);
+  if(errors.length)throw new AggregateError(errors,'Could not persist saved state: '+errors.map(error=>error.message||String(error)).join('; '));
+}
+async function shutdownPower(){
+  shutdownRequested=true;
+  const errors=[];
+  try{
+    captchaLab?.shutdown();for(const key of [...interactiveBrowsers.keys()])closeInteractiveBrowser(key);unpublishAllSites();for(const item of devServers.values())killChildTree(item.child);
+    const picker=nativePickerInstance?.nativePickerStatus();
+    const results=await Promise.allSettled([stopSpeculative(),localPerformanceBenchmarkInstance?.shutdown(),integrationSetupInstance?.shutdown(),codingHarnessInstance?.shutdown(),knowledgeInstance?.shutdown(),nocaInstance?.stop({force:true}),codexContinuationService?.shutdown(),codexChatRelayService?.shutdown(),picker?.active?nativePickerInstance.cancelNativePicker(picker.requestId):undefined]);
+    errors.push(...results.filter(result=>result.status==='rejected').map(result=>result.reason));
+  }catch(error){errors.push(error);}
+  try{await flushSnapshotStores();}catch(error){errors.push(error);}
+  if(errors.length)throw new AggregateError(errors,'Shutdown could not finish: '+errors.map(error=>error.message||String(error)).join('; '));
+}
 shutdownHook=shutdownPower;
 integrationSetupInstance=await initializeIntegrationSetup();
 if(process.send&&!process.connected)stopInstance();
@@ -7653,7 +7672,7 @@ server.on('request',async (req, res) => {
       shutdownRequested=true;
       const drainDeadline=Date.now()+10000;while(activeApiRequests&&Date.now()<drainDeadline)await new Promise(resolve=>setTimeout(resolve,25));
       if(activeApiRequests){shutdownRequested=false;return json(res,409,{error:'Vanta is finishing an existing request; retry the update shortly.'});}
-      try{await Promise.all([chatSnapshotStore.flush(),teamSnapshotStore.flush(),memorySnapshotStore.flush(),preferenceWriteQueue,feedbackWriteQueue,captchaLab?.flush()]);}catch(error){shutdownRequested=false;throw Error('Could not finish saving before the update: '+error.message);}
+      try{await flushSnapshotStores();}catch(error){shutdownRequested=false;throw Error('Could not finish saving before the update: '+error.message);}
       json(res,200,{ok:true,instanceId:instance.instanceId});setTimeout(stopInstance,100);return;
     }
     if (req.method === 'GET' && staticFiles[pathname]) return await serveStatic(res, pathname);
