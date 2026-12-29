@@ -1,4 +1,5 @@
 import {readFile,writeFile,mkdir,rename,copyFile,stat,lstat,realpath,open} from 'node:fs/promises';
+import {atomicWriteJson} from './atomic-file.mjs';
 import {createReadStream} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import {createServer} from 'node:net';
@@ -14,9 +15,7 @@ const equalPath=(a,b)=>process.platform==='win32'?path.resolve(a).toLowerCase()=
 const exists=file=>stat(file).then(()=>true).catch(()=>false);
 export async function fileSha(file){const hash=createHash('sha256');for await(const chunk of createReadStream(file))hash.update(chunk);return hash.digest('hex');}
 export async function atomicJson(file,value){
-  await mkdir(path.dirname(file),{recursive:true});const temporary=file+'.'+randomUUID()+'.tmp';
-  await writeFile(temporary,JSON.stringify(value,null,2)+'\n');
-  for(let attempt=0;;attempt++)try{await rename(temporary,file);return;}catch(error){if(!['EPERM','EACCES','EBUSY'].includes(error.code)||attempt===14)throw error;await sleep(50+attempt*20);}
+  await atomicWriteJson(file,value,{createParents:true,renameRetries:14,renameRetryDelay:attempt=>50+attempt*20});
 }
 async function readJson(file){const info=await stat(file);if(info.size>65536)throw Error('Update metadata is too large.');return JSON.parse(await readFile(file,'utf8'));}
 function locations(home){const cache=path.join(home,'.vanta-runtime');return {cache,pending:path.join(cache,'updates','pending.json'),status:path.join(cache,'updates','status.json'),instance:path.join(cache,'instance.json'),canonical:path.join(home,'Vanta Unified.exe')};}

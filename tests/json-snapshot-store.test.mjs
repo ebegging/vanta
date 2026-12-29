@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm,mkdir} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -47,8 +48,19 @@ test('atomic replacement round-trips every field and preserves original on repla
  const root=await mkdtemp(path.join(tmpdir(),'vanta-json-store-'));t.after(async()=>{assert.equal(path.dirname(root),path.resolve(tmpdir()));assert.match(path.basename(root),/^vanta-json-store-/);await rm(root,{recursive:true,force:true});});
  const filename=path.join(root,'data','store.json');let state={tasks:[{status:'failed',error:'Actual diagnostic',receipt:{executed:false}}],settings:{keep:true},text:'\u0000\n你好'};
  const writer=createJsonSnapshotStore({filename,snapshot:()=>state});await writer.save();assert.deepEqual(JSON.parse(await readFile(filename,'utf8')),state);
- const before=await readFile(filename,'utf8');await mkdir(filename+'.'+process.pid+'.tmp');state={changed:true};
- await assert.rejects(writer.save());await assert.rejects(writer.flush());assert.equal(await readFile(filename,'utf8'),before);
+ const before=await readFile(filename,'utf8');state={changed:true};
+ const failure=Object.assign(Error('replacement failed'),{code:'EIO'});
+ t.mock.method(fs,'rename',async()=>{throw failure;});
+ await assert.rejects(writer.save(),error=>error===failure);await assert.rejects(writer.flush(),error=>error===failure);assert.equal(await readFile(filename,'utf8'),before);
+ assert.deepEqual(await fs.readdir(path.dirname(filename)),['store.json']);
+});
+
+test('separate stores targeting one file do not share a temporary filename',async t=>{
+ const root=await mkdtemp(path.join(tmpdir(),'vanta-json-store-'));t.after(async()=>{assert.equal(path.dirname(root),path.resolve(tmpdir()));assert.match(path.basename(root),/^vanta-json-store-/);await rm(root,{recursive:true,force:true});});
+ const filename=path.join(root,'store.json'),values=Array.from({length:12},(_,i)=>({i,text:'complete snapshot '.repeat(500)}));
+ const writers=values.map(value=>createJsonSnapshotStore({filename,snapshot:()=>value}));
+ await Promise.all(writers.map(writer=>writer.save()));
+ const saved=JSON.parse(await readFile(filename,'utf8'));assert.deepEqual(saved,values[saved.i]);assert.deepEqual(await fs.readdir(root),['store.json']);
 });
 
 test('independent stores do not mix snapshots or hide a failed flush',async()=>{

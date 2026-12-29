@@ -1,11 +1,7 @@
-import {mkdir,writeFile,rename} from 'node:fs/promises';
-import path from 'node:path';
+import {atomicWriteFile} from './atomic-file.mjs';
 
 async function replaceJson(filename,text){
-  await mkdir(path.dirname(filename),{recursive:true});
-  const temporary=filename+'.'+process.pid+'.tmp';
-  await writeFile(temporary,text,'utf8');
-  await rename(temporary,filename);
+  await atomicWriteFile(filename,text,{createParents:true});
 }
 
 /** One writer per store. Awaited saves remain durable; overlapping saves share

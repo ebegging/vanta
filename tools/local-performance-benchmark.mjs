@@ -1,7 +1,8 @@
 import {isOllamaCloudModel as cloudMetadata} from './model-classification.mjs';
+import {atomicWriteFile} from './atomic-file.mjs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
-import {mkdir, readFile, readdir, rename, stat, writeFile} from 'node:fs/promises';
+import {mkdir, readFile, readdir, stat} from 'node:fs/promises';
 import {performance} from 'node:perf_hooks';
 
 const CONTEXTS = [4096, 8192, 16384, 32768];
@@ -232,10 +233,7 @@ export function createLocalPerformanceBenchmark({dataDir, ollamaBase, maxThreads
     reports.set(run.id, JSON.parse(snapshot));
     for (const old of [...reports.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(30)) reports.delete(old.id);
     const write = writes.then(async () => {
-      await mkdir(directory, {recursive: true});
-      const temporary = path.join(directory, run.id + '.' + randomUUID() + '.tmp');
-      await writeFile(temporary, snapshot, {encoding: 'utf8', mode: 0o600});
-      await rename(temporary, path.join(directory, run.id + '.json'));
+      await atomicWriteFile(path.join(directory, run.id + '.json'), snapshot, {createParents: true, encoding: 'utf8', mode: 0o600});
     });
     writes = write.catch(() => {});
     return write;

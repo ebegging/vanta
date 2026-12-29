@@ -1,3 +1,4 @@
+import {atomicWriteFile,atomicWriteJson} from './tools/atomic-file.mjs';
 import {isOllamaCloudModel as classifyOllamaCloudModel} from './tools/model-classification.mjs';
 import {PROJECT_SOURCE_READ_TOOLS as MISSING_PROJECT_READS,SITE_FILE_ARGUMENT_TOOLS,PROJECT_CONTEXT_READ_TOOLS as PROJECT_CONTEXT_READS,IDENTICAL_RESULT_READ_TOOLS,promptAuthoringReadTools} from './tools/tool-sets.mjs';
 import {analysisRoleFocus,analysisHandoff,analysisResult} from './tools/analysis-handoff.mjs';
@@ -21,7 +22,7 @@ import {planningHandoffProgress} from './tools/team-planning-progress.mjs';
 import {resolvePythonEnvironment} from './tools/python-environment.mjs';
 import {isolatedBrowserTaskUrl,ISOLATED_BROWSER_TASK_GUIDANCE,createBrowserToolCatalog,createBrowserObservationMemory,BROWSER_RECALL_TOOL,fullBrowserGameRequested,unfinishedBrowserGame} from './tools/browser-task-context.mjs';
 import http from 'node:http';
-import { readFile, mkdir, writeFile, rename, readdir, lstat, stat, open, realpath, unlink } from 'node:fs/promises';
+import { readFile, mkdir, writeFile, readdir, lstat, stat, open, realpath, unlink } from 'node:fs/promises';
 import { createReadStream, readFileSync, unlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -72,6 +73,12 @@ async function changeReportToolScope(owner,name,args){
 }
 const dataFile = path.join(dataDir, 'sessions.json');
 const host = '127.0.0.1';
+// Share import promises without loading optional services during startup.
+let selfUpdateSourcesPromise,researchEvidencePromise,localProviderModulePromise,benchmarkModulePromise;
+function loadSelfUpdateSources(){return selfUpdateSourcesPromise??=import('./tools/self-update-sources.mjs');}
+function loadResearchEvidence(){return researchEvidencePromise??=import('./tools/research-evidence.mjs');}
+function loadLocalProviderModule(){return localProviderModulePromise??=import('./tools/local-provider.mjs');}
+function loadBenchmarkModule(){return benchmarkModulePromise??=import('./tools/local-performance-benchmark.mjs');}
 let port = Number(process.env.PORT || 4185);
 // Acquire OS-owned workspace exclusivity before loading or repairing any saved
 // state. Unlike PID files, this mutex is released automatically after a crash.
@@ -94,13 +101,9 @@ function openDashboard(targetPort){
   if(process.env.OPEN_BROWSER!=='0'&&process.platform==='win32')execFile('cmd.exe',['/d','/c','start','',`http://${host}:${targetPort}`],{windowsHide:true},()=>{});
 }
 async function writeInstanceRecord(record=instance){
-  const temporary=instanceFile+'.'+instance.instanceId+'.tmp';
-  await mkdir(path.dirname(instanceFile),{recursive:true});await writeFile(temporary,JSON.stringify({...record,controlToken:instanceControlToken,...(Number.isInteger(Number(process.env.VANTA_LAUNCHER_PID))&&Number(process.env.VANTA_LAUNCHER_PID)>0?{launcherPid:Number(process.env.VANTA_LAUNCHER_PID)}:{})})+'\n');
   // Windows scanners/readers can briefly hold the destination open. Preserve
   // atomic replacement while allowing that transient sharing lock to clear.
-  for(let attempt=0;;attempt++){
-    try{await rename(temporary,instanceFile);return;}catch(error){if(!['EPERM','EBUSY','EACCES'].includes(error.code)||attempt>=14)throw error;await new Promise(resolve=>setTimeout(resolve,Math.min(200,30*(attempt+1))));}
-  }
+  await atomicWriteJson(instanceFile,{...record,controlToken:instanceControlToken,...(Number.isInteger(Number(process.env.VANTA_LAUNCHER_PID))&&Number(process.env.VANTA_LAUNCHER_PID)>0?{launcherPid:Number(process.env.VANTA_LAUNCHER_PID)}:{})},{createParents:true,space:0,renameRetries:14,renameRetryDelay:attempt=>Math.min(200,30*(attempt+1))});
 }
 function cleanupInstanceRecord(){
   if(!ownsInstance)return;
@@ -592,8 +595,7 @@ async function updatePreferenceSettings(body){
   const next={memoryInjection:body.memoryInjection};
   preferenceWriteQueue=preferenceWriteQueue.catch(()=>{}).then(async()=>{
     await mkdir(dataDir,{recursive:true});
-    const temp=PREFERENCE_SETTINGS_FILE+'.'+randomUUID()+'.tmp';
-    await writeFile(temp,JSON.stringify(next,null,2),'utf8');await rename(temp,PREFERENCE_SETTINGS_FILE);preferenceSettings=next;
+    await atomicWriteJson(PREFERENCE_SETTINGS_FILE,next,{newline:false});preferenceSettings=next;
   });
   await preferenceWriteQueue;return await preferenceState();
 }
@@ -891,7 +893,7 @@ async function validateSpeculativeConfig(body) {
 async function writeSpeculativeConfig(body) {
   const cfg=await validateSpeculativeConfig(body);
   await mkdir(dataDir,{recursive:true});
-  const temp=speculativeConfigFile+'.tmp';await writeFile(temp,JSON.stringify(cfg,null,2));await rename(temp,speculativeConfigFile);
+  await atomicWriteJson(speculativeConfigFile,cfg,{newline:false});
   speculative.config=cfg;return configuredSpeculativeState();
 }
 async function startSpeculative() {
@@ -1078,11 +1080,11 @@ async function captureDocumentation(project,url,signal){
   let index=await readResearchCaptureIndex(indexFile);
   index=[...index.filter(item=>item.url!==page.url),...docs];
   progress.phase='save_text';
-  await writeFile(path.join(folder,rel)+'.tmp',source,'utf8');await rename(path.join(folder,rel)+'.tmp',path.join(folder,rel));
+  await atomicWriteFile(path.join(folder,rel),source);
   progress.textSaved=true;progress.phase='save_index';
-  await writeFile(indexFile+'.tmp',JSON.stringify(index));await rename(indexFile+'.tmp',indexFile);
+  await atomicWriteJson(indexFile,index,{space:0,newline:false});
   progress.indexSaved=true;progress.phase='save_evidence';
-  const {saveResearchEvidence}=await import('./tools/research-evidence.mjs');
+  const {saveResearchEvidence}=await loadResearchEvidence();
   await saveResearchEvidence({dataDir,project,documentId:hash,capturedAt,documentSha256:createHash('sha256').update(source).digest('hex'),page});
   return {success:true,project,requestedUrl:url,url:page.url,httpStatus:page.httpStatus??null,title:page.title,capturedAt,networkRequested:true,tableCount:page.extraction.tables.length,tableCapture:page.tableCapture||null,tablesComplete:page.extraction.tablesComplete,markdownComplete:page.extraction.markdownComplete,stored:`data/projects/${project}/${rel}`,...researchDocumentReference(project,rel),inspect:{tool:'research_inspect',arguments:{project,documentId:hash}},tables:{tool:'research_tables',arguments:{project,documentId:hash}},changes:{tool:'research_changes',arguments:{project,documentId:hash}},captureLimitations:page.captureLimitations||[],guidance:RESEARCH_READ_GUIDANCE,chunks:docs.length,mode:docs.some(d=>d.embedding)?'semantic embeddings':'keyword fallback (install nomic-embed-text)',characters:page.characters};
   }catch(error){error.commandResult={...progress,success:false,error:error.message};throw error;}
@@ -1133,7 +1135,7 @@ async function executeResearchVisionTool(call,signal) {
   if(name==='research_lookup')return documentationLookup(args.project,args.query,signal);
   if(name==='research_read')return documentationRead(args.project,args.documentId,{start:args.start,count:args.count});
   if(RESEARCH_EVIDENCE_NAMES.has(name)){
-    const evidence=await import('./tools/research-evidence.mjs');
+    const evidence=await loadResearchEvidence();
     return evidence[{research_inspect:'inspectResearchEvidence',research_tables:'readResearchTables',research_changes:'compareResearchEvidence'}[name]]({dataDir,project:args.project,documentId:args.documentId,...(name==='research_inspect'?{}:{tableIndex:args.tableIndex})});
   }
   if(name==='vision_audit')return visualAudit(args.project,args.url,signal);
@@ -1266,7 +1268,7 @@ async function cloudState(){
 }
 function cloudAtomicSave(filename,value){
   const snapshot=JSON.stringify(value,null,2);
-  cloudSaveQueue=cloudSaveQueue.catch(()=>{}).then(async()=>{await mkdir(dataDir,{recursive:true});const temp=filename+'.'+randomUUID()+'.tmp';await writeFile(temp,snapshot,{encoding:'utf8',mode:0o600});await rename(temp,filename);});
+  cloudSaveQueue=cloudSaveQueue.catch(()=>{}).then(async()=>{await mkdir(dataDir,{recursive:true});await atomicWriteFile(filename,snapshot,{encoding:'utf8',mode:0o600});});
   return cloudSaveQueue;
 }
 async function updateCloudConfig(body){
@@ -1956,8 +1958,8 @@ const {NOCA_TOOLS,NOCA_TOOL_NAMES,NOCA_GUIDANCE}=await import('./tools/noca-tool
 const {LOCAL_INTEGRATION_TOOLS,LOCAL_INTEGRATION_TOOL_NAMES,LOCAL_INTEGRATION_READ_NAMES,LOCAL_INTEGRATION_GUIDANCE,createLocalIntegrations}=await import('./tools/local-integrations.mjs');
 const {recordCodingArtifacts}=await import('./tools/coding-artifacts.mjs');
 let basaltProviderPromise,lmProviderPromise,codingHarnessPromise,knowledgePromise,localIntegrationsPromise,codingHarnessInstance,knowledgeInstance;
-async function lmStudioProvider(){return lmProviderPromise??=import('./tools/local-provider.mjs').then(({createLocalProvider})=>createLocalProvider({home:root,modelStream}));}
-async function basaltProvider(){return basaltProviderPromise??=import('./tools/local-provider.mjs').then(({createLocalProvider})=>createLocalProvider({home:root,provider:'basalt',modelStream}));}
+async function lmStudioProvider(){return lmProviderPromise??=loadLocalProviderModule().then(({createLocalProvider})=>createLocalProvider({home:root,modelStream}));}
+async function basaltProvider(){return basaltProviderPromise??=loadLocalProviderModule().then(({createLocalProvider})=>createLocalProvider({home:root,provider:'basalt',modelStream}));}
 function compatibleLocalProvider(model){return String(model).startsWith('basalt::')?basaltProvider():lmStudioProvider();}
 async function compatibleLocalStatus(){const [lmstudio,basalt]=await Promise.all([lmStudioProvider().then(p=>p.status()),basaltProvider().then(p=>p.status())]);return {...lmstudio,basalt};}
 async function compatibleLocalModels(){const states=await compatibleLocalStatus();return [...(states.models||[]),...(states.basalt.models||[])];}
@@ -2873,9 +2875,7 @@ function invalidProjectEdit(diagnostics){
   return {success:false,recoverable:true,status:'needs_correction',patched:false,written:false,message:'The proposed edit has invalid syntax or a known API-usage error. No file was changed.',diagnostics,guidance:'No edit was saved. Correct the reported source/API issue and retry a complete valid write or an exact patch against the unchanged current file. Do not bypass this check by running the broken code.'};
 }
 async function writeProjectTextAtomically(full,content){
-  const temporary=path.join(path.dirname(full),`.vanta-write-${randomUUID()}.tmp`);
-  try{await writeFile(temporary,content,{encoding:'utf8',flag:'wx'});await rename(temporary,full);}
-  finally{await unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}
+  await atomicWriteFile(full,content);
   const relative=path.relative(projectsDir,full),project=relative.split(path.sep)[0];
   if(!relative.startsWith('..')&&!path.isAbsolute(relative)&&/^[a-z0-9][a-z0-9-]{0,49}$/.test(project))projectPreviewRevisions.set(project,(projectPreviewRevisions.get(project)||0)+1);
 }
@@ -3917,7 +3917,7 @@ async function originalBehavior(task,args,signal){
 }
 let localPerformanceBenchmarkPromise,localPerformanceBenchmarkInstance;
 async function localPerformanceBenchmarks(){
- return localPerformanceBenchmarkPromise??=import('./tools/local-performance-benchmark.mjs').then(({createLocalPerformanceBenchmark})=>localPerformanceBenchmarkInstance=createLocalPerformanceBenchmark({
+ return localPerformanceBenchmarkPromise??=loadBenchmarkModule().then(({createLocalPerformanceBenchmark})=>localPerformanceBenchmarkInstance=createLocalPerformanceBenchmark({
   dataDir,ollamaBase,maxThreads:AVAILABLE_CPU_THREADS,defaultThreads:DEFAULT_CPU_THREADS,
   isBusy:()=>{
    const {performanceBenchmarks,requests,...work}=instanceBusy(),gpu=gpuHandoffInstance?.status();
@@ -3938,7 +3938,7 @@ async function saveBenchmarkTuningNow(id,input={}){
   const service=await localPerformanceBenchmarks();
   const run=await service.get(id);
   if(!run)throw Object.assign(new Error('Benchmark report not found.'),{status:404});
-  const {buildModelTuningEntry}=await import('./tools/local-performance-benchmark.mjs');
+  const {buildModelTuningEntry}=await loadBenchmarkModule();
   const gpu=await gpuStatus();
   await refreshModelTuning(gpu);
   const runFingerprint=run.environment?.hardware?hardwareFingerprintFor(run.environment.hardware):(typeof run.environment?.hardwareFingerprint==='string'?run.environment.hardwareFingerprint:null);
@@ -3952,12 +3952,7 @@ async function saveBenchmarkTuningNow(id,input={}){
   const models=existing&&existing.schema===1&&existing.hardwareFingerprint===performanceHardwareFingerprint&&existing.models&&typeof existing.models==='object'&&!Array.isArray(existing.models)?{...existing.models}:{};
   models[run.model]=entry;
   const payload=JSON.stringify({schema:1,hardwareFingerprint:performanceHardwareFingerprint,updatedAt:new Date().toISOString(),models},null,2)+'\n';
-  await mkdir(path.dirname(MODEL_TUNING_FILE),{recursive:true});
-  const temporary=MODEL_TUNING_FILE+'.'+randomUUID()+'.tmp';
-  try{
-    await writeFile(temporary,payload,{encoding:'utf8',mode:0o600});
-    await rename(temporary,MODEL_TUNING_FILE);
-  }catch(error){await rm(temporary,{force:true}).catch(()=>{});throw error;}
+  await atomicWriteFile(MODEL_TUNING_FILE,payload,{createParents:true,encoding:'utf8',mode:0o600});
   const tuning=await refreshModelTuning(gpu);
   return {saved:true,model:run.model,benchmarkId:run.id,entry,tuning};
 }
@@ -6256,7 +6251,7 @@ const TEAM_MAX_HISTORY = 50;
 const UPDATE_ROOT=path.join(root,'.vanta-runtime','updates');
 const PENDING_UPDATE_FILE=path.join(UPDATE_ROOT,'pending.json');
 const UPDATE_STATUS_FILE=path.join(UPDATE_ROOT,'status.json');
-const TRUSTED_UPDATE_FILES=['tools/build-unified.mjs','tools/unified-bootstrap.mjs','tools/apply-approved-update.mjs','tools/self-update-sources.mjs','tools/verify-self-update.mjs'];
+const TRUSTED_UPDATE_FILES=['tools/build-unified.mjs','tools/unified-bootstrap.mjs','tools/apply-approved-update.mjs','tools/atomic-file.mjs','tools/self-update-sources.mjs','tools/verify-self-update.mjs'];
 let sourceUpdateJob=null;
 const teamControllers = new Map();
 const teamRunControls = new Map();
@@ -6346,7 +6341,7 @@ async function prepareImprovementWorkspace(task) {
   const folder = await projectPath(task.project, false);
   await mkdir(projectsDir, { recursive: true });
   await mkdir(folder); // never modify an existing workspace
-  const {collectSelfUpdateSources}=await import('./tools/self-update-sources.mjs');
+  const {collectSelfUpdateSources}=await loadSelfUpdateSources();
   task.snapshotManifest=await collectSelfUpdateSources(sourceRoot,{copyTo:folder,signal:teamControllers.get(task.id)?.signal});
   task.projectContext={projects:[task.project],project:task.project,...await projectTypeDetails(task.project)};task.projectType='application';
   task.baseline=Object.fromEntries(task.snapshotManifest.map(file=>[file.path,file.sha256]));
@@ -6510,7 +6505,7 @@ async function checkProjectFilesRaw(task) {
   let selfUpdate;
   if(task.type==='self-improve'){
     selfUpdate={sourceSnapshotVerified:false,syntaxPassed:false,integration:{status:'not_run'},readyForApproval:false};
-    try{const {verifySelfUpdateSources}=await import('./tools/self-update-sources.mjs');await verifySelfUpdateSources(await projectPath(task.project),task.snapshotManifest,{editable:TEAM_SOURCE_FILES});selfUpdate.sourceSnapshotVerified=true;checks.push('Complete candidate source, runtime dependencies and unchanged trusted tests: verified.');}
+    try{const {verifySelfUpdateSources}=await loadSelfUpdateSources();await verifySelfUpdateSources(await projectPath(task.project),task.snapshotManifest,{editable:TEAM_SOURCE_FILES});selfUpdate.sourceSnapshotVerified=true;checks.push('Complete candidate source, runtime dependencies and unchanged trusted tests: verified.');}
     catch(error){failures.push(error.message);return {passed:false,checks,failures,skipped,selfUpdate,date:new Date().toISOString()};}
   }
   const targets = task.type === 'self-improve' ? TEAM_SOURCE_FILES : task.projectAuditVersion===2?task.projectState.files.map(item=>item.path):(await siteFiles(task.project)).files;
@@ -6593,7 +6588,7 @@ async function checkProjectFilesRaw(task) {
             timeout: 90000, windowsHide: true, maxBuffer: 2000000,
             env: integrationEnv
           });
-          const {passingTestTotals}=await import('./tools/self-update-sources.mjs');let totals;try{totals=passingTestTotals(result.stdout);}catch(error){error.stdout=result.stdout;error.stderr=result.stderr;throw error;}
+          const {passingTestTotals}=await loadSelfUpdateSources();let totals;try{totals=passingTestTotals(result.stdout);}catch(error){error.stdout=result.stdout;error.stderr=result.stderr;throw error;}
           if(selfUpdate)selfUpdate.integration={status:'passed',...totals,coverage:'Core chat API, six-role execution and project scope; changed feature behavior needs its own targeted verification.'};
           checks.push(`Vanta integration tests: passed (${totals.passed}/${totals.tests}; no skipped tests).`);
         } else throw Error('Vanta integration test file missing.');
@@ -7475,8 +7470,7 @@ async function updateDocument(filename){
   const value=JSON.parse(await readFile(filename,'utf8'));if(value.schema!==1)throw Error('Unsupported update metadata schema.');return value;
 }
 async function atomicUpdateJson(filename,value){
-  await mkdir(path.dirname(filename),{recursive:true});const temporary=filename+'.'+randomUUID()+'.tmp';await writeFile(temporary,JSON.stringify(value,null,2)+'\n');
-  for(let attempt=0;;attempt++){try{await rename(temporary,filename);return;}catch(error){if(!['EPERM','EBUSY','EACCES'].includes(error.code)||attempt>=10)throw error;await new Promise(resolve=>setTimeout(resolve,30*(attempt+1)));}}
+  await atomicWriteJson(filename,value,{createParents:true,renameRetries:10,renameRetryDelay:attempt=>30*(attempt+1)});
 }
 const pollApprovedUpdateState=coalescePoll(()=>approvedUpdateState(),10000,{revision:createFilePollRevision([PENDING_UPDATE_FILE,UPDATE_STATUS_FILE]),cacheResult:state=>!state.error});
 async function approvedUpdateState(){
@@ -7510,7 +7504,7 @@ async function regularSourceFile(base,relative){
 async function reviewedSourceBytes(filename){const info=await lstat(filename);if(!info.isFile()||info.isSymbolicLink()||info.size>2_000_000)throw updateConflict('Reviewed source must be a regular text file under 2 MB.');return readFile(filename);}
 async function sourcePatchRecords(task,mode){
   const records=[],hashes={},approved={},originals={};
-  const {verifySelfUpdateSources}=await import('./tools/self-update-sources.mjs');
+  const {verifySelfUpdateSources}=await loadSelfUpdateSources();
   const expectedManifest=mode==='apply'?task.snapshotManifest:task.sourceManifest||task.snapshotManifest;
   try{await verifySelfUpdateSources(sourceRoot,expectedManifest);await verifySelfUpdateSources(await projectPath(task.project),task.snapshotManifest,{editable:TEAM_SOURCE_FILES});}catch(error){throw updateConflict(error.message);}
   const changed=new Map(task.proposal.changes.map(change=>[change.file,change]));
@@ -7554,13 +7548,13 @@ async function applySourceRecords(task,plan){
   }
   await writeFile(path.join(backupDir,'manifest.json'),JSON.stringify({taskId:task.id,files:task.proposal.changes.map(item=>item.file),editableRoot:plan.mirror,at:new Date().toISOString()},null,2));
   const applied=[];
-  try{for(const item of plan.records){const temporary=item.production+'.'+randomUUID()+'.vanta-upgrade.tmp';await writeFile(temporary,item.candidate);await rename(temporary,item.production);applied.push(item);}}
+  try{for(const item of plan.records){await atomicWriteFile(item.production,item.candidate);applied.push(item);}}
   catch(error){for(const item of applied.reverse())await writeFile(item.production,item.original).catch(()=>{});throw Error('Source update failed; original copies were restored where possible: '+error.message);}
   task.sourceHashes=plan.hashes;task.approvedHashes??=plan.approved;
-  task.sourceManifest=(await import('./tools/self-update-sources.mjs')).updatedSourceManifest(plan.manifest,plan.hashes);
+  task.sourceManifest=(await loadSelfUpdateSources()).updatedSourceManifest(plan.manifest,plan.hashes);
 }
 async function snapshotSources(from,to=null){
-  return (await import('./tools/self-update-sources.mjs')).collectSelfUpdateSources(from,{copyTo:to});
+  return (await loadSelfUpdateSources()).collectSelfUpdateSources(from,{copyTo:to});
 }
 async function buildApprovedExecutable(task){
   const update=task.update,updateDir=path.join(UPDATE_ROOT,update.updateId),snapshot=path.join(updateDir,'source'),output=path.join(updateDir,'Vanta Unified.exe');
@@ -7568,7 +7562,7 @@ async function buildApprovedExecutable(task){
     const trusted=process.env.VANTA_TRUSTED_BUILD_ROOT,pack=process.env.VANTA_RUNTIME_PACK;
     if(!trusted||!path.isAbsolute(trusted)||!pack||!path.isAbsolute(pack))throw Error('This launcher did not provide trusted rebuild tools and its runtime archive. Start the current Vanta Unified.exe, then retry the approved update.');
     await mkdir(snapshot,{recursive:true});await snapshotSources(sourceRoot,snapshot);
-    await (await import('./tools/self-update-sources.mjs')).verifySelfUpdateSources(snapshot,task.sourceManifest);
+    await (await loadSelfUpdateSources()).verifySelfUpdateSources(snapshot,task.sourceManifest);
     for(const file of TRUSTED_UPDATE_FILES){const original=await regularSourceFile(trusted,file),target=path.join(snapshot,...file.split('/'));await mkdir(path.dirname(target),{recursive:true});await writeFile(target,await readFile(original));}
     const expectedSources=await snapshotSources(snapshot);
     for(const [file,hash] of Object.entries(task.sourceHashes||{}))if(expectedSources.find(item=>item.path===file)?.sha256!==hash)throw Error('Approved source changed before its immutable build snapshot: '+file);

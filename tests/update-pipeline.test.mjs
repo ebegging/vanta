@@ -12,7 +12,7 @@ import {mkdtemp,mkdir,readFile,writeFile,cp,rm,lstat,readdir} from 'node:fs/prom
 import {collectSelfUpdateSources} from '../tools/self-update-sources.mjs';
 
 const sourceRoot=process.env.VANTA_CANDIDATE_ROOT||path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const trustedFiles=['tools/build-unified.mjs','tools/unified-bootstrap.mjs','tools/apply-approved-update.mjs','tools/verify-self-update.mjs','tools/self-update-sources.mjs'];
+const trustedFiles=['tools/build-unified.mjs','tools/unified-bootstrap.mjs','tools/apply-approved-update.mjs','tools/atomic-file.mjs','tools/verify-self-update.mjs','tools/self-update-sources.mjs'];
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex'),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const diagnosticBootstrap="import {getAsset} from 'node:sea';const manifest=JSON.parse(getAsset('source-manifest.json','utf8'));console.log(JSON.stringify({...manifest,checks:{node:true,npm:true,chromium:true,cloudflared:true}}));\n";
 const runtimeHashes=new Map();

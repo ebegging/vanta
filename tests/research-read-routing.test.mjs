@@ -148,7 +148,11 @@ test('read-only teams read their own research offline and retain cross-project a
  assert.ok(answer.team?.id);const task=JSON.parse(await f.api('/api/teams/'+answer.team.id)).task;assert.equal(task.project,project);assert.equal(task.readOnly,true);assert.equal(task.web,false);assert.ok(!['queued','running'].includes(task.status));
  const reads=f.results('Researcher');assert.equal(reads.length,3);assertReadable(reads[0].value,'Researcher');assert.equal(reads[0].value.content,documentText);assert.equal(reads[1].value.success,false);assert.match(reads[1].value.error,/project.scoped|assigned project/i);assert.ok(!JSON.stringify(reads[1].value).includes(otherText.trim()));
  assert.equal(reads[2].value.success,false);assert.doesNotMatch(reads[2].value.error,/site_files\(project="[a-f0-9]{20}\.md"/);assert.match(reads[2].value.error,/file_list|site_files/);
- for(const role of ['Researcher','Coding agent','Testing agent','Review agent','Improvement agent']){
+ assert.equal(task.workflowMode,'adaptive');assert.equal(task.executionRequested,false);
+ for(const [id,role] of [['coder','Coding agent'],['tester','Testing agent'],['improver','Improvement agent']]){
+  const step=task.steps.find(item=>item.id===id);assert.equal(step?.status,'skipped');assert.equal(step.calls,0);assert.match(step.reason,/read.only/i);assert.equal(f.requests.filter(item=>item.role===role).length,0);
+ }
+ for(const role of ['Researcher','Review agent']){
   const requests=f.requests.filter(item=>item.role===role);assert.ok(requests.length,role+' was not run');assert.ok(requests.every(request=>request.body.tools.some(item=>item.function.name==='research_read')),role+' lacks the read-only research tool');
   assert.ok(!JSON.stringify(requests).includes(otherText.trim()),'Foreign document leaked into '+role+' context');
  }
@@ -177,7 +181,11 @@ test('read-only team evidence tools preserve assigned-project scope and real fai
  assert.ok(saved.team?.id);const task=JSON.parse(await f.api('/api/teams/'+saved.team.id)).task;assert.equal(task.readOnly,true);assert.equal(task.web,false);
  const results=f.results('Researcher');assert.equal(results.length,4);for(const result of results.slice(0,3))assert.equal(result.value.success,true,JSON.stringify(result.value));
  assert.equal(results[3].value.success,false);assert.match(results[3].value.error,/project.scoped/i);assert.ok(task.actions.some(action=>action.tool==='research_tables'&&action.success===false));
- for(const role of ['Researcher','Coding agent','Testing agent','Review agent','Improvement agent']){const requests=f.requests.filter(item=>item.role===role);assert.ok(requests.length);for(const request of requests)for(const name of names)assert.ok(request.body.tools.some(item=>item.function.name===name));}
+ assert.equal(task.workflowMode,'adaptive');assert.equal(task.executionRequested,false);
+ for(const [id,role] of [['coder','Coding agent'],['tester','Testing agent'],['improver','Improvement agent']]){
+  const step=task.steps.find(item=>item.id===id);assert.equal(step?.status,'skipped');assert.equal(step.calls,0);assert.match(step.reason,/read.only/i);assert.equal(f.requests.filter(item=>item.role===role).length,0);
+ }
+ for(const role of ['Researcher','Review agent']){const requests=f.requests.filter(item=>item.role===role);assert.ok(requests.length);for(const request of requests)for(const name of names)assert.ok(request.body.tools.some(item=>item.function.name===name));}
  await f.assertUnchanged();
 });
 
