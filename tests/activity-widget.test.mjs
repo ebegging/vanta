@@ -25,6 +25,25 @@ test('local project inspection and source search have software-oriented activity
  assert.equal(result.counts.files,0);
 });
 
+test('recorded timing totals deduplicate operations, exclude enclosing roles and keep missing evidence unknown',()=>{
+ const at=ms=>new Date(1700000000000+ms).toISOString();
+ const result=derive({active:false,events:[
+  {id:'role',type:'role',status:'completed',durationMs:90000},
+  {id:'phase',type:'phase',status:'completed',durationMs:90000},
+  {id:'model',type:'model',status:'started',durationMs:5000},
+  {id:'model',type:'model',status:'completed',durationMs:3000,at:at(0),endedAt:at(4000)},
+  {id:'tool',type:'tool',status:'failed',at:at(1000),endedAt:at(3000)},
+  {id:'zero',type:'tool',status:'needs_context',durationMs:0},
+  {id:'no-duration',type:'tool',status:'completed'},
+  {id:'bad-dates',type:'model',status:'completed',at:at(3000),endedAt:at(2000)},
+  {id:'waiting',type:'model',status:'waiting',durationMs:10000},
+  {id:'paused',type:'model',status:'paused',durationMs:20000},
+  {id:'working',type:'tool',status:'started',at:at(1000),endedAt:at(4000)},
+ ]});
+ assert.deepEqual(plain(result.timings.model),{durationMs:3000,count:1});assert.deepEqual(plain(result.timings.tools),{durationMs:2000,count:2});assert.equal(result.timings.unmeasured,2);assert.equal(result.timings.pending,3);assert.deepEqual(plain(result.timings.longest.map(item=>item.id)),['model','tool','zero']);assert.equal(result.counts.failed,1);
+ const legacy=derive({actions:[{tool:'site_task',success:false,durationMs:NaN},{tool:'site_read',success:true,durationMs:100}]});assert.equal(legacy.timings.tools.durationMs,100);assert.equal(legacy.timings.unmeasured,1);
+});
+
 test('cooldown and capture failures retain terminal failure counts without being mislabeled as context requests',()=>{
  const result=derive({events:[{id:'cooldown',type:'tool',status:'needs_context',actionIndex:0,error:'\u001b[31mOriginal cooldown error\u001b[0m'},{id:'capture',type:'tool',status:'needs_snapshot',actionIndex:1,error:'page.screenshot timed out'}],actions:[{tool:'research_scrape',status:'rate_limited',success:false,recoverable:true},{tool:'browser_automate',status:'needs_snapshot',success:false,recoverable:true,screenshotCaptured:false}]});
  assert.deepEqual(plain(result.timeline.map(item=>item.status)),['rate_limited','needs_snapshot']);assert.equal(result.counts.failed,2);assert.equal(result.counts.needsContext,0);assert.equal(result.counts.completed,0);assert.equal(result.timeline[0].error,'Original cooldown error');
@@ -129,6 +148,17 @@ test('timeline search and attention filters preserve live receipts and copy a co
  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw Error('Unavailable');}}}));await page.getByRole('button',{name:'Copy status summary'}).click();await page.waitForFunction(()=>document.querySelector('.activity-copy-status').textContent.startsWith('Clipboard unavailable'));assert.equal(await page.getByRole('button',{name:'Copy status summary'}).isDisabled(),false);
  await filter.selectOption('all');await page.locator('.activity-show-all').click();assert.equal(await page.locator('.activity-event').count(),12);await search.fill('Researcher');assert.equal(await page.locator('.activity-event').count(),7);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
  const destination=process.env.VANTA_ACTIVITY_SCREENSHOT_DIR||path.join(tmpdir(),'vanta-activity-widget-review');await mkdir(destination,{recursive:true});await page.screenshot({path:path.join(destination,'activity-filters-mobile.png'),fullPage:true});assert.deepEqual(errors,[]);
+});
+
+test('recorded timings retain their disclosure during live updates and never turn missing durations into zero', {skip:browserAvailable?false:'Bundled Chromium required',timeout:20000},async t=>{
+ const {chromium}=createRequire(path.join(runtime,'package.json'))('playwright'),browser=await chromium.launch({headless:true,executablePath:executable});t.after(()=>browser.close());
+ const page=await browser.newPage({viewport:{width:390,height:1100}});await page.setContent('<main id="host"></main>');await page.addScriptTag({content:source});await page.addStyleTag({path:path.join(root,'public/activity.css')});
+ const input={active:true,phase:'model',events:[{id:'model',type:'model',status:'waiting',label:'Waiting for output'}]},update=data=>page.evaluate(data=>window.VantaActivity.update(document.querySelector('#host'),data),data);
+ await update(input);await page.locator('.activity-timings>summary').click();assert.equal(await page.getByText('Not measured',{exact:true}).count(),2);assert.match(await page.locator('.activity-timing-body').innerText(),/1 operation\(s\) lack a terminal result/);
+ const finished={...input,events:[{id:'model',type:'model',status:'completed',durationMs:12000,label:'Model response',role:'coder'},{id:'tool',type:'tool',status:'failed',durationMs:4000,label:'<img src=x onerror=window.injected=true>',role:'tester'},{id:'read',type:'tool',status:'completed',label:'Read without timing'}]};
+ await update(finished);assert.equal(await page.locator('.activity-timings').evaluate(node=>node.open),true);assert.match(await page.locator('.activity-timing-totals').innerText(),/12s.*Model requests/s);assert.match(await page.locator('.activity-timing-totals').innerText(),/4s.*Tool calls/s);assert.match(await page.locator('.activity-timing-body').innerText(),/1 other operation\(s\) lack a valid duration/);assert.equal(await page.locator('.activity-timing-body li').count(),2);assert.match(await page.locator('.activity-timing-body li').first().innerText(),/Model response.*Coding agent/);assert.match(await page.locator('.activity-timing-scope').innerText(),/overlap.*may exceed elapsed run time/);assert.equal(await page.locator('#host img').count(),0);assert.equal(await page.evaluate(()=>window.injected),undefined);
+ await page.getByRole('combobox',{name:'Timeline filter'}).selectOption('attention');assert.match(await page.locator('.activity-timing-totals').innerText(),/12s/,'Timeline filtering must not change timing totals');assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ const destination=process.env.VANTA_ACTIVITY_SCREENSHOT_DIR||path.join(tmpdir(),'vanta-activity-widget-review');await mkdir(destination,{recursive:true});await page.screenshot({path:path.join(destination,'recorded-timings-mobile.png'),fullPage:true});
 });
 
 test('live widget preserves disclosure, exposes real errors, stays within mobile width and renders metadata as text', {skip:browserAvailable?false:'Bundled Chromium required',timeout:20000},async t=>{

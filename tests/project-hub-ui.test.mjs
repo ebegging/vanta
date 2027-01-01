@@ -18,9 +18,9 @@ const saved={model:'qwen3:14b',capabilityDefaultsVersion:1,automaticPerformanceV
 const hubProjects=[{project:'app-one',type:'desktop',folder:'C:/projects/app-one',runtime:{running:false},previewAvailable:false,lastActivityAt:'2026-11-13T20:00:00Z',counts:{files:1,checks:1,failedChecks:1,artifacts:1}},{project:'fixture-site',type:'website',folder:'C:/projects/fixture-site',runtime:{running:true},previewAvailable:true,lastActivityAt:null,counts:{files:0,checks:0,failedChecks:0,artifacts:0}}];
 const hubDetail=project=>({...hubProjects.find(item=>item.project===project),schema:1,asOf:'2026-11-13T20:00:00Z',filesSaved:project==='app-one'?[{path:'src/<script>alert(1)</script>.js',tool:'site_write',at:'2026-11-13T20:00:00Z',reveal:{sessionId:'session',messageId:'message',actionIndex:3}}]:[],checks:project==='app-one'?[{tool:'site_task',script:'test',success:false,status:'failed',commandLogId:'11111111-1111-4111-8111-111111111111',logsAvailable:true,at:'2026-11-13T20:00:00Z',exitCode:1,testReport:{executed:2,passed:1,failed:1,errors:0,skipped:0}}]:[],artifacts:project==='app-one'?[{path:'E:/builds/App.exe',currentBytesVerified:false,functionalityVerified:false,reveal:{jobId:'job-one',artifactIndex:0}}]:[],runs:[]});
 
-async function fixture(t,{width=1600,application=false,mixedChecks=false}={}){
+async function fixture(t,{width=1600,application=false,mixedChecks=false,sortFixture=false}={}){
  const requests=[],errors=[],outside=[];let hubError=false;
- const inventory=application?hubProjects.map(project=>project.project==='app-one'?{...project,type:'application'}:project):hubProjects;
+ const inventory=hubProjects.map(project=>({...project,...(application&&project.project==='app-one'?{type:'application'}:{}),...(sortFixture&&project.project==='fixture-site'?{lastActivityAt:'2026-11-14T20:00:00Z'}:{})}));
  const web=http.createServer((req,res)=>{res.setHeader('content-type','text/html');res.end('<h1>Actual project preview</h1><input aria-label="Project note" id="preview-note">');});
  await new Promise(resolve=>web.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>{web.closeAllConnections();web.close(resolve);}));
  const webOrigin='http://127.0.0.1:'+web.address().port;
@@ -132,5 +132,23 @@ test('recorded-file search and failed-check filter narrow only the visible histo
  await search.fill('');await failed.uncheck();assert.equal(await records.count(),5);await capture(f,'project-history-filters');
  await page.locator('.project-hub-project[data-project="fixture-site"]').click();await page.waitForFunction(()=>document.querySelector('.project-hub-detail h3')?.textContent==='fixture-site');assert.equal(await page.getByRole('searchbox',{name:'Find recorded files or outputs'}).inputValue(),'');assert.match(await page.locator('.project-hub-detail [role=status]').innerText(),/Showing 0 recorded file\/output entries and 0 checks/);
  assert.deepEqual(await f.stored(),before);assert.equal(f.requests.some(item=>item.method!=='GET'),false);clean(f);
+});
+
+test('project pins and sorting persist in this browser without running work or changing model settings',options,async t=>{
+ const f=await fixture(t,{sortFixture:true}),{page}=f,before=await f.stored();await openHub(f);
+ const order=()=>page.locator('.project-hub-project').evaluateAll(nodes=>nodes.map(node=>node.dataset.project)),sort=page.getByRole('combobox',{name:'Sort projects'}),only=page.getByRole('checkbox',{name:'Pinned only'});
+ assert.deepEqual(await order(),['fixture-site','app-one']);await sort.selectOption('name');assert.deepEqual(await order(),['app-one','fixture-site']);await sort.selectOption('failures');assert.deepEqual(await order(),['app-one','fixture-site']);
+ await page.locator('.project-hub-project[data-project="fixture-site"]').click();await page.waitForFunction(()=>document.querySelector('.project-hub-detail h3')?.textContent==='fixture-site');await page.getByRole('button',{name:'Pin project',exact:true}).click();assert.deepEqual(await order(),['fixture-site','app-one']);assert.equal(await page.getByRole('button',{name:'Unpin project'}).getAttribute('aria-pressed'),'true');
+ await only.check();assert.deepEqual(await order(),['fixture-site']);assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem('vanta.projects.view.v1'))),{schema:1,pinned:['fixture-site'],sort:'failures',pinnedOnly:true});
+ await page.reload();await openHub(f);assert.deepEqual(await order(),['fixture-site']);assert.equal(await sort.inputValue(),'failures');assert.equal(await only.isChecked(),true);assert.equal(await page.locator('.project-hub-detail h3').textContent(),'fixture-site');
+ await page.getByRole('button',{name:'Unpin project'}).click();assert.equal(await page.locator('.project-hub-project').count(),0);assert.match(await page.locator('.project-hub-empty').first().innerText(),/No pinned projects match/);await only.uncheck();assert.deepEqual(await order(),['app-one','fixture-site']);await sort.selectOption('recent');assert.deepEqual(await order(),['fixture-site','app-one']);
+ await capture(f,'project-pins-desktop');assert.deepEqual(await f.stored(),before);assert.equal(f.requests.some(item=>item.method!=='GET'),false);clean(f);
+});
+
+test('malformed or blocked project preference storage keeps project tools usable and reports unsaved pins',options,async t=>{
+ const f=await fixture(t),{page}=f;await page.evaluate(()=>localStorage.setItem('vanta.projects.view.v1','invalid json'));await page.reload();await openHub(f);assert.equal(await page.getByRole('combobox',{name:'Sort projects'}).inputValue(),'recent');
+ await page.evaluate(()=>{const original=Storage.prototype.setItem;Storage.prototype.setItem=function(key,value){if(key==='vanta.projects.view.v1')throw new DOMException('Storage full','QuotaExceededError');return original.call(this,key,value);};});
+ await page.getByRole('button',{name:'Pin project',exact:true}).click();assert.match(await page.locator('#project-hub-notice').innerText(),/apply for this visit only/);assert.equal(await page.getByRole('button',{name:'Unpin project'}).isVisible(),true);await page.getByRole('checkbox',{name:'Pinned only'}).check();assert.equal(await page.locator('.project-hub-project').count(),1);
+ await page.getByRole('button',{name:'Review code',exact:true}).click();assert.match(await page.locator('#message-input').inputValue(),/Review the current project source/);assert.equal(f.requests.some(item=>item.method!=='GET'),false);clean(f);
 });
 

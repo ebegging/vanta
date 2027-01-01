@@ -43,6 +43,18 @@ window.VantaActionDisplay=(()=>{
   function statusName(status){if(contextStatuses.has(status))return ({needs_context:'Needs context',needs_target:'Needs target',needs_correction:'Needs correction',needs_setup:'Needs setup',needs_input:'Needs input',needs_login:'Needs sign-in',needs_vision:'Needs vision model',needs_handoff:'Handed to next role'})[status];return ({started:'Working',running:'Working',waiting:'Waiting · progress unverified',completed:'Completed',failed:'Failed',rate_limited:'Cooldown',needs_snapshot:'Capture failed',stopped:'Stopped',queued:'Queued',resumed:'Network data resumed',recorded:'Recorded'})[status]||text(status)||'Recorded';}
   function toolName(action){if(action.evidenceReuse&&action.executed===false)return 'Reading saved check · '+text(action.script||'check');if(action.tool==='site_task'&&action.script)return /^(?:test|check|verify)(?::|$)/i.test(action.script)?'Running '+text(action.script):'Running command · '+text(action.script);return toolLabels[action.tool]||text(action.tool).replaceAll('_',' ')||'Tool action';}
   function eventOf(action,index){return {id:'action-'+index,type:'tool',status:actionState(action),label:toolName(action),tool:text(action.tool),role:action.agentRole||action.role||null,path:pathOf(action),at:action.startedAt||action.at||action.createdAt||null,endedAt:action.endedAt||null,durationMs:finite(action.durationMs)?action.durationMs:null,error:text(action.error||action.diagnostics||''),summary:text(action.detail||action.message||''),actionIndex:index,recorded:true};}
+  function recordedTimings(timeline){
+    const model={durationMs:0,count:0},tools={durationMs:0,count:0},measured=[];let pending=0,unmeasured=0;
+    for(const event of timeline){
+      if(!['model','tool'].includes(event.type))continue;
+      if(pendingStatuses.has(event.status)||['paused','pause_requested'].includes(event.status)){pending++;continue;}
+      const start=when(event.at),end=when(event.endedAt),ms=finite(event.durationMs)?event.durationMs:start!==null&&end!==null&&end>=start?end-start:null;
+      if(ms===null){unmeasured++;continue;}
+      const bucket=event.type==='model'?model:tools;bucket.durationMs+=ms;bucket.count++;
+      measured.push({id:event.id,label:event.label||event.tool||'Recorded operation',role:roleName(event.role),durationMs:ms,status:event.status});
+    }
+    return {model,tools,pending,unmeasured,longest:measured.sort((a,b)=>b.durationMs-a.durationMs).slice(0,3)};
+  }
   function derive(input={}){
     const actions=Array.isArray(input.actions)?input.actions.filter(item=>item&&typeof item==='object'):[];
     const events=(Array.isArray(input.events)?input.events:[]).filter(item=>item&&typeof item==='object').map((event,index)=>({id:text(event.id)||'event-'+index,type:text(event.type)||'phase',status:text(event.status)||'recorded',label:text(event.label)||toolName(event),tool:text(event.tool),role:event.role||event.agentRole||null,path:text(event.path||''),at:event.at||event.startedAt||null,endedAt:event.endedAt||null,durationMs:finite(event.durationMs)?event.durationMs:null,error:text(event.error||''),summary:text(event.summary||''),actionIndex:Number.isInteger(event.actionIndex)?event.actionIndex:null}));
@@ -67,7 +79,7 @@ window.VantaActionDisplay=(()=>{
     const completed=tools.filter(event=>event.status==='completed'&&!event.error),pending=active?tools.filter(event=>pendingStatuses.has(event.status)):[];
     const files=[...outputs.values()];
     const current=[...timeline].reverse().find(event=>pendingStatuses.has(event.status))||timeline.at(-1);
-    return {id:text(input.id),active,phase,phaseLabel:phaseLabels[phase],model:text(input.model)||'Model not recorded',agentRole:roleName(input.agentRole||current?.role),startedAt,endedAt,timeline,outputs:files,counts:{tools:tools.length,completed:completed.length,failed:failed.length,needsContext:needsContext.length,pending:pending.length,files:files.filter(item=>item.kind!=='folder').length},current,waiting:input.waiting||null,generation:input.generation||null,outcome:input.outcome||null,feasibility:input.feasibility||null,control:input.control||null,stats:input.stats||null,recordedOnly:phase==='recorded',hasEvents:timeline.length>0};
+    return {id:text(input.id),active,phase,phaseLabel:phaseLabels[phase],model:text(input.model)||'Model not recorded',agentRole:roleName(input.agentRole||current?.role),startedAt,endedAt,timeline,timings:recordedTimings(timeline),outputs:files,counts:{tools:tools.length,completed:completed.length,failed:failed.length,needsContext:needsContext.length,pending:pending.length,files:files.filter(item=>item.kind!=='folder').length},current,waiting:input.waiting||null,generation:input.generation||null,outcome:input.outcome||null,feasibility:input.feasibility||null,control:input.control||null,stats:input.stats||null,recordedOnly:phase==='recorded',hasEvents:timeline.length>0};
   }
   function el(tag,cls,value){const node=document.createElement(tag);if(cls)node.className=cls;if(value!==undefined)node.textContent=text(value);return node;}
   function duration(ms){if(!finite(ms))return '—';if(ms<1000)return Math.round(ms)+'ms';const seconds=Math.floor(ms/1000);return seconds>=3600?Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m':seconds>=60?Math.floor(seconds/60)+'m '+seconds%60+'s':seconds+'s';}
@@ -94,13 +106,14 @@ window.VantaActionDisplay=(()=>{
     const generation=el('section','activity-generation');generation.setAttribute('aria-label','Model generation progress');generation.hidden=true;body.append(generation);
     const metrics=el('div','activity-metrics'),countViews=[metric('Tool actions','tools'),metric('Completed','completed'),metric('Recorded failures','failed'),metric('Files saved','files')];countViews.forEach(item=>metrics.append(item.node));body.append(metrics);
     const recoverable=el('p','activity-attention');recoverable.hidden=true;body.append(recoverable);
+    const timings=el('details','activity-timings'),timingTitle=el('summary',null,'Recorded timings'),timingBody=el('div','activity-timing-body');timings.append(timingTitle,timingBody);body.append(timings);
     const timelineSection=el('section','activity-timeline-section'),timelineHeading=el('div','activity-section-title'),timelineTitle=el('h4',null,'Live timeline'),showAll=el('button','activity-show-all','Show all');showAll.type='button';timelineHeading.append(timelineTitle,showAll);const timeline=el('ol','activity-timeline'),empty=el('p','activity-empty','Waiting for the first recorded event.');timelineSection.append(timelineHeading,timeline,empty);body.append(timelineSection);
     const filters=el('div','activity-filters'),searchLabel=el('label',null,'Search timeline'),search=el('input'),filterLabel=el('label',null,'Show'),filter=el('select'),copy=el('button',null,'Copy status summary'),copyStatus=el('span','activity-copy-status');
     search.type='search';search.placeholder='Tool, file, role or message';search.setAttribute('aria-label','Search timeline');filter.setAttribute('aria-label','Timeline filter');
     for(const [value,label]of [['all','All entries'],['attention','Needs attention']]){const option=el('option',null,label);option.value=value;filter.append(option);}
     copy.type='button';copyStatus.setAttribute('role','status');searchLabel.append(search);filterLabel.append(filter);filters.append(searchLabel,filterLabel,copy,copyStatus);timelineSection.insertBefore(filters,timeline);
     const outputSection=el('section','activity-outputs'),outputTitle=el('h4','activity-section-title','Saved outputs'),outputList=el('ul','activity-output-list');outputSection.append(outputTitle,outputList);body.append(outputSection);panel.append(body);const outcome=el('section','activity-outcome');outcome.hidden=true;outcome.setAttribute('aria-label','Run explanation');const feasibility=el('section','activity-feasibility');feasibility.hidden=true;feasibility.setAttribute('aria-label','Early feasibility finding');host.append(feasibility,outcome,panel);
-    const state={host,panel,feasibility,feasibilityKey:null,outcome,outcomeKey:null,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,generation,countViews,recoverable,timelineTitle,timeline,empty,showAll,search,filter,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
+    const state={host,panel,feasibility,feasibilityKey:null,outcome,outcomeKey:null,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,generation,countViews,recoverable,timings,timingTitle,timingBody,timingKey:null,timelineTitle,timeline,empty,showAll,search,filter,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
     showAll.addEventListener('click',()=>{state.all=!state.all;renderTimeline(state);});
     search.addEventListener('input',()=>renderTimeline(state));filter.addEventListener('change',()=>renderTimeline(state));
     copy.addEventListener('click',async()=>{copy.disabled=true;try{await navigator.clipboard.writeText(statusSummary(state.data));copyStatus.textContent='Copied counts only; no file contents or diagnostics.';}catch{copyStatus.textContent='Clipboard unavailable. The recorded details remain below.';}finally{copy.disabled=false;}});
@@ -124,6 +137,15 @@ window.VantaActionDisplay=(()=>{
     const keep=new Set(events.map(event=>event.id));for(const [id,row]of state.rows)if(!keep.has(id)){row.item.remove();state.rows.delete(id);}
     const nodes=displayed.map(event=>eventRow(state,event));for(const child of [...state.timeline.children])if(!nodes.includes(child))child.remove();nodes.forEach((node,index)=>{if(state.timeline.children[index]!==node)state.timeline.insertBefore(node,state.timeline.children[index]||null);});
     state.empty.hidden=displayed.length>0;state.empty.textContent=events.length?'No recorded entries match these filters. This does not establish task completion.':'Waiting for the first recorded event.';state.showAll.hidden=filtered||events.length<=6;state.showAll.textContent=state.all?'Show recent':'Show all '+events.length;state.showAll.setAttribute('aria-expanded',String(state.all));state.timelineTitle.textContent=(state.data.recordedOnly?'Recorded tool actions':'Execution timeline')+(filtered?' · '+matches.length+' of '+events.length:'');
+  }
+  function renderTimings(state){
+    const data=state.data.timings,key=JSON.stringify(data);if(key===state.timingKey)return;state.timingKey=key;
+    const measured=data.model.count+data.tools.count;state.timingTitle.textContent='Recorded timings · '+measured+' measured';state.timingBody.replaceChildren();
+    const totals=el('div','activity-timing-totals');
+    for(const [label,bucket]of [['Model requests',data.model],['Tool calls',data.tools]]){const item=el('div');item.append(el('strong',null,bucket.count?duration(bucket.durationMs):'Not measured'),el('span',null,label+' · '+bucket.count+' measured'));totals.append(item);}state.timingBody.append(totals);
+    state.timingBody.append(el('p',null,`${data.pending} operation(s) lack a terminal result; ${data.unmeasured} other operation(s) lack a valid duration. They are excluded from these totals.`));
+    if(measured){state.timingBody.append(el('h4',null,'Longest recorded operations'));const list=el('ol');for(const item of data.longest){const row=el('li');row.append(el('span',null,item.label+' · '+item.role+' · '+statusName(item.status)),el('strong',null,duration(item.durationMs)));list.append(row);}state.timingBody.append(list);}
+    state.timingBody.append(el('p','activity-timing-scope','Operation durations can include waiting and overlap, so totals may exceed elapsed run time. Role and phase spans are excluded to avoid counting the same work twice. These timings do not measure GPU utilization or predict an ETA.'));
   }
   function renderFeasibility(state){
     const finding=state.data.feasibility;state.feasibility.hidden=!finding;if(!finding)return;
@@ -194,7 +216,7 @@ window.VantaActionDisplay=(()=>{
     state.model.textContent=data.model;state.model.title=data.model;state.role.textContent=data.agentRole;state.speed.textContent=finite(data.stats?.tokensPerSecond)&&data.stats.tokensPerSecond>0?data.stats.tokensPerSecond+' tokens/s recorded':'Token rate —';
     state.countViews.forEach(view=>view.value.textContent=String(data.counts[view.node.dataset.kind]));state.countViews[2].node.dataset.attention=String(data.counts.failed>0);
     state.recoverable.hidden=data.counts.needsContext===0;state.recoverable.textContent=data.counts.needsContext+' recorded action'+(data.counts.needsContext===1?' needs':'s need')+' context, setup or input. Details remain in the timeline.';
-    renderTimeline(state);
+    renderTimeline(state);renderTimings(state);
     state.outputSection.hidden=data.outputs.length===0;state.outputList.replaceChildren();for(const output of data.outputs){const item=el('li','activity-output'),kind=el('span','activity-output-kind',output.kind==='folder'?'Folder':output.kind==='artifact'?'Artifact':output.original?'Original':'File'),path=el('span','activity-output-path',output.path);item.append(kind,path);state.outputList.append(item);}
     renderFeasibility(state);renderOutcome(state);tick(state);manageClock(state);return state.panel;
   }

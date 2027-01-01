@@ -6,27 +6,43 @@
   const button=(label,action,cls)=>{const node=el('button',cls,label);node.type='button';node.addEventListener('click',action);return node;};
   const date=value=>value&&Number.isFinite(Date.parse(value))?new Date(value).toLocaleString():'Not recorded';
   const types={application:'Software application',desktop:'Windows desktop',python:'Python program',website:'Website',unknown:'Needs inspection'};
-  const state={projects:[],selected:null,detail:null,version:0,inventoryController:null,detailController:null};
+  const viewKey='vanta.projects.view.v1',sortModes=new Set(['recent','name','failures']);
+  function readView(){
+    try{const saved=JSON.parse(localStorage.getItem(viewKey));if(saved?.schema===1)return {pinned:new Set((Array.isArray(saved.pinned)?saved.pinned:[]).filter(value=>typeof value==='string'&&/^[a-z0-9][a-z0-9-]{0,49}$/.test(value))),sort:sortModes.has(saved.sort)?saved.sort:'recent',pinnedOnly:saved.pinnedOnly===true};}catch{}
+    return {pinned:new Set(),sort:'recent',pinnedOnly:false};
+  }
+  const view=readView(),state={projects:[],selected:null,detail:null,version:0,inventoryController:null,detailController:null};
   const header=el('header','project-hub-header'),heading=el('div');heading.append(el('span','project-hub-eyebrow','YOUR WORKSPACE'));
   const title=el('h2',null,'Projects');title.id='project-hub-title';heading.append(title,el('p',null,'Reopen your work, inspect recorded results, and pick up where you left off.'));
   const close=button('Close',()=>dialog.close(),'project-hub-close');close.setAttribute('aria-label','Close Projects');header.append(heading,close);
   const filters=el('div','project-hub-filters'),searchLabel=el('label'),search=el('input');search.type='search';search.placeholder='Search projects';search.id='project-hub-search';searchLabel.append(el('span',null,'Find a project'),search);
   const typeLabel=el('label'),type=el('select');type.id='project-hub-type';for(const [value,label]of [['','All types'],['application','Software applications'],['desktop','Windows desktop'],['python','Python'],['website','Websites'],['unknown','Needs inspection']]){const option=el('option',null,label);option.value=value;type.append(option);}typeLabel.append(el('span',null,'Application type'),type);
   const refresh=button('Refresh',()=>refreshProjects(),'project-hub-refresh');refresh.id='project-hub-refresh';filters.append(searchLabel,typeLabel,refresh);
+  const sortbar=el('div','project-hub-sortbar'),sortLabel=el('label',null,'Sort projects'),sort=el('select'),pinnedLabel=el('label','project-hub-pinned-filter'),pinnedOnly=el('input');
+  sort.setAttribute('aria-label','Sort projects');for(const [value,label]of [['recent','Recent activity'],['name','Name'],['failures','Recorded failures']]){const option=el('option',null,label);option.value=value;sort.append(option);}sort.value=view.sort;sortLabel.append(sort);
+  pinnedOnly.type='checkbox';pinnedOnly.checked=view.pinnedOnly;pinnedLabel.append(pinnedOnly,el('span',null,'Pinned only'));sortbar.append(sortLabel,pinnedLabel,el('span','project-hub-view-hint','Pins stay in this browser. Recorded failures may already be fixed.'));
   const notice=el('p','project-hub-notice');notice.id='project-hub-notice';notice.setAttribute('role','status');notice.setAttribute('aria-live','polite');
   const layout=el('div','project-hub-layout'),list=el('nav','project-hub-list'),detail=el('section','project-hub-detail');list.setAttribute('aria-label','Managed projects');detail.setAttribute('aria-label','Selected project');layout.append(list,detail);
-  dialog.append(header,filters,notice,layout);
+  dialog.append(header,filters,sortbar,notice,layout);
   const setNotice=(value,error=false)=>{notice.textContent=value;notice.dataset.state=error?'error':'normal';};
+  function saveView(message){
+    try{localStorage.setItem(viewKey,JSON.stringify({schema:1,pinned:[...view.pinned],sort:sort.value,pinnedOnly:pinnedOnly.checked}));setNotice(message);}
+    catch{setNotice('Browser storage is unavailable. These project preferences apply for this visit only.',true);}
+  }
   const emptyDetail=()=>{detail.replaceChildren(el('div','project-hub-placeholder','Choose a project to see its recorded files, checks, and build outputs.'));};
+  function orderedProjects(){
+    const time=value=>{const parsed=Date.parse(value);return Number.isFinite(parsed)?parsed:0;},failures=item=>Number.isSafeInteger(item.counts?.failedChecks)&&item.counts.failedChecks>0?item.counts.failedChecks:0;
+    return [...state.projects].sort((a,b)=>Number(view.pinned.has(b.project))-Number(view.pinned.has(a.project))||(sort.value==='recent'?time(b.lastActivityAt)-time(a.lastActivityAt):sort.value==='failures'?failures(b)-failures(a):0)||a.project.localeCompare(b.project));
+  }
   function renderList(){
     list.replaceChildren();const query=search.value.trim().toLowerCase();
-    const visible=state.projects.filter(item=>(!type.value||item.type===type.value)&&item.project.toLowerCase().includes(query));
+    const visible=orderedProjects().filter(item=>(!pinnedOnly.checked||view.pinned.has(item.project))&&(!type.value||item.type===type.value)&&item.project.toLowerCase().includes(query));
     for(const project of visible){
       const row=button('',()=>selectProject(project.project),'project-hub-project');row.dataset.project=project.project;row.setAttribute('aria-pressed',String(state.selected===project.project));
-      row.append(el('strong',null,project.project),el('span',null,types[project.type]||types.unknown));
+      row.append(el('strong',null,project.project),el('span',null,(view.pinned.has(project.project)?'Pinned · ':'')+(types[project.type]||types.unknown)));
       const status=el('small',project.error?'project-hub-warning':null,project.error?'Metadata unavailable':project.runtime?.running?'Running now':project.previewAvailable?'Preview available':'Not running');row.append(status);list.append(row);
     }
-    if(!visible.length)list.append(el('p','project-hub-empty',state.projects.length?'No projects match this search.':'No managed projects yet. Ask Vanta to build an application in chat.'));
+    if(!visible.length)list.append(el('p','project-hub-empty',state.projects.length?pinnedOnly.checked?'No pinned projects match. Clear Pinned only to browse all projects.':'No projects match this search.':'No managed projects yet. Ask Vanta to build an application in chat.'));
   }
   async function request(url,options={}){const response=await fetch(url,options);const value=await response.json();if(!response.ok)throw Error(value.error||'The project request failed.');return value;}
   async function refreshProjects(){
@@ -36,7 +52,7 @@
     try{
       const data=await request('/api/project-hub',{signal:controller.signal});if(!dialog.open||version!==state.version)return;
       state.projects=(data.projects||[]).filter(project=>typeof project.project==='string');renderList();setNotice(`${state.projects.length} managed project${state.projects.length===1?'':'s'} · Refreshed ${date(data.asOf)}`);
-      const selected=state.projects.find(item=>item.project===state.selected)||state.projects[0];if(selected)await selectProject(selected.project);else{state.selected=null;state.detail=null;emptyDetail();}
+      const selected=state.projects.find(item=>item.project===state.selected)||orderedProjects().find(item=>!pinnedOnly.checked||view.pinned.has(item.project));if(selected)await selectProject(selected.project);else{state.selected=null;state.detail=null;emptyDetail();}
     }catch(error){if(error.name!=='AbortError'&&dialog.open&&version===state.version){setNotice('Could not load projects: '+error.message,true);state.projects=[];renderList();emptyDetail();}}
     finally{if(version===state.version)refresh.disabled=false;}
   }
@@ -54,6 +70,10 @@
   function recordPath(value){const row=el('div','project-hub-record'),copy=el('div');copy.append(el('strong','project-hub-path',value.path),el('small',null,`${value.tool||'Build output'} · ${date(value.at)}`));row.append(copy);if(value.reveal){const open=button('Show in Explorer',()=>reveal(value.reveal,open));row.append(open);}return row;}
   function renderDetail(project){
     detail.replaceChildren();const heading=el('div','project-hub-detail-heading');heading.append(el('span','project-hub-eyebrow',types[project.type]||types.unknown),el('h3',null,project.project),el('p','project-hub-path',project.folder||'Project folder unavailable'));detail.append(heading);
+    const pin=button(view.pinned.has(project.project)?'Unpin project':'Pin project',()=>{
+      if(view.pinned.has(project.project))view.pinned.delete(project.project);else view.pinned.add(project.project);
+      pin.textContent=view.pinned.has(project.project)?'Unpin project':'Pin project';pin.setAttribute('aria-pressed',String(view.pinned.has(project.project)));renderList();saveView(view.pinned.has(project.project)?'Project pinned at the top in this browser.':'Project unpinned in this browser.');
+    },'project-hub-pin');pin.setAttribute('aria-pressed',String(view.pinned.has(project.project)));heading.append(pin);
     const actions=el('div','project-hub-actions');
     const folder=button('Open folder',async()=>{folder.disabled=true;try{await request('/api/project-hub/reveal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project:project.project})});setNotice('Opened the original project folder.');}catch(error){setNotice('Could not open folder: '+error.message,true);}finally{folder.disabled=false;}});
     const preview=button('Preview',()=>{if(!window.VantaProjectPreview?.show)return setNotice('Project preview is unavailable. Reload Vanta and retry.',true);dialog.close();window.VantaProjectPreview.show(project.project);});
@@ -90,6 +110,7 @@
   }
   function open(){if(!dialog.open){document.dispatchEvent(new Event('vanta-projects-open'));dialog.showModal();search.focus();}void refreshProjects();}
   trigger.addEventListener('click',open);search.addEventListener('input',renderList);type.addEventListener('change',renderList);
+  sort.addEventListener('change',()=>{renderList();saveView('Project order saved in this browser. Pins remain first.');});pinnedOnly.addEventListener('change',()=>{renderList();saveView('Project filter saved in this browser.');if(!state.selected){const first=orderedProjects().find(item=>!pinnedOnly.checked||view.pinned.has(item.project));if(first)void selectProject(first.project);}});
   dialog.addEventListener('close',()=>{state.version++;state.inventoryController?.abort();state.detailController?.abort();refresh.disabled=false;});
   dialog.addEventListener('click',event=>{if(event.target===dialog){const rect=dialog.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)dialog.close();}});
   window.VantaProjects=Object.freeze({open,refresh:refreshProjects});emptyDetail();
