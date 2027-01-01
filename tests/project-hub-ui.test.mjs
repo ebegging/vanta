@@ -18,7 +18,7 @@ const saved={model:'qwen3:14b',capabilityDefaultsVersion:1,automaticPerformanceV
 const hubProjects=[{project:'app-one',type:'desktop',folder:'C:/projects/app-one',runtime:{running:false},previewAvailable:false,lastActivityAt:'2026-11-13T20:00:00Z',counts:{files:1,checks:1,failedChecks:1,artifacts:1}},{project:'fixture-site',type:'website',folder:'C:/projects/fixture-site',runtime:{running:true},previewAvailable:true,lastActivityAt:null,counts:{files:0,checks:0,failedChecks:0,artifacts:0}}];
 const hubDetail=project=>({...hubProjects.find(item=>item.project===project),schema:1,asOf:'2026-11-13T20:00:00Z',filesSaved:project==='app-one'?[{path:'src/<script>alert(1)</script>.js',tool:'site_write',at:'2026-11-13T20:00:00Z',reveal:{sessionId:'session',messageId:'message',actionIndex:3}}]:[],checks:project==='app-one'?[{tool:'site_task',script:'test',success:false,status:'failed',commandLogId:'11111111-1111-4111-8111-111111111111',logsAvailable:true,at:'2026-11-13T20:00:00Z',exitCode:1,testReport:{executed:2,passed:1,failed:1,errors:0,skipped:0}}]:[],artifacts:project==='app-one'?[{path:'E:/builds/App.exe',currentBytesVerified:false,functionalityVerified:false,reveal:{jobId:'job-one',artifactIndex:0}}]:[],runs:[]});
 
-async function fixture(t,{width=1600,application=false}={}){
+async function fixture(t,{width=1600,application=false,mixedChecks=false}={}){
  const requests=[],errors=[],outside=[];let hubError=false;
  const inventory=application?hubProjects.map(project=>project.project==='app-one'?{...project,type:'application'}:project):hubProjects;
  const web=http.createServer((req,res)=>{res.setHeader('content-type','text/html');res.end('<h1>Actual project preview</h1><input aria-label="Project note" id="preview-note">');});
@@ -29,7 +29,9 @@ async function fixture(t,{width=1600,application=false}={}){
   const url=new URL(req.url,'http://fixture');
   if(url.pathname==='/api/project-hub'){
    if(hubError){res.statusCode=503;return json({error:'Recorded history is unavailable'});}
-   const project=url.searchParams.get('project');return json(project?{...hubDetail(project),type:inventory.find(item=>item.project===project)?.type}:{schema:1,asOf:'2026-11-13T20:00:00Z',projects:inventory});
+   const project=url.searchParams.get('project');
+   if(project){const detail={...hubDetail(project),type:inventory.find(item=>item.project===project)?.type};if(mixedChecks&&project==='app-one')detail.checks.push({tool:'site_task',script:'lint',success:true,status:'completed',exitCode:0},{tool:'site_task',script:'build',status:'running'});return json(detail);}
+   return json({schema:1,asOf:'2026-11-13T20:00:00Z',projects:inventory});
   }
   if(url.pathname==='/api/project-command-logs/export'){res.setHeader('Content-Disposition','attachment; filename="fixture-command-logs.json"');return json({status:'failed',exitCode:1,stdout:'Full original command output',stderr:'Original failure details',truncated:false});}
   if(url.pathname==='/api/project-hub/export'){res.setHeader('Content-Disposition','attachment; filename="app-one-handoff.json"');return json(hubDetail(url.searchParams.get('project')));}
@@ -102,5 +104,33 @@ test('narrow Projects dialog remains on screen, native Escape returns focus and 
 
 test('unavailable history remains an error and Refresh retries without starting model or project work',options,async t=>{
  const f=await fixture(t),{page}=f;f.setHubError(true);await page.locator('#open-project-hub').click();await page.waitForFunction(()=>document.querySelector('#project-hub-notice').textContent.includes('Could not load projects'));assert.match(await page.locator('#project-hub-notice').textContent(),/Recorded history is unavailable/);f.setHubError(false);await page.locator('#project-hub-refresh').click();await page.locator('.project-hub-detail h3').waitFor();assert.equal(await page.locator('.project-hub-project').count(),2);assert.equal(f.requests.some(item=>item.method!=='GET'),false);clean(f);
+});
+
+test('project task shortcuts prepare scoped drafts, preserve existing drafts and never execute work',options,async t=>{
+ const f=await fixture(t),{page}=f,before=await f.stored();
+ const actions=[['Fix recorded failures',/Fix reproduced defects/],['Verify project',/without editing source or weakening tests/],['Review code',/without editing files or running project commands/]];
+ for(const [label,expected]of actions){
+  await page.locator('#message-input').fill('Keep the current draft');await openHub(f);await page.getByRole('button',{name:label,exact:true}).click();
+  assert.equal(await page.locator('#project-hub-dialog').evaluate(node=>node.open),true);assert.equal(await page.locator('#message-input').inputValue(),'Keep the current draft');assert.match(await page.locator('#project-hub-notice').innerText(),/current draft/);
+  await page.getByRole('button',{name:'Close Projects',exact:true}).click();await page.locator('#message-input').fill('');await openHub(f);await page.getByRole('button',{name:label,exact:true}).click();
+  const draft=await page.locator('#message-input').inputValue();assert.match(draft,/existing Windows desktop application project "app-one" in projects\/app-one\//);assert.match(draft,expected);
+  assert.equal(await page.locator('#project-hub-dialog').evaluate(node=>node.open),false);assert.equal(await page.evaluate(()=>document.activeElement?.id),'message-input');
+ }
+ const draft=await page.locator('#message-input').inputValue(),unsupported=await page.evaluate(()=>window.VantaProjectChat.open({project:'app-one',type:'desktop',intent:'publish'}));assert.equal(unsupported.opened,false);assert.equal(await page.locator('#message-input').inputValue(),draft);
+ assert.deepEqual(await f.stored(),before);assert.equal(f.requests.some(item=>item.method!=='GET'),false);clean(f);
+});
+
+test('recorded-file search and failed-check filter narrow only the visible history',options,async t=>{
+ const f=await fixture(t,{mixedChecks:true}),{page}=f,before=await f.stored();await openHub(f);
+ const records=page.locator('.project-hub-record:visible'),counts=await page.locator('.project-hub-facts').innerText();assert.equal(await records.count(),5);
+ const search=page.getByRole('searchbox',{name:'Find recorded files or outputs'}),failed=page.getByRole('checkbox',{name:'Show failed checks only'});
+ await search.fill('APP.EXE');assert.equal(await records.count(),4);assert.equal(await page.locator('.project-hub-record:visible .project-hub-path').textContent(),'E:/builds/App.exe');
+ await failed.check();assert.equal(await records.count(),2);assert.match(await page.locator('.project-hub-record:visible .project-hub-check-state').textContent(),/failed/);
+ await search.fill('nothing-matches');assert.equal(await records.count(),1);assert.match(await page.locator('.project-hub-detail [role=status]').innerText(),/Showing 0 recorded file\/output entries and 1 checks/);
+ assert.equal(await page.locator('.project-hub-facts').innerText(),counts);assert.equal(await page.locator('.project-hub-record').count(),5,'The recorded receipts are retained');
+ await search.fill('<script>');assert.equal(await records.count(),2);assert.equal(await page.locator('.project-hub-detail script').count(),0);
+ await search.fill('');await failed.uncheck();assert.equal(await records.count(),5);await capture(f,'project-history-filters');
+ await page.locator('.project-hub-project[data-project="fixture-site"]').click();await page.waitForFunction(()=>document.querySelector('.project-hub-detail h3')?.textContent==='fixture-site');assert.equal(await page.getByRole('searchbox',{name:'Find recorded files or outputs'}).inputValue(),'');assert.match(await page.locator('.project-hub-detail [role=status]').innerText(),/Showing 0 recorded file\/output entries and 0 checks/);
+ assert.deepEqual(await f.stored(),before);assert.equal(f.requests.some(item=>item.method!=='GET'),false);clean(f);
 });
 

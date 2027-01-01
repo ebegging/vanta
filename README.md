@@ -74,6 +74,10 @@ Open **Projects** in the sidebar to search managed projects by name or filter by
 
 Each project has shortcuts to its original folder and existing preview, plus a **Continue in chat** action that prepares an editable prompt with the correct project folder and type. It never submits that prompt automatically. An unfinished response, selected-file operation, or existing draft is preserved rather than replaced.
 
+Use **Fix recorded failures**, **Verify project**, or **Review code** to prepare a focused project request. These actions keep execution and routing settings unchanged and wait for you to send the draft. The repair request asks for reproduced defects; verification reports current checks; review requests source inspection without edits or command execution. The project panel also searches recorded file/output paths and filters failed checks. These are history filters, not a filesystem search or a new verification run.
+
+Expand an activity timeline to search by tool, file, role or message, or select **Needs attention** to inspect recorded errors, context requests, waits and unfinished operations. Filters preserve the full receipts and totals and stay selected during live updates. **Copy status summary** copies only the run state and aggregate counts; it excludes prompts, paths, diagnostics and file contents. A historical failure may already have been recovered, and an empty filtered view is not proof that the task succeeded. These dashboard features ship in rebuilt local executables; a GitHub source update alone does not update another installation's EXE.
+
 The detail view groups recorded files saved, check results, and build outputs. Saved-file records describe successful writes, not exact before/after diffs; a historical passing check does not verify newer source. Build outputs remain labeled as recorded until checked again. **Download handoff** exports this structured evidence as JSON, including unresolved statuses, without copying chat prompts, assistant prose, raw command logs, or credential configuration. Explorer shortcuts use the original recorded result references.
 
 ## Python application builds

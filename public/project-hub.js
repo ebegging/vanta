@@ -59,18 +59,33 @@
     const preview=button('Preview',()=>{if(!window.VantaProjectPreview?.show)return setNotice('Project preview is unavailable. Reload Vanta and retry.',true);dialog.close();window.VantaProjectPreview.show(project.project);});
     const resume=button('Continue in chat',()=>{const result=window.VantaProjectChat?.open({project:project.project,type:project.type});if(!result?.opened)return setNotice(result?.message||'The chat is not ready. Reload Vanta and retry.',true);dialog.close();document.getElementById('message-input')?.focus();},'project-hub-primary');resume.disabled=!['application','desktop','python','website'].includes(project.type);
     const download=el('a',null,'Download handoff');download.href='/api/project-hub/export?'+new URLSearchParams({project:project.project});download.setAttribute('download',project.project+'-handoff.json');actions.append(resume,folder,preview,download);detail.append(actions);
+    const tasks=el('div','project-hub-actions project-hub-tasks');tasks.setAttribute('aria-label','Prepare project task');
+    for(const [intent,label]of [['repair','Fix recorded failures'],['verify','Verify project'],['review','Review code']]){
+      const prepare=button(label,()=>{const result=window.VantaProjectChat?.open({project:project.project,type:project.type,intent});if(!result?.opened)return setNotice(result?.message||'Chat is unavailable. Reload Vanta and retry.',true);dialog.close();document.getElementById('message-input')?.focus();});
+      prepare.disabled=!['application','desktop','python','website'].includes(project.type);tasks.append(prepare);
+    }
+    detail.append(tasks,el('p','project-hub-scope','Project actions prepare a chat draft for you to review and send. Existing drafts and tool settings are preserved.'));
     const facts=el('div','project-hub-facts');for(const [label,value]of [['Files saved',project.counts?.files??0],['Recorded checks',project.counts?.checks??0],['Recorded failures',project.counts?.failedChecks??0],['Build outputs',project.counts?.artifacts??0]]){const fact=el('div');fact.append(el('strong',null,value),el('span',null,label));facts.append(fact);}detail.append(facts);
     detail.append(el('p','project-hub-scope',`${project.runtime?.running?'Managed application is running.':'No managed application is running.'} Last recorded activity: ${date(project.lastActivityAt)}. Historical checks describe those runs; they do not verify newer edits.`));
-    detail.append(disclosure('Files saved',project.filesSaved||[],recordPath));
-    detail.append(disclosure('Checks and commands',project.checks||[],check=>{
+    const fileLabel=el('label','project-hub-record-filter','Find recorded files or outputs'),fileSearch=el('input');fileSearch.type='search';fileSearch.setAttribute('aria-label','Find recorded files or outputs');fileSearch.placeholder='Path or filename';fileLabel.append(fileSearch);detail.append(fileLabel);
+    const savedFiles=disclosure('Files saved',project.filesSaved||[],recordPath);detail.append(savedFiles);
+    const failedLabel=el('label','project-hub-failed-filter'),failedOnly=el('input');failedOnly.type='checkbox';failedLabel.append(failedOnly,el('span',null,'Show failed checks only'));detail.append(failedLabel);
+    const checkSection=disclosure('Checks and commands',project.checks||[],check=>{
       const row=el('div','project-hub-record'),copy=el('div'),label=check.success===true?'Command succeeded':check.success===false?'Needs attention':check.status==='running'?'In progress':'Incomplete / not recorded';
       copy.append(el('strong',null,[check.tool,check.script].filter(Boolean).join(' · ')),el('small',null,`${date(check.at)}${Number.isInteger(check.exitCode)?' · Exit '+check.exitCode:''}`));
       const report=check.testReport;if(report){const counts=el('p','project-hub-test-counts');counts.textContent=['executed','passed','failed','errors','skipped'].filter(key=>Number.isInteger(report[key])).map(key=>`${key} ${report[key]}`).join(' · ');copy.append(counts);}
       if(check.logWarning)copy.append(el('p','project-hub-error',check.logWarning));
       if(check.logsAvailable===true&&/^[a-f0-9-]{36}$/i.test(check.commandLogId||'')){const logs=el('a','project-hub-log-link','Download command logs');logs.href='/api/project-command-logs/export?'+new URLSearchParams({project:project.project,id:check.commandLogId,stream:'both'});logs.setAttribute('download','');copy.append(logs);}
-      const stateLabel=el('span','project-hub-check-state',`${label} · ${check.status||'not_recorded'}`);stateLabel.dataset.state=check.success===true?'success':check.success===false?'failure':'unknown';row.append(copy,stateLabel);return row;
-    }));
-    detail.append(disclosure('Recorded build outputs',project.artifacts||[],artifact=>{const row=recordPath(artifact);row.firstChild.append(el('p','project-hub-scope',`${artifact.functionalityVerified?'A behavior check was recorded.':'Application behavior was not verified.'} Current artifact bytes have not been rechecked by this view.`));return row;}));
+      const stateLabel=el('span','project-hub-check-state',`${label} · ${check.status||'not_recorded'}`);stateLabel.dataset.state=check.success===true?'success':check.success===false?'failure':'unknown';row.dataset.failed=String(check.success===false||check.status==='failed');row.append(copy,stateLabel);return row;
+    });detail.append(checkSection);
+    const artifacts=disclosure('Recorded build outputs',project.artifacts||[],artifact=>{const row=recordPath(artifact);row.firstChild.append(el('p','project-hub-scope',`${artifact.functionalityVerified?'A behavior check was recorded.':'Application behavior was not verified.'} Current artifact bytes have not been rechecked by this view.`));return row;});detail.append(artifacts);
+    const filterNote=el('p','project-hub-scope');filterNote.setAttribute('role','status');detail.append(filterNote);
+    const applyFilters=()=>{
+      const query=fileSearch.value.trim().toLowerCase();let files=0,checks=0;
+      for(const section of [savedFiles,artifacts])for(const row of section.querySelectorAll('.project-hub-record')){row.hidden=!row.querySelector('.project-hub-path')?.textContent.toLowerCase().includes(query);if(!row.hidden)files++;}
+      for(const row of checkSection.querySelectorAll('.project-hub-record')){row.hidden=failedOnly.checked&&row.dataset.failed!=='true';if(!row.hidden)checks++;}
+      filterNote.textContent=`Showing ${files} recorded file/output entries and ${checks} checks. Filters do not change saved history or establish current verification.`;
+    };fileSearch.addEventListener('input',applyFilters);failedOnly.addEventListener('change',applyFilters);applyFilters();
     detail.append(el('p','project-hub-scope','File entries record successful saves, not exact before/after diffs. Handoff downloads exclude chat text, raw logs, source content, and credential settings.'));
   }
   function open(){if(!dialog.open){document.dispatchEvent(new Event('vanta-projects-open'));dialog.showModal();search.focus();}void refreshProjects();}

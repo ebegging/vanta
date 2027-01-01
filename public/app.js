@@ -1528,16 +1528,18 @@ window.VantaSelfUpdate = (() => {
     els.input.focus();
   }
 
-  window.VantaProjectChat = Object.freeze({open({project,type}={}) {
+  window.VantaProjectChat = Object.freeze({open({project,type,intent='continue'}={}) {
     const reject=message=>{showToast(message);return {opened:false,message};};
     if(typeof project!=='string'||!/^[a-z0-9][a-z0-9-]{0,49}$/.test(project)||!['application','desktop','python','website'].includes(type))return reject('Choose an available project before continuing.');
+    const requests={continue:'',repair:'Inspect the recorded failed checks and their saved command logs. Compare them with the current source before diagnosing. Fix reproduced defects, preserve existing features, and run relevant verification when execution is enabled. Report changed files, actual results, and anything still blocked. Historical failures alone do not prove the current code is broken.',verify:'Inspect the current project and its declared verification commands. Run relevant existing checks when execution is enabled, without editing source or weakening tests. Report exact commands, results, skipped checks, and unverified behavior. Do not report historical passes as current verification.',review:'Review the current project source and recorded changes without editing files or running project commands. Prioritize concrete defects with file and line references, explain their effects, and identify missing verification. Distinguish observations from assumptions.'};
+    if(!Object.hasOwn(requests,intent))return reject('Choose a supported project action.');
     if(state.streaming)return reject('Let the current response finish or stop it before opening a project chat.');
     if(state.localFilesBusy||state.submitting)return reject('Finish the current file selection or message before opening a project chat.');
     if(els.input.value.trim()||!state.currentId&&state.localFiles.length)return reject('Send or clear the current draft and its selected files before opening a project chat.');
     els.newChat.click();
     closeComposerTools();
     const label={application:'software application',desktop:'Windows desktop application',python:'Python program',website:'website / web application'}[type];
-    els.input.value=`Continue working on the existing ${label} project "${project}" in projects/${project}/. Inspect its current files and recorded checks first. Preserve its application type and existing features.\n\nMy next request: `;
+    els.input.value=`Continue working on the existing ${label} project "${project}" in projects/${project}/. Inspect its current files and recorded checks first. Preserve its application type and existing features.\n\nMy next request: ${requests[intent]}`;
     resizeComposer();
     return {opened:true};
   }});

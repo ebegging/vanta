@@ -71,6 +71,16 @@ window.VantaActionDisplay=(()=>{
   }
   function el(tag,cls,value){const node=document.createElement(tag);if(cls)node.className=cls;if(value!==undefined)node.textContent=text(value);return node;}
   function duration(ms){if(!finite(ms))return '—';if(ms<1000)return Math.round(ms)+'ms';const seconds=Math.floor(ms/1000);return seconds>=3600?Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m':seconds>=60?Math.floor(seconds/60)+'m '+seconds%60+'s':seconds+'s';}
+  function needsAttention(event,active){return contextStatuses.has(event.status)||['failed','rate_limited','needs_snapshot','waiting'].includes(event.status)||Boolean(event.error&&event.status!=='stopped')||!active&&pendingStatuses.has(event.status);}
+  function statusSummary(data){
+    const counts=data.counts,paused=data.control?.state==='paused';
+    // Share counts only: no prompts, paths, diagnostics, reasoning, or settings.
+    return ['Vanta run status',`State: ${paused?'Paused':data.active?'Active':data.phaseLabel}`,
+      `Tool actions: ${counts.tools}; completed: ${counts.completed}; recorded failures: ${counts.failed}; context requests: ${counts.needsContext}; files saved: ${counts.files}.`,
+      `Timeline entries needing attention: ${data.timeline.filter(event=>needsAttention(event,data.active)).length}.`,
+      'These are recorded observations, not proof of task completion. Historical failures may have been recovered.',
+      'Next review: inspect the attention entries, recorded checks and Changes report. This summary does not run or retry any action.'].join('\n');
+  }
   function stamp(raw){const at=when(raw);if(at===null)return 'Recorded';try{return new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(at);}catch{return 'Recorded';}}
   function metric(label,kind){const node=el('div','activity-metric');node.dataset.kind=kind;const value=el('strong',null,'0');node.append(value,el('span',null,label));return {node,value};}
   function create(host){
@@ -85,9 +95,15 @@ window.VantaActionDisplay=(()=>{
     const metrics=el('div','activity-metrics'),countViews=[metric('Tool actions','tools'),metric('Completed','completed'),metric('Recorded failures','failed'),metric('Files saved','files')];countViews.forEach(item=>metrics.append(item.node));body.append(metrics);
     const recoverable=el('p','activity-attention');recoverable.hidden=true;body.append(recoverable);
     const timelineSection=el('section','activity-timeline-section'),timelineHeading=el('div','activity-section-title'),timelineTitle=el('h4',null,'Live timeline'),showAll=el('button','activity-show-all','Show all');showAll.type='button';timelineHeading.append(timelineTitle,showAll);const timeline=el('ol','activity-timeline'),empty=el('p','activity-empty','Waiting for the first recorded event.');timelineSection.append(timelineHeading,timeline,empty);body.append(timelineSection);
+    const filters=el('div','activity-filters'),searchLabel=el('label',null,'Search timeline'),search=el('input'),filterLabel=el('label',null,'Show'),filter=el('select'),copy=el('button',null,'Copy status summary'),copyStatus=el('span','activity-copy-status');
+    search.type='search';search.placeholder='Tool, file, role or message';search.setAttribute('aria-label','Search timeline');filter.setAttribute('aria-label','Timeline filter');
+    for(const [value,label]of [['all','All entries'],['attention','Needs attention']]){const option=el('option',null,label);option.value=value;filter.append(option);}
+    copy.type='button';copyStatus.setAttribute('role','status');searchLabel.append(search);filterLabel.append(filter);filters.append(searchLabel,filterLabel,copy,copyStatus);timelineSection.insertBefore(filters,timeline);
     const outputSection=el('section','activity-outputs'),outputTitle=el('h4','activity-section-title','Saved outputs'),outputList=el('ul','activity-output-list');outputSection.append(outputTitle,outputList);body.append(outputSection);panel.append(body);const outcome=el('section','activity-outcome');outcome.hidden=true;outcome.setAttribute('aria-label','Run explanation');const feasibility=el('section','activity-feasibility');feasibility.hidden=true;feasibility.setAttribute('aria-label','Early feasibility finding');host.append(feasibility,outcome,panel);
-    const state={host,panel,feasibility,feasibilityKey:null,outcome,outcomeKey:null,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,generation,countViews,recoverable,timelineTitle,timeline,empty,showAll,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
+    const state={host,panel,feasibility,feasibilityKey:null,outcome,outcomeKey:null,heading,badge,elapsed,current,currentTitle,currentText,rail,railItems,model,role,speed,generation,countViews,recoverable,timelineTitle,timeline,empty,showAll,search,filter,outputSection,outputList,rows:new Map(),all:false,initial:true,data:null};
     showAll.addEventListener('click',()=>{state.all=!state.all;renderTimeline(state);});
+    search.addEventListener('input',()=>renderTimeline(state));filter.addEventListener('change',()=>renderTimeline(state));
+    copy.addEventListener('click',async()=>{copy.disabled=true;try{await navigator.clipboard.writeText(statusSummary(state.data));copyStatus.textContent='Copied counts only; no file contents or diagnostics.';}catch{copyStatus.textContent='Clipboard unavailable. The recorded details remain below.';}finally{copy.disabled=false;}});
     states.set(host,state);return state;
   }
   function eventRow(state,event){
@@ -101,12 +117,13 @@ window.VantaActionDisplay=(()=>{
   }
   function tickRow(row,active){const event=row.event;if(!event)return;const start=when(event.at),end=when(event.endedAt),inactivePending=!active&&pendingStatuses.has(event.status);const ms=finite(event.durationMs)?event.durationMs:start!==null&&end!==null?Math.max(0,end-start):active&&pendingStatuses.has(event.status)&&start!==null?Math.max(0,Date.now()-start):null;row.took.textContent=inactivePending?ms===null?'Duration not recorded':'Last measured '+duration(ms):ms===null?'':duration(ms)+(active&&pendingStatuses.has(event.status)?' elapsed':'');}
   function renderTimeline(state){
-    const events=state.data.timeline;
+    const events=state.data.timeline,query=state.search.value.trim().toLowerCase(),filtered=Boolean(query||state.filter.value==='attention');
+    const matches=events.filter(event=>(state.filter.value!=='attention'||needsAttention(event,state.data.active))&&(!query||[event.label,event.tool,event.path,roleName(event.role),event.summary,event.error].join(' ').toLowerCase().includes(query)));
     // Errors and requests for input stay visible even in the concise view.
-    const displayed=state.all?events:events.filter((event,index)=>index>=events.length-6||['failed','rate_limited','needs_snapshot'].includes(event.status)||event.error||contextStatuses.has(event.status));
+    const displayed=filtered||state.all?matches:matches.filter((event,index)=>index>=matches.length-6||['failed','rate_limited','needs_snapshot'].includes(event.status)||event.error||contextStatuses.has(event.status));
     const keep=new Set(events.map(event=>event.id));for(const [id,row]of state.rows)if(!keep.has(id)){row.item.remove();state.rows.delete(id);}
     const nodes=displayed.map(event=>eventRow(state,event));for(const child of [...state.timeline.children])if(!nodes.includes(child))child.remove();nodes.forEach((node,index)=>{if(state.timeline.children[index]!==node)state.timeline.insertBefore(node,state.timeline.children[index]||null);});
-    state.empty.hidden=events.length>0;state.showAll.hidden=events.length<=6;state.showAll.textContent=state.all?'Show recent':'Show all '+events.length;state.showAll.setAttribute('aria-expanded',String(state.all));state.timelineTitle.textContent=state.data.recordedOnly?'Recorded tool actions':'Execution timeline';
+    state.empty.hidden=displayed.length>0;state.empty.textContent=events.length?'No recorded entries match these filters. This does not establish task completion.':'Waiting for the first recorded event.';state.showAll.hidden=filtered||events.length<=6;state.showAll.textContent=state.all?'Show recent':'Show all '+events.length;state.showAll.setAttribute('aria-expanded',String(state.all));state.timelineTitle.textContent=(state.data.recordedOnly?'Recorded tool actions':'Execution timeline')+(filtered?' · '+matches.length+' of '+events.length:'');
   }
   function renderFeasibility(state){
     const finding=state.data.feasibility;state.feasibility.hidden=!finding;if(!finding)return;
